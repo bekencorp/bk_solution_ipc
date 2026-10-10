@@ -2,6 +2,7 @@
 #include <os/mem.h>
 #include <os/str.h>
 #include <os/os.h>
+#include <driver/gpio_types.h>
 
 #include "doorbell_comm.h"
 
@@ -610,6 +611,13 @@ int doorbell_audio_turn_on(audio_parameters_t *parameters)
         }
         voice_cfg.spk_cfg.onboard_spk_cfg.dig_gain = -16.0f;
         voice_cfg.spk_cfg.onboard_spk_cfg.ana_gain = 4;
+
+        voice_cfg.spk_cfg.onboard_spk_cfg.dac_chl = AUD_DAC_CHL_L;
+        voice_cfg.spk_cfg.onboard_spk_cfg.pa_ctrl_en   = true;
+        voice_cfg.spk_cfg.onboard_spk_cfg.pa_ctrl_gpio = GPIO_55;
+        voice_cfg.spk_cfg.onboard_spk_cfg.pa_on_level  = 1;
+        voice_cfg.spk_cfg.onboard_spk_cfg.pa_on_delay  = 0;
+        voice_cfg.spk_cfg.onboard_spk_cfg.pa_off_delay = 0;
         #else
         voice_cfg.spk_cfg.onboard_spk_cfg.sample_rate = spk_sample_rate;
         voice_cfg.spk_cfg.onboard_spk_cfg.frame_size  = spk_sample_rate * 2 * 20 / 1000; //one frame size(20ms)

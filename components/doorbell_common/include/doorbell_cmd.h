@@ -7,6 +7,10 @@
 #define EVT_STATUS_OK               (0)
 #define EVT_STATUS_ERROR            (1)
 #define EVT_STATUS_ALREADY          (2)
+#define EVT_STATUS_UNSUPPORTED      (3)
+#define EVT_STATUS_INVALID_PARAM    (4)
+#define EVT_STATUS_BUSY             (5)
+#define EVT_STATUS_NOT_READY        (6)
 #define EVT_STATUS_NULL             (11)
 #define EVT_STATUS_UNKNOWN          (12)
 
@@ -69,6 +73,17 @@ typedef enum
     DBCMD_WAKE_UP_REQUEST = 19,
     DBCMD_DEVICE_POWER_ON_NOTIFY = 20,
 #endif
+
+    DBCMD_GET_HUMAN_DETECTION = 20,
+    DBCMD_SET_HUMAN_DETECTION = 21,
+    DBCMD_GET_SMART_LIGHT = 22,
+    DBCMD_SET_SMART_LIGHT = 23,
+    DBCMD_PTZ_MOVE = 24,
+    DBCMD_PTZ_STOP = 25,
+    DBCMD_PTZ_HOME = 26,
+    DBCMD_GET_ALARM_SOUND = 27,
+    DBCMD_SET_ALARM_SOUND = 28,
+
     DBCMD_PNG = 100,
 } dbcmd_t;
 

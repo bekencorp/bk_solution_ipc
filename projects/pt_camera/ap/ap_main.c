@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <driver/gpio.h>
 #include <driver/gpio_types.h>
+#include "sys_driver.h"
 #include "gpio_driver.h"
 #include "media_service.h"
 #include "app_camera.h"
@@ -16,15 +17,30 @@
 #include "doorbell_comm.h"
 #include "bk_smart_config.h"
 #endif
+#if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
 #include "doorbell_ipc_msg.h"
 #include "doorbell_keepalive.h"
-#if CONFIG_PT_TRACKING
-#include "pt_face_detect.h"
 #endif
+#include "pt_device_control.h"
+#include "pt_state_machine.h"
+#include "prompt_tone.h"
+
+extern int cli_pt_state_init(void);
+extern int cli_pt_cloud_init(void);
+extern int cli_pt_isp_luma_init(void);
+
+static void pt_psram_qos_config(void)
+{
+    sys_drv_set_psram_isp_qos(3);
+    sys_drv_set_psram_h26e_qos(3);
+    sys_drv_set_psram_npu0_qos(0);
+    sys_drv_set_psram_npu1_qos(0);
+}
 
 int main(void)
 {
     bk_init();
+    pt_psram_qos_config();
     media_service_init();
 
     BK_LOGI(NULL, "AP main running...\r\n");
@@ -38,33 +54,32 @@ int main(void)
     camera_board.mipi.pin_reset = GPIO_60;
     camera_board.mipi.pin_pwdn = -1;
     camera_board.mipi.pin_xclk = GPIO_59;
-    camera_board.mipi.sensor_max_width = 2304;
-    camera_board.mipi.sensor_max_height = 1296;
+    camera_board.mipi.sensor_max_width = 1920;
+    camera_board.mipi.sensor_max_height = 1080;
     camera_board.mipi.sensor_fps = 20;
     camera_board.mipi.hmirror = 0;
     camera_board.mipi.vflip = 0;
     camera_board.isp.mp_enable = true;
     camera_board.isp.mp_flexa = true;
-    camera_board.isp.mp_width = 2304;
-    camera_board.isp.mp_height = 1296;
+    camera_board.isp.mp_width = 1920;
+    camera_board.isp.mp_height = 1080;
     camera_board.isp.mp_format = BK_PIXEL_FORMAT_NV12;
     camera_board.isp.sp_enable = false;
     camera_board.isp.sp_flexa = false;
-    camera_board.mipi.hmirror = 0;
-    camera_board.mipi.vflip = 1;
+    camera_board.mipi.hmirror = 1;
+    camera_board.mipi.vflip = 0;
 
     bk_frame_buffer_init();
 
     /* Board config for Multimedia config */
     app_camera_board_config_set(&camera_board);
 
-#if CONFIG_PT_TRACKING
-    if (pt_face_detect_init() != BK_OK) {
-        BK_LOGE(NULL, "pt face detect init failed\r\n");
-    } else if (pt_face_detect_start() != BK_OK) {
-        BK_LOGE(NULL, "pt face detect start failed\r\n");
+    if (pt_state_machine_init() != BK_OK) {
+        BK_LOGE(NULL, "pt state machine init failed\r\n");
     }
-#endif
+    if (pt_device_control_init() != BK_OK) {
+        BK_LOGE(NULL, "pt device control init failed\r\n");
+    }
 
     /* Debug config for Multimedia */
     avdk_monitor_init();
@@ -73,12 +88,16 @@ int main(void)
     devices_mgmt_init();
 
 #if (defined(CONFIG_INTEGRATION_DOORBELL))
+    gpio_dev_unmap(GPIO_55);
+    bk_gpio_enable_output(GPIO_55);
+    bk_gpio_set_output_low(GPIO_55);
+
     bk_smart_config_init();
     doorbell_core_init();
 
 #if (CONFIG_ASR_SERVICE_WITH_MIC) && (!CONFIG_PT_TRACKING)
     extern int doorbell_asr_turn_on(void);
-    doorbell_asr_turn_on();
+    // doorbell_asr_turn_on();
 #endif
 
 #endif
@@ -87,10 +106,24 @@ int main(void)
     int cli_voice_init(void);
     cli_voice_init();
 #endif
+    if (prompt_tone_init() != BK_OK) {
+        BK_LOGE(NULL, "prompt tone init failed\r\n");
+    }
+    cli_pt_state_init();
+    cli_pt_cloud_init();
+    cli_pt_isp_luma_init();
 
+#if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
     doorbell_ipc_wakeup_env_init();
     doorbell_keepalive_handle_wakeup_reason();
+#endif
     //doorbell_keepalive_cli_init();
+
+    if (pt_state_machine_start() != BK_OK) {
+        BK_LOGE(NULL, "pt state machine start failed\r\n");
+    } else {
+        (void)pt_state_machine_post_simple_event(PT_EVT_BOOT_COMPLETED);
+    }
 
     return 0;
 }

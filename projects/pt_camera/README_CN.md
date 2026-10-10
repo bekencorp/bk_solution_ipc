@@ -5,7 +5,7 @@
 ## 1 项目概述
 
 本工程是 doorbell 解决方案中的 **IPC 网络摄像头方案**，基于 BK7259 SMP 双核架构。
-与 `doorbell` 共用 `smart_lock` 门铃业务栈（BLE 配网、TCP/UDP 图传、双向音频、ASR），但 **默认不启用 LCD/GPU 显示链路**，
+与 `doorbell` 共用 `smart_ipc` 门铃业务栈（BLE 配网、TCP/UDP 图传、双向音频、ASR），但 **默认不启用 LCD/GPU 显示链路**，
 面向无屏 IPC / 网络摄像头产品。当前工程已参考 `doorbell_lp` 启用 AP powerdown 低功耗保活能力。
 
 ### 1.1 与 doorbell 的定位差异

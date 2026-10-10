@@ -5,7 +5,7 @@ menu "PT Camera Configuration"
         depends on TFLITE_MICRO
         depends on NPU
         select TFLM_FACE_DETECTION
-        default y
+        default n
         help
             Enable the face detection and PT motor tracking flow. When enabled,
             the tracking task owns camera startup and doorbell camera open/close

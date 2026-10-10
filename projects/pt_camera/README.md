@@ -5,7 +5,7 @@
 ## 1 Overview
 
 This project is the **IPC network camera firmware** in the doorbell solution, based on BK7259 SMP.
-It reuses the `smart_lock` doorbell stack (BLE provisioning, TCP/UDP streaming, full-duplex audio, ASR),
+It reuses the `smart_ipc` doorbell stack (BLE provisioning, TCP/UDP streaming, full-duplex audio, ASR),
 but **does not bring up the LCD/GPU display pipeline by default** — targeting headless IPC / network camera products.
 It now also enables AP-powerdown low-power keepalive by reusing the `doorbell_lp` keepalive path.
 

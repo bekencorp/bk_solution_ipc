@@ -1,0 +1,49 @@
+// Copyright 2025-2026 Beken
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#ifndef CORE_MQTT_CLIENT_H
+#define CORE_MQTT_CLIENT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* CLI placeholder: mqttconnect ... JWP  -> use JWT below */
+#define CORE_MQTT_CLIENT_JWT_PASSWORD_PLACEHOLDER  "JWP"
+#define CORE_MQTT_CLIENT_JWT_PASSWORD \
+	"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0IiwiZXhwIjoxNzg3Mjk3OTc0fQ.EHJ57TKJJJse7wMkasajbykJ-_ePblHeAVlQw48qa9g"
+
+typedef struct {
+	const char *host;
+	const char *client_id;
+	const char *username;
+	const char *password;
+} core_mqtt_client_config_t;
+
+typedef void (*core_mqtt_client_message_callback_t)(const char *topic,
+					     size_t topic_len,
+					     const void *payload,
+					     size_t payload_len,
+					     void *user_data);
+
+void core_mqtt_client_config_init(core_mqtt_client_config_t *config);
+int core_mqtt_client_connect_ex(const core_mqtt_client_config_t *config);
+int core_mqtt_client_connect(const char *host, const char *username, const char *password);
+int core_mqtt_client_set_message_callback(core_mqtt_client_message_callback_t callback,
+				   void *user_data);
+int core_mqtt_client_subscribe(const char *topic);
+int core_mqtt_client_wait_suback(uint32_t timeout_ms);
+int core_mqtt_client_publish(const char *topic, const void *payload, size_t payload_len);
+int core_mqtt_client_destroy(void);
+
+#endif /* CORE_MQTT_CLIENT_H */

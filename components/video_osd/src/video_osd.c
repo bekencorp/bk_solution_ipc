@@ -17,7 +17,16 @@
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
 #define VIDEO_OSD_TIME_LEN      32
-#define VIDEO_OSD_SLOT          0U
+#define VIDEO_OSD_TIME_SLOT     0U
+#define VIDEO_OSD_BOX_SLOT_FIRST 1U
+#define VIDEO_OSD_BOX_SLOT_COUNT 3U
+#define VIDEO_OSD_BOX_INPUT_LIMIT 32U
+#define VIDEO_OSD_BOX_BORDER    4U
+#define VIDEO_OSD_CTB_WIDTH     64U
+#define VIDEO_OSD_CTB_HEIGHT    16U
+#define VIDEO_OSD_BITMAP_Y_GREEN 150U
+#define VIDEO_OSD_BITMAP_U_GREEN 44U
+#define VIDEO_OSD_BITMAP_V_GREEN 21U
 #define VIDEO_OSD_DEFAULT_TIME  "2027-07-31 00:00:00"
 #define VIDEO_OSD_FONT_COLOR    0xFFFFFFU
 #define VIDEO_OSD_X             16U
@@ -28,6 +37,9 @@ typedef struct {
     bk_h264_encode_ctlr_handle_t enc;
     time_t offset_sec;
     char last_str[VIDEO_OSD_TIME_LEN];
+    uint32_t time_width;
+    uint32_t time_height;
+    uint32_t box_count;
     bool active;
     bool lock_inited;
     bool sem_inited;
@@ -208,6 +220,163 @@ static avdk_err_t h264_submit_argb(bk_h264_encode_ctlr_handle_t enc, uint32_t sl
     return ret;
 }
 
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} video_osd_region_t;
+
+static bool video_osd_regions_share_ctb(const video_osd_region_t *a,
+                                         const video_osd_region_t *b)
+{
+    uint32_t a_x1;
+    uint32_t a_y1;
+    uint32_t b_x1;
+    uint32_t b_y1;
+
+    if (a == NULL || b == NULL || a->width == 0U || a->height == 0U ||
+        b->width == 0U || b->height == 0U) {
+        return false;
+    }
+
+    a_x1 = (a->x + a->width - 1U) / VIDEO_OSD_CTB_WIDTH;
+    a_y1 = (a->y + a->height - 1U) / VIDEO_OSD_CTB_HEIGHT;
+    b_x1 = (b->x + b->width - 1U) / VIDEO_OSD_CTB_WIDTH;
+    b_y1 = (b->y + b->height - 1U) / VIDEO_OSD_CTB_HEIGHT;
+
+    return !((a_x1 < (b->x / VIDEO_OSD_CTB_WIDTH)) ||
+             (b_x1 < (a->x / VIDEO_OSD_CTB_WIDTH)) ||
+             (a_y1 < (b->y / VIDEO_OSD_CTB_HEIGHT)) ||
+             (b_y1 < (a->y / VIDEO_OSD_CTB_HEIGHT)));
+}
+
+static bool video_osd_box_to_region(const video_osd_box_t *box,
+                                    uint32_t src_width, uint32_t src_height,
+                                    uint32_t dst_width, uint32_t dst_height,
+                                    video_osd_region_t *region)
+{
+    float sx0;
+    float sy0;
+    float sx1;
+    float sy1;
+    uint32_t x0;
+    uint32_t y0;
+    uint32_t x1;
+    uint32_t y1;
+
+    if (box == NULL || region == NULL || src_width == 0U || src_height == 0U ||
+        dst_width == 0U || dst_height == 0U || box->w <= 0.0f || box->h <= 0.0f) {
+        return false;
+    }
+
+    sx0 = box->x * (float)dst_width / (float)src_width;
+    sy0 = box->y * (float)dst_height / (float)src_height;
+    sx1 = (box->x + box->w) * (float)dst_width / (float)src_width;
+    sy1 = (box->y + box->h) * (float)dst_height / (float)src_height;
+
+    if (sx1 <= 0.0f || sy1 <= 0.0f || sx0 >= (float)dst_width ||
+        sy0 >= (float)dst_height) {
+        return false;
+    }
+
+    if (sx0 < 0.0f) sx0 = 0.0f;
+    if (sy0 < 0.0f) sy0 = 0.0f;
+    if (sx1 > (float)dst_width) sx1 = (float)dst_width;
+    if (sy1 > (float)dst_height) sy1 = (float)dst_height;
+
+    x0 = ((uint32_t)sx0) & ~1U;
+    y0 = ((uint32_t)sy0) & ~1U;
+    x1 = (uint32_t)(sx1 + 0.999f);
+    y1 = (uint32_t)(sy1 + 0.999f);
+
+    region->x = x0;
+    region->y = y0;
+    region->width = (x1 > x0) ? ((x1 - x0 + 7U) & ~7U) : 0U;
+    region->height = (y1 > y0) ? ((y1 - y0 + 7U) & ~7U) : 0U;
+
+    if (region->x + region->width > dst_width) {
+        region->width = (dst_width - region->x) & ~7U;
+    }
+    if (region->y + region->height > dst_height) {
+        region->height = (dst_height - region->y) & ~7U;
+    }
+
+    return region->width >= 8U && region->height >= 8U;
+}
+
+static void video_osd_bitmap_set(uint8_t *buffer, uint32_t width,
+                                 uint32_t x, uint32_t y)
+{
+    uint32_t stride = width / 8U;
+    buffer[y * stride + x / 8U] |= (uint8_t)(0x80U >> (x & 7U));
+}
+
+static uint8_t *video_osd_box_bitmap_create(uint32_t width, uint32_t height)
+{
+    uint32_t bytes = (width / 8U) * height;
+    uint8_t *buffer = (uint8_t *)bk_frame_buffer_malloc(MEM_SLAB_HEAP_UNCODED, bytes);
+
+    if (buffer == NULL) {
+        return NULL;
+    }
+
+    os_memset(buffer, 0, bytes);
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            if (x < VIDEO_OSD_BOX_BORDER ||
+                x >= width - VIDEO_OSD_BOX_BORDER ||
+                y < VIDEO_OSD_BOX_BORDER ||
+                y >= height - VIDEO_OSD_BOX_BORDER) {
+                video_osd_bitmap_set(buffer, width, x, y);
+            }
+        }
+    }
+    return buffer;
+}
+
+static avdk_err_t h264_submit_bitmap(bk_h264_encode_ctlr_handle_t enc, uint32_t slot,
+                                     uint8_t *buffer, const video_osd_region_t *region)
+{
+    bk_h264_encode_osd_t cfg = {0};
+    avdk_err_t ret;
+
+    if (enc == NULL || buffer == NULL || region == NULL) {
+        return AVDK_ERR_INVAL;
+    }
+
+    flush_dcache(buffer, (long)((region->width / 8U) * region->height));
+    cfg.index = slot;
+    cfg.buffer = buffer;
+    cfg.format = BK_H264_ENCODE_OVERLAY_FORMAT_BITMAP;
+    cfg.alpha = 255U;
+    cfg.x = region->x;
+    cfg.y = region->y;
+    cfg.width = region->width;
+    cfg.height = region->height;
+    cfg.bitmap_y = VIDEO_OSD_BITMAP_Y_GREEN;
+    cfg.bitmap_u = VIDEO_OSD_BITMAP_U_GREEN;
+    cfg.bitmap_v = VIDEO_OSD_BITMAP_V_GREEN;
+    cfg.buffer_free = h264_buffer_free;
+
+    ret = bk_h264_encode_set_osd(enc, &cfg);
+    if (ret != AVDK_ERR_OK) {
+        h264_buffer_free(buffer, NULL);
+        LOGE("set box osd slot %u failed %d\r\n", slot, ret);
+    }
+    return ret;
+}
+
+static void video_osd_boxes_clear_locked(void)
+{
+    if (s_ctx.enc != NULL) {
+        for (uint32_t i = 0; i < VIDEO_OSD_BOX_SLOT_COUNT; i++) {
+            (void)h264_clear_slot(s_ctx.enc, VIDEO_OSD_BOX_SLOT_FIRST + i);
+        }
+    }
+    s_ctx.box_count = 0U;
+}
+
 static avdk_err_t raster_time_string(const char *text, uint8_t **out_buf,
                                      uint32_t *out_w, uint32_t *out_h)
 {
@@ -224,6 +393,10 @@ static avdk_err_t raster_time_string(const char *text, uint8_t **out_buf,
     if (sw == 0U || sh == 0U) {
         return AVDK_ERR_INVAL;
     }
+
+    /* VCENC OSD geometry must be even; this also keeps ARGB8888 stride aligned. */
+    sw = (uint16_t)((sw + 1U) & ~1U);
+    sh = (uint16_t)((sh + 1U) & ~1U);
 
     sprite = (uint32_t *)bk_frame_buffer_malloc(MEM_SLAB_HEAP_UNCODED, (uint32_t)sw * sh * 4U);
     if (sprite == NULL) {
@@ -255,8 +428,13 @@ static avdk_err_t video_osd_render_time(const char *text)
         return ret;
     }
 
-    return h264_submit_argb(s_ctx.enc, VIDEO_OSD_SLOT, buf,
-                            VIDEO_OSD_X, VIDEO_OSD_Y, w, h);
+    ret = h264_submit_argb(s_ctx.enc, VIDEO_OSD_TIME_SLOT, buf,
+                           VIDEO_OSD_X, VIDEO_OSD_Y, w, h);
+    if (ret == AVDK_ERR_OK) {
+        s_ctx.time_width = w;
+        s_ctx.time_height = h;
+    }
+    return ret;
 }
 
 static void video_osd_worker(beken_thread_arg_t arg)
@@ -360,13 +538,17 @@ avdk_err_t video_osd_time_on(bk_h264_encode_ctlr_handle_t enc, const char *datet
     if (s_ctx.active) {
         rtos_stop_timer(&s_ctx.timer);
         if (s_ctx.enc != NULL) {
-            (void)h264_clear_slot(s_ctx.enc, VIDEO_OSD_SLOT);
+            (void)h264_clear_slot(s_ctx.enc, VIDEO_OSD_TIME_SLOT);
+            video_osd_boxes_clear_locked();
         }
     }
 
     s_ctx.enc = enc;
     s_ctx.offset_sec = target_epoch - (time_t)tv.tv_sec;
     s_ctx.last_str[0] = '\0';
+    s_ctx.time_width = 0U;
+    s_ctx.time_height = 0U;
+    s_ctx.box_count = 0U;
     s_ctx.active = true;
 
     if (rtos_start_timer(&s_ctx.timer) != BK_OK) {
@@ -395,12 +577,121 @@ void video_osd_time_off(void)
             rtos_stop_timer(&s_ctx.timer);
         }
         if (s_ctx.enc != NULL) {
-            (void)h264_clear_slot(s_ctx.enc, VIDEO_OSD_SLOT);
+            (void)h264_clear_slot(s_ctx.enc, VIDEO_OSD_TIME_SLOT);
+            video_osd_boxes_clear_locked();
         }
         s_ctx.active = false;
         s_ctx.enc = NULL;
         s_ctx.last_str[0] = '\0';
+        s_ctx.time_width = 0U;
+        s_ctx.time_height = 0U;
     }
     rtos_unlock_mutex(&s_ctx.lock);
     LOGI("time osd off\r\n");
+}
+
+avdk_err_t video_osd_boxes_update(const video_osd_box_t *boxes, uint32_t count,
+                                  uint32_t src_width, uint32_t src_height,
+                                  uint32_t dst_width, uint32_t dst_height)
+{
+    bool used[VIDEO_OSD_BOX_INPUT_LIMIT] = {false};
+    video_osd_region_t accepted[VIDEO_OSD_BOX_SLOT_COUNT] = {0};
+    video_osd_region_t time_region;
+    uint32_t input_count;
+    uint32_t accepted_count = 0U;
+    avdk_err_t result = AVDK_ERR_OK;
+
+    if ((boxes == NULL && count != 0U) || src_width == 0U || src_height == 0U ||
+        dst_width == 0U || dst_height == 0U || !s_ctx.lock_inited) {
+        return AVDK_ERR_INVAL;
+    }
+
+    input_count = count > VIDEO_OSD_BOX_INPUT_LIMIT ?
+                  VIDEO_OSD_BOX_INPUT_LIMIT : count;
+
+    rtos_lock_mutex(&s_ctx.lock);
+    if (!s_ctx.active || s_ctx.enc == NULL) {
+        rtos_unlock_mutex(&s_ctx.lock);
+        return AVDK_ERR_OK;
+    }
+    if (input_count == 0U && s_ctx.box_count == 0U) {
+        rtos_unlock_mutex(&s_ctx.lock);
+        return AVDK_ERR_OK;
+    }
+
+    /* Drop the previous set first so moved/reordered boxes cannot conflict. */
+    video_osd_boxes_clear_locked();
+
+    time_region.x = VIDEO_OSD_X;
+    time_region.y = VIDEO_OSD_Y;
+    time_region.width = s_ctx.time_width;
+    time_region.height = s_ctx.time_height;
+
+    for (uint32_t attempt = 0;
+         attempt < input_count && accepted_count < VIDEO_OSD_BOX_SLOT_COUNT;
+         attempt++) {
+        uint32_t best = input_count;
+        video_osd_region_t region;
+        uint8_t *bitmap;
+        bool conflict = false;
+
+        for (uint32_t i = 0; i < input_count; i++) {
+            if (!used[i] && (best == input_count || boxes[i].score > boxes[best].score)) {
+                best = i;
+            }
+        }
+        if (best == input_count) {
+            break;
+        }
+        used[best] = true;
+
+        if (!video_osd_box_to_region(&boxes[best], src_width, src_height,
+                                     dst_width, dst_height, &region)) {
+            continue;
+        }
+
+        if (video_osd_regions_share_ctb(&region, &time_region)) {
+            continue;
+        }
+        for (uint32_t i = 0; i < accepted_count; i++) {
+            if (video_osd_regions_share_ctb(&region, &accepted[i])) {
+                conflict = true;
+                break;
+            }
+        }
+        if (conflict) {
+            continue;
+        }
+
+        bitmap = video_osd_box_bitmap_create(region.width, region.height);
+        if (bitmap == NULL) {
+            result = AVDK_ERR_NOMEM;
+            break;
+        }
+
+        result = h264_submit_bitmap(s_ctx.enc,
+                                    VIDEO_OSD_BOX_SLOT_FIRST + accepted_count,
+                                    bitmap, &region);
+        if (result != AVDK_ERR_OK) {
+            break;
+        }
+        accepted[accepted_count++] = region;
+    }
+
+    s_ctx.box_count = accepted_count;
+    rtos_unlock_mutex(&s_ctx.lock);
+    return result;
+}
+
+void video_osd_boxes_clear(void)
+{
+    if (!s_ctx.lock_inited) {
+        return;
+    }
+
+    rtos_lock_mutex(&s_ctx.lock);
+    if (s_ctx.box_count != 0U) {
+        video_osd_boxes_clear_locked();
+    }
+    rtos_unlock_mutex(&s_ctx.lock);
 }

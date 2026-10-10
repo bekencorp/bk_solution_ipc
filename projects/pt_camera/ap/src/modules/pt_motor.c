@@ -17,6 +17,7 @@
 #define PT_MOTOR_TICK_MS       2
 #define PT_MOTOR_PAN_DIV       3
 #define PT_MOTOR_TILT_DIV      3
+#define PT_MOTOR_SELF_CHECK_DIV 2
 
 /* Same pin map as the Tuya PTZ reference:
  * tilt = IN1..IN4 / low nibble, pan = IN5..IN8 / high nibble.
@@ -35,6 +36,9 @@ typedef struct {
     volatile uint8_t tilt_running;
     volatile uint8_t pan_dir;
     volatile uint8_t tilt_dir;
+    volatile bool self_check_fast;
+    volatile bool completion_armed;
+    volatile uint32_t command_generation;
     int pan;
     int tilt;
     int pan_goal;
@@ -44,6 +48,8 @@ typedef struct {
 } pt_motor_ctx_t;
 
 static pt_motor_ctx_t s_motor;
+static pt_motor_idle_cb_t s_idle_callback;
+static void *s_idle_user_data;
 
 static int pt_motor_clamp(int value, int min, int max)
 {
@@ -95,11 +101,17 @@ static void pt_motor_worker(void *arg)
 
     s_motor.thread_running = true;
     while (!s_motor.stop_thread) {
+        bool was_running = s_motor.pan_running || s_motor.tilt_running;
+        uint32_t generation = s_motor.command_generation;
+        uint32_t pan_div = s_motor.self_check_fast ?
+            PT_MOTOR_SELF_CHECK_DIV : PT_MOTOR_PAN_DIV;
+        uint32_t tilt_div = s_motor.self_check_fast ?
+            PT_MOTOR_SELF_CHECK_DIV : PT_MOTOR_TILT_DIV;
         uint8_t pan_val = 0;
         uint8_t tilt_val = 0;
 
         if (s_motor.pan_running && s_motor.pan != s_motor.pan_goal) {
-            if (++pan_tick >= PT_MOTOR_PAN_DIV) {
+            if (++pan_tick >= pan_div) {
                 pan_tick = 0;
                 if (s_motor.pan_dir) {
                     s_motor.pan++;
@@ -115,7 +127,7 @@ static void pt_motor_worker(void *arg)
         }
 
         if (s_motor.tilt_running && s_motor.tilt != s_motor.tilt_goal) {
-            if (++tilt_tick >= PT_MOTOR_TILT_DIV) {
+            if (++tilt_tick >= tilt_div) {
                 tilt_tick = 0;
                 if (s_motor.tilt_dir) {
                     s_motor.tilt++;
@@ -133,6 +145,12 @@ static void pt_motor_worker(void *arg)
         pt_motor_output(pan_val, tilt_val);
         if (!s_motor.pan_running && !s_motor.tilt_running) {
             pt_motor_shutdown_outputs();
+            if (was_running && s_motor.completion_armed &&
+                generation == s_motor.command_generation &&
+                s_idle_callback != NULL) {
+                s_motor.completion_armed = false;
+                s_idle_callback(s_idle_user_data);
+            }
         }
         rtos_delay_milliseconds(PT_MOTOR_TICK_MS);
     }
@@ -164,8 +182,8 @@ bk_err_t pt_motor_init(void)
 
     memset(&s_motor, 0, sizeof(s_motor));
     BK_RETURN_ON_ERR(pt_motor_gpio_init());
-    s_motor.pan = PT_MOTOR_MAX_PAN_STEP / 2;
-    s_motor.tilt = 572;
+    s_motor.pan = PT_MOTOR_DEFAULT_PAN_STEP;
+    s_motor.tilt = PT_MOTOR_DEFAULT_TILT_STEP;
     s_motor.pan_goal = s_motor.pan;
     s_motor.tilt_goal = s_motor.tilt;
 
@@ -206,6 +224,8 @@ bk_err_t pt_motor_stop(void)
         return BK_ERR_STATE;
     }
 
+    s_motor.command_generation++;
+    s_motor.completion_armed = false;
     s_motor.pan_running = 0;
     s_motor.tilt_running = 0;
     s_motor.pan_goal = s_motor.pan;
@@ -223,6 +243,8 @@ bk_err_t pt_motor_go_pos(int pan, int tilt)
     pan = pt_motor_clamp(pan, 0, PT_MOTOR_MAX_PAN_STEP);
     tilt = pt_motor_clamp(tilt, 0, PT_MOTOR_MAX_TILT_STEP);
 
+    s_motor.command_generation++;
+    s_motor.completion_armed = false;
     s_motor.pan_goal = pan;
     s_motor.tilt_goal = tilt;
     if (s_motor.pan != s_motor.pan_goal) {
@@ -233,6 +255,8 @@ bk_err_t pt_motor_go_pos(int pan, int tilt)
         s_motor.tilt_dir = s_motor.tilt_goal > s_motor.tilt;
         s_motor.tilt_running = 1;
     }
+    s_motor.completion_armed =
+        s_motor.pan_running || s_motor.tilt_running;
 
     return BK_OK;
 }
@@ -328,4 +352,18 @@ bk_err_t pt_motor_wait_idle(uint32_t timeout_ms)
     }
 
     return BK_OK;
+}
+
+void pt_motor_set_self_check_fast(bool enabled)
+{
+    s_motor.self_check_fast = enabled;
+    LOGI("self-check speed -> %s\r\n",
+         enabled ? "fast (4ms/step)" : "normal (6ms/step)");
+}
+
+void pt_motor_register_idle_callback(pt_motor_idle_cb_t callback,
+                                     void *user_data)
+{
+    s_idle_callback = callback;
+    s_idle_user_data = user_data;
 }

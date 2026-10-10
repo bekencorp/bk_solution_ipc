@@ -1,0 +1,12 @@
+menu "Smart IPC"
+
+    config SMART_IPC
+        bool "Build the smart_ipc component (IPC media control-channel doorbell leaf)"
+        depends on INTEGRATION_DOORBELL && !SMART_INTERCOM
+        default n
+        help
+            Enables the smart_ipc component sources. This leaf reuses
+            doorbell_common while carrying an IPC-specific copy of the legacy
+            smart_lock media control and TCP/UDP transfer path.
+
+endmenu

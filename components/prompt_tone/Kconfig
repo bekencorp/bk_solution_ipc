@@ -1,0 +1,10 @@
+menu "Prompt Tone"
+
+    config PROMPT_TONE
+        bool "Enable prompt tone player"
+        default n
+        help
+            Enable the common prompt tone player and four embedded PCM tones.
+            The embedded audio data uses about 203 KB of flash.
+
+endmenu

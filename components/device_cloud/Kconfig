@@ -1,0 +1,11 @@
+menu "Device Cloud"
+
+    config DEVICE_CLOUD
+        bool "Common device cloud provisioning and MQTT connectivity"
+        depends on COREMQTT_CLIENT
+        default n
+        help
+            Enable the first-stage extracted cloud provisioning, MQTT,
+            upload-url and motion event publishing flow.
+
+endmenu

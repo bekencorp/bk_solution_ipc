@@ -575,18 +575,18 @@ void PersonDetectModel::resourceLoad(void)
     format = kPersonModelFormat;
 
     model_type = AVDK_NN_MODEL_TYPE_NPU;
-    model_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB;
+    model_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
     model_flash_data = (uint8_t *)person_detection_vela_tflite;
     model_flash_data_size = person_detection_vela_tflite_len;
     model_data = (uint8_t *)person_detection_vela_tflite;
     model_data_size = person_detection_vela_tflite_len;
 
-    fast_ram_type = AVDK_NN_MEM_TYPE_HSRAM;
+    fast_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
     fast_ram_data_size = kPersonScratchSize;
     fast_ram_data = NULL;
 
     arena_data_size = kPersonArenaSize;
-    arena_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB;
+    arena_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
     arena_ram_data = NULL;
 
     MicroPrintf("PersonDetection resourceLoad model=%u arena=%u scratch=%u format=%u\r\n",

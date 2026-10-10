@@ -9,11 +9,19 @@ if (CONFIG_INTEGRATION_DOORBELL_KVS)
 		src/doorbell_kvs_network_transfer.c
 	)
 elseif (CONFIG_INTEGRATION_DOORBELL)
-	list(APPEND srcs
-		src/doorbell_core.c
-		src/doorbell_boarding.c
-		src/doorbell_network.c
-	)
+	if (CONFIG_BLE_BOARDING_JSON_PROFILE)
+		list(APPEND srcs
+			src/doorbell_core_v2.c
+			src/doorbell_boarding_v2.c
+			src/doorbell_network.c
+		)
+	else()
+		list(APPEND srcs
+			src/doorbell_core.c
+			src/doorbell_boarding.c
+			src/doorbell_network.c
+		)
+	endif()
 	if (CONFIG_MDS_SNAPSHOT)
 		list(APPEND srcs src/doorbell_snapshot_sd.c)
 	endif()

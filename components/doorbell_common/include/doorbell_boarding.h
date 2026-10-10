@@ -47,6 +47,9 @@ typedef struct
     uint16_t channel;
 } doorbell_boarding_info_t;
 
+#if CONFIG_BLE_BOARDING_JSON_PROFILE
+typedef void (*doorbell_json_rx_cb_t)(const uint8_t *data, uint16_t length, void *user_data);
+#endif
 
 int doorbell_boarding_init(void);
 void doorbell_boarding_event_notify(uint16_t opcode, int status);
@@ -54,5 +57,8 @@ void doorbell_boarding_ble_disable(void);
 int doorbell_boarding_notify(uint8_t *data, uint16_t length);
 void doorbell_boarding_event_notify_with_data(uint16_t opcode, int status, char *payload, uint16_t length);
 void doorbell_boarding_operation_handle(uint16_t opcode, uint16_t length, uint8_t *data);
+#if CONFIG_BLE_BOARDING_JSON_PROFILE
+void doorbell_register_json_rx_cb(doorbell_json_rx_cb_t cb, void *user_data);
+#endif
 
 #endif

@@ -1,6 +1,8 @@
 #ifndef __DOORBELL_COMM_H__
 #define __DOORBELL_COMM_H__
 
+#include <common/bk_err.h>
+
 #define UVC_DEVICE_ID (0xFDF6)
 
 typedef enum
@@ -35,11 +37,11 @@ typedef enum
     DBEVT_VOICE_EVENT,
 #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
     DBEVT_SET_SERVER_NET_INFO,
+#endif
     DBEVT_LAN_TCP_SERVICE_STOP,
     DBEVT_LAN_UDP_SERVICE_STOP,
     DBEVT_LAN_TCP_SERVICE_STOP_RESPONSE,
     DBEVT_LAN_UDP_SERVICE_STOP_RESPONSE,
-#endif
 } dbevt_t;
 
 typedef enum
@@ -57,6 +59,10 @@ typedef struct
     uint32_t param;
 } doorbell_msg_t;
 
+typedef void (*doorbell_event_cb_t)(dbevt_t event,
+                                    bk_err_t result,
+                                    void *user_data);
+
 typedef enum
 {
     DB_TURN_OFF,
@@ -67,6 +73,13 @@ typedef enum
 
 
 bk_err_t doorbell_send_msg(doorbell_msg_t *msg);
+bk_err_t doorbell_register_event_cb(doorbell_event_cb_t cb,
+                                    void *user_data);
+bk_err_t doorbell_start_p2p_cs2_service(const char *did,
+                                        const char *api_license,
+                                        const char *key,
+                                        const char *init_string);
+void doorbell_clear_p2p_cs2_started(void);
 
 void doorbell_core_init(void);
 

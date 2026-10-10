@@ -29,8 +29,8 @@ typedef struct {
 } pt_face_detect_result_t;
 
 bk_err_t pt_face_detect_init(void);
-bk_err_t pt_face_detect_start(void);
-bk_err_t pt_face_detect_stop(void);
+bk_err_t pt_face_detect_run_frame(const uint8_t *frame, uint32_t frame_len,
+                                  pt_face_detect_result_t *result);
 bk_err_t pt_face_detect_get_result(pt_face_detect_result_t *result);
 
 #ifdef __cplusplus

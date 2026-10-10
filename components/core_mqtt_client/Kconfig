@@ -1,0 +1,10 @@
+menu "Core MQTT Client"
+
+    config COREMQTT_CLIENT
+        bool "Enable Core MQTT client wrapper"
+        depends on COREMQTT
+        default n
+        help
+            Enable the common coreMQTT client wrapper component.
+
+endmenu

@@ -44,4 +44,5 @@ menu "Doorbell Common"
         config H264_QP_PRESET_LAN_HD
             bool "LAN HD: 3Mbps, I[18,36], P[22,38]"
     endchoice
+
 endmenu
