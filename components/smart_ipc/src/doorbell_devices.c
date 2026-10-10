@@ -510,7 +510,6 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
     }
     else
     {
-#if !CONFIG_PT_TRACKING
         {
             /* Camera is kept on by the platform; doorbell only attaches its
              * encode/transfer pipeline to the existing ISP path. */
@@ -520,7 +519,6 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
                 goto err;
             }
         }
-#endif
 
         ret = devices_mgmt_set_display_source(DISPLAY_STREAM_ID_MIPI_CSI, NULL);
 
@@ -655,10 +653,8 @@ err:
         info->encode_handle = NULL;
         app_h264e_turn_off();
 #endif
-#if !CONFIG_PT_TRACKING
 #ifdef CONFIG_MDS_SNAPSHOT
         (void)bk_snapshot_sw_deinit();
-#endif
 #endif
     }
 
@@ -742,15 +738,9 @@ int doorbell_camera_turn_off(void)
 #endif
 
 #ifdef CONFIG_MDS_SNAPSHOT
-#if !CONFIG_PT_TRACKING
         (void)bk_snapshot_sw_deinit();
 #endif
-#endif
-#if !CONFIG_PT_TRACKING
         ret = BK_OK;
-#else
-        ret = BK_OK;
-#endif
 
     }
 
