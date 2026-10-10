@@ -20,12 +20,6 @@ set(srcs
     src/modules/pt_person_follow.c
 )
 
-if (CONFIG_PT_TRACKING)
-    list(APPEND srcs
-        src/modules/pt_face_detect.cc
-    )
-endif()
-
 if (CONFIG_AUD_PARAM_CTRL)
     list(APPEND incs ./audio_param)
     list(APPEND srcs audio_param/audio_para.c)
