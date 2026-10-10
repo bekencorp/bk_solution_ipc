@@ -13,6 +13,7 @@
 #include "isp_frame_capture_config.h"
 #include "isp_frame_priv.h"
 #include "isp_frame_project.h"
+#include "isp_flexa_frame.h"
 #include "usr_cfg.h"
 
 #define TAG "isp_frame_proj"
@@ -296,6 +297,8 @@ static void cli_isp_frame_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc
         LOGI("=== ISP module (capture / image stream) ===\n");
         LOGI("  isp_frame server start [720p|1080p] [fps]\n");
         LOGI("  isp_frame server stop\n");
+        LOGI("  isp_frame alpha set <0-256> | mode auto|manual | get\n");
+        LOGI("  isp_frame alpha tbl get | set <a-n> <0-255> [...]\n");
         LOGI("  PC: start -> preview (1 frame) -> captureFrames (N frames) on TCP %u\n",
              NTWK_TRANS_TCP_VIDEO_PORT);
         LOGI("=== H264E module (separate) ===\n");
@@ -327,18 +330,104 @@ static void cli_isp_frame_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc
 
     if (os_strcmp(argv[1], "alpha") == 0) {
         if (argc < 3) {
-            LOGI("usage: isp_frame alpha set [0-256]\n");
+            LOGI("usage:\n");
+            LOGI("  isp_frame alpha set <0-255>     (manual mode)\n");
+            LOGI("  isp_frame alpha mode auto|manual\n");
+            LOGI("  isp_frame alpha get\n");
+            LOGI("  isp_frame alpha tbl get\n");
+            LOGI("  isp_frame alpha tbl set <a-n> <0-255> [<a-n> <0-255> ...]\n");
             return;
         }
-        uint32_t alpha = (uint32_t)os_strtoul(argv[2], NULL, 10);
-        if (alpha > 256) {
-            LOGI("alpha must be between 0 and 255\n");
+
+        if (os_strcmp(argv[2], "get") == 0) {
+            LOGI("dnr alpha=%u mode=%s\n",
+                 isp_dnr_blend_alpha_get(),
+                 isp_dnr_blend_alpha_mode_get() == ISP_DNR_ALPHA_MODE_AUTO ? "auto" : "manual");
             return;
         }
-        LOGI("set dnr blend alpha to %u\n", alpha);
-        void isp_dnr_blend_alpha_set(uint32_t alpha);
-        isp_dnr_blend_alpha_set(alpha);
-        return;
+
+        if (os_strcmp(argv[2], "mode") == 0) {
+            if (argc < 4) {
+                LOGI("usage: isp_frame alpha mode auto|manual\n");
+                return;
+            }
+            if (os_strcmp(argv[3], "auto") == 0) {
+                isp_dnr_blend_alpha_mode_set(ISP_DNR_ALPHA_MODE_AUTO);
+                LOGI("dnr alpha mode -> auto (ISO + intra_cu8 decision tree)\n");
+            } else if (os_strcmp(argv[3], "manual") == 0) {
+                isp_dnr_blend_alpha_mode_set(ISP_DNR_ALPHA_MODE_MANUAL);
+                LOGI("dnr alpha mode -> manual (alpha=%u)\n", isp_dnr_blend_alpha_get());
+            } else {
+                LOGI("usage: isp_frame alpha mode auto|manual\n");
+            }
+            return;
+        }
+
+        if (os_strcmp(argv[2], "tbl") == 0) {
+            if (argc < 4) {
+                LOGI("usage: isp_frame alpha tbl get | set <a-n> <0-255> [...]\n");
+                return;
+            }
+            if (os_strcmp(argv[3], "get") == 0) {
+                isp_dnr_alpha_param_dump();
+                return;
+            }
+            if (os_strcmp(argv[3], "set") == 0) {
+                int i;
+
+                if (argc < 6 || ((argc - 4) & 1) != 0) {
+                    LOGI("usage: isp_frame alpha tbl set <a-n> <0-255> [<a-n> <0-255> ...]\n");
+                    return;
+                }
+                for (i = 4; i + 1 < argc; i += 2) {
+                    char name;
+                    uint32_t value;
+
+                    if (argv[i][0] == '\0' || argv[i][1] != '\0') {
+                        LOGI("param name must be a single letter a-n: %s\n", argv[i]);
+                        return;
+                    }
+                    name = argv[i][0];
+                    value = (uint32_t)os_strtoul(argv[i + 1], NULL, 10);
+                    if (value > 255) {
+                        LOGI("alpha leaf must be 0-255\n");
+                        return;
+                    }
+                    if (isp_dnr_alpha_param_set(name, value) != BK_OK) {
+                        LOGI("invalid param name: %c (use a-n)\n", name);
+                        return;
+                    }
+                    LOGI("set %c=%u\n", name, value);
+                }
+                isp_dnr_alpha_param_dump();
+                return;
+            }
+            LOGI("usage: isp_frame alpha tbl get | set <a-n> <0-255> [...]\n");
+            return;
+        }
+
+        /* isp_frame alpha set <n>  or  isp_frame alpha <n> */
+        {
+            const char *val_str = argv[2];
+            uint32_t alpha;
+
+            if (os_strcmp(argv[2], "set") == 0) {
+                if (argc < 4) {
+                    LOGI("usage: isp_frame alpha set <0-255>\n");
+                    return;
+                }
+                val_str = argv[3];
+            }
+
+            alpha = (uint32_t)os_strtoul(val_str, NULL, 10);
+            if (alpha > 255) {
+                LOGI("alpha must be between 0 and 255\n");
+                return;
+            }
+            isp_dnr_blend_alpha_set(alpha);
+            LOGI("set dnr blend alpha to %u (manual mode)\n", alpha);
+            return;
+        }
     }
 
     // External function declarations for ISP tuning server

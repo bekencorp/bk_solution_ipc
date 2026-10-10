@@ -58,10 +58,191 @@ static isp_flexa_frame_ctx_t s_flexa_ctx;
 #define DNR_BLEND_ALPHA_MAX (256U)
 
 __attribute__((used)) static volatile uint32_t dnr_alpha = 100;
+static volatile isp_dnr_alpha_mode_t dnr_alpha_mode = ISP_DNR_ALPHA_MODE_AUTO;
 
 void isp_dnr_blend_alpha_set(uint32_t alpha)
 {
+    dnr_alpha_mode = ISP_DNR_ALPHA_MODE_MANUAL;
     dnr_alpha = alpha > DNR_BLEND_ALPHA_MAX ? DNR_BLEND_ALPHA_MAX : alpha;
+}
+
+uint32_t isp_dnr_blend_alpha_get(void)
+{
+    return dnr_alpha;
+}
+
+void isp_dnr_blend_alpha_mode_set(isp_dnr_alpha_mode_t mode)
+{
+    if (mode > ISP_DNR_ALPHA_MODE_AUTO)
+    {
+        return;
+    }
+    dnr_alpha_mode = mode;
+}
+
+isp_dnr_alpha_mode_t isp_dnr_blend_alpha_mode_get(void)
+{
+    return dnr_alpha_mode;
+}
+
+/*
+ * Decision-tree leaf alphas a..n (tunable via CLI).
+ *   a-d: ISO >= HIGH, by descending motion
+ *   e-h: ISO >= MID
+ *   i-k: ISO >= LOW
+ *   l-n: ISO <  LOW
+ */
+#define DNR_ALPHA_PARAM_CNT 15U
+
+static uint32_t s_dnr_alpha_param[DNR_ALPHA_PARAM_CNT] = {
+    140U, 110U, 80U, 50U,    /* a b c d */
+    190U, 190U, 110U, 80U,   /* e f g h */
+    230U, 200U, 160U, 110U,  /* i j k l */
+    230U, 200U, 140U,        /* m n o   */
+};
+
+static int isp_dnr_alpha_param_index(char name)
+{
+    if (name >= 'A' && name <= 'O')
+    {
+        name = (char)(name - 'A' + 'a');
+    }
+    if (name < 'a' || name > 'o')
+    {
+        return -1;
+    }
+    return (int)(name - 'a');
+}
+
+bk_err_t isp_dnr_alpha_param_get(char name, uint32_t *value)
+{
+    int idx = isp_dnr_alpha_param_index(name);
+
+    if (idx < 0 || value == NULL)
+    {
+        return BK_ERR_PARAM;
+    }
+    *value = s_dnr_alpha_param[idx];
+    return BK_OK;
+}
+
+bk_err_t isp_dnr_alpha_param_set(char name, uint32_t value)
+{
+    int idx = isp_dnr_alpha_param_index(name);
+
+    if (idx < 0)
+    {
+        return BK_ERR_PARAM;
+    }
+    s_dnr_alpha_param[idx] = value > DNR_BLEND_ALPHA_MAX ? DNR_BLEND_ALPHA_MAX : value;
+    return BK_OK;
+}
+
+void isp_dnr_alpha_param_dump(void)
+{
+    const uint32_t *p = s_dnr_alpha_param;
+
+    LOGI("dnr alpha tbl: a=%u b=%u c=%u d=%u e=%u f=%u g=%u h=%u\n",
+         p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+    LOGI("               i=%u j=%u k=%u l=%u m=%u n=%u o=%u\n",
+         p[8], p[9], p[10], p[11], p[12], p[13], p[14]);
+}
+
+#define DNR_AUTO_ISO_HIGH       2400U
+#define DNR_AUTO_ISO_MID        1600U
+#define DNR_AUTO_ISO_LOW         300U
+
+static uint32_t isp_dnr_alpha_decide(uint32_t iso, uint32_t intra_cu8)
+{
+    const uint32_t *p = s_dnr_alpha_param;
+
+    if (iso >= DNR_AUTO_ISO_HIGH)
+    {
+        if (intra_cu8 >= 800)
+        {
+            return p[0]; /* a */
+        }
+        if (intra_cu8 >= 600)
+        {
+            return p[1]; /* b */
+        }
+        if (intra_cu8 >= 400)
+        {
+            return p[2]; /* c */
+        }
+        return p[3]; /* d */
+    }
+    if (iso >= DNR_AUTO_ISO_MID)
+    {
+        if (intra_cu8 >= 600)
+        {
+            return p[4]; /* e */
+        }
+        if (intra_cu8 >= 400)
+        {
+            return p[5]; /* f */
+        }
+        if (intra_cu8 >= 250)
+        {
+            return p[6]; /* g */
+        }
+        return p[7]; /* h */
+    }
+    if (iso >= DNR_AUTO_ISO_LOW)
+    {
+        if(intra_cu8 >= 400)
+        {
+            return p[8]; /* i */
+        }
+        if (intra_cu8 >= 250)
+        {
+            return p[9]; /* j */
+        }
+        if (intra_cu8 >= 150)
+        {
+            return p[10]; /* k */
+        }
+        return p[11]; /* l */
+    }
+    if (intra_cu8 >= 200)
+    {
+        return p[12]; /* m */
+    }
+    if (intra_cu8 >= 100)
+    {
+        return p[13]; /* n */
+    }
+    return p[14]; /* o */
+}
+
+/* Provided by h264e_stream_project.c; last encoded frame's motion proxy. */
+uint32_t h264e_get_intra_cu8_num(void);
+
+/*
+ * Runs on the assembler worker (not MI ISR). Updates dnr_alpha for the next
+ * frame when AUTO mode is selected.
+ */
+static void isp_dnr_alpha_auto_eval(void)
+{
+    bk_isp_camera_exposure_info_t exp = {0};
+    uint32_t iso = 0;
+    uint32_t intra = 0;
+    
+    if (dnr_alpha_mode != ISP_DNR_ALPHA_MODE_AUTO)
+    {
+        return;
+    }
+    if (app_isp_camera_query_exposure_info(&exp) == AVDK_ERR_OK)
+    {
+        iso = exp.iso;
+    }
+
+    intra = h264e_get_intra_cu8_num();
+    
+    if(intra != 0){
+        dnr_alpha = isp_dnr_alpha_decide(iso, intra);
+    }
+    LOGI("dnr_alpha: %u, iso: %u, intra: %u\n", dnr_alpha, iso, intra);
 }
 
 __attribute__((section(".itcm")))
@@ -263,6 +444,8 @@ static void isp_flexa_frame_worker(beken_thread_arg_t arg)
         {
             break;
         }
+
+        isp_dnr_alpha_auto_eval();
 
         if (ctx->ready_cb != NULL)
         {

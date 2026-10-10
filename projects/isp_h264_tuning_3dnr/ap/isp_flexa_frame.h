@@ -42,6 +42,38 @@ uint8_t *isp_flexa_frame_buffer(uint8_t index);
 /** @brief Assembled frame size in bytes (NV12, width * height * 3 / 2). */
 uint32_t isp_flexa_frame_size(void);
 
+typedef enum {
+    ISP_DNR_ALPHA_MODE_MANUAL = 0, /**< CLI / isp_dnr_blend_alpha_set() owns alpha */
+    ISP_DNR_ALPHA_MODE_AUTO   = 1, /**< ISO + intra_cu8_num decision tree owns alpha */
+} isp_dnr_alpha_mode_t;
+
+/** @brief Manual blend weight of the current frame, alpha in [0,256]. Switches to MANUAL. */
+void isp_dnr_blend_alpha_set(uint32_t alpha);
+
+/** @brief Return the blend weight currently applied by the assembler ISR. */
+uint32_t isp_dnr_blend_alpha_get(void);
+
+/** @brief Select manual or automatic alpha policy. */
+void isp_dnr_blend_alpha_mode_set(isp_dnr_alpha_mode_t mode);
+
+/** @brief Return the currently selected alpha policy. */
+isp_dnr_alpha_mode_t isp_dnr_blend_alpha_mode_get(void);
+
+/**
+ * @brief Get one auto-tree leaf alpha ('a'..'n').
+ * @return BK_OK on success, BK_ERR_PARAM if name is out of range.
+ */
+bk_err_t isp_dnr_alpha_param_get(char name, uint32_t *value);
+
+/**
+ * @brief Set one auto-tree leaf alpha ('a'..'n'), clamped to [0,255].
+ * @return BK_OK on success, BK_ERR_PARAM if name is out of range.
+ */
+bk_err_t isp_dnr_alpha_param_set(char name, uint32_t value);
+
+/** @brief Log all leaf alphas a..n (for CLI dump). */
+void isp_dnr_alpha_param_dump(void);
+
 #ifdef __cplusplus
 }
 #endif

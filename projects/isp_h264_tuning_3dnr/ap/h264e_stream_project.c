@@ -950,3 +950,20 @@ uint32_t h264e_is_encoding_iframe(void)
 
     return vcenc_h264_is_encoding_iframe(enc_instance);
 }
+
+uint32_t h264e_get_intra_cu8_num(void)
+{
+    bk_h264_encode_stream_info_t stream_info = {0};
+    bk_h264_encode_ctlr_handle_t handle = s_project_ctx.enc_handle;
+
+    if (handle == NULL) {
+        return 0;
+    }
+
+    if (bk_h264_encode_ioctl(handle, BK_H264_ENCODE_IOCTL_GET_STREAM_INFO,
+                             &stream_info) != AVDK_ERR_OK) {
+        return 0;
+    }
+
+    return stream_info.intra_cu8_num;
+}
