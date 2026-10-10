@@ -322,7 +322,6 @@ static bk_err_t pt_monitor_service_upload_jpeg(frame_buffer_t *jpeg_frame)
                                     jpeg_frame);
     if (ret != BK_OK) {
         LOGW("upload motion jpeg failed: %d\r\n", ret);
-        bk_frame_buffer_free(jpeg_frame);
     }
     return ret;
 }
