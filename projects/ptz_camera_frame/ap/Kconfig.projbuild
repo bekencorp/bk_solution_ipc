@@ -1,0 +1,54 @@
+menu "PTZ Camera Frame Configuration"
+
+    config PT_MP_H264_FRAME_MODE
+        bool "MP path: frame-mode H264 with line-interrupt temporal NDR"
+        default y
+        help
+            Feed the H264 encoder whole frames assembled by a project-local
+            temporal NDR (3D noise reduction) stage instead of letting the stock
+            flexa bond drive the encoder slice by slice. The ISP MP channel runs
+            in flexa (line) mode and the blend is done in the 16-line interrupt
+            against a retained history frame, so the denoise cost is amortised
+            across the frame rather than paid as one whole-frame PSRAM pass -
+            that is what makes 1920x1080@20fps reachable. When unset this
+            project is functionally identical to ptz_camera: the stock flexa
+            ISP->H264 bond with no denoise.
+
+            The name is checked by components/smart_ipc/src/doorbell_devices.c,
+            which dispatches to this project's codec bring-up; do not rename it.
+
+    if PT_MP_H264_FRAME_MODE
+
+    config PT_DNR_LINE_BOOST_ISP_IRQ
+        bool "Raise the ISP MI interrupt priority"
+        default y
+        help
+            The 16-line interrupt must retire within (buf_cnt - 1) segment
+            periods (~940us at 1080p20) or the MI overwrites the ring segment it
+            is still reading. At the default priority a single long peer ISR can
+            push it past that deadline. Disable only when investigating latency
+            regressions in other drivers.
+
+    config PT_DNR_LINE_ISP_IRQ_PRIO
+        int "ISP MI interrupt priority"
+        depends on PT_DNR_LINE_BOOST_ISP_IRQ
+        range 0 7
+        default 5
+        help
+            Smaller is more urgent. The platform default for peripherals is 6.
+
+    config PT_DNR_LINE_DROP_ON_IFRAME
+        bool "Drop the frame being assembled while an I-frame is encoding"
+        default y
+        help
+            An I-frame encode saturates the memory bus long enough that the
+            remaining segments of the frame being assembled would miss the ring
+            wrap deadline and tear. Abandoning the frame costs one frame per GOP
+            and keeps the output clean.
+
+            Only applies while NDR blending is active; the gated-off bypass is
+            pure DMA and is never dropped.
+
+    endif
+
+endmenu
