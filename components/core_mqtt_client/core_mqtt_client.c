@@ -27,6 +27,7 @@
 #include <components/event.h>
 #include <components/netif.h>
 #include <modules/wifi_types.h>
+#include <lwip/sockets.h>
 #include "common/bk_err.h"
 #include "sdkconfig.h"
 
@@ -85,6 +86,21 @@ static void *s_message_user_data = NULL;
 static core_mqtt_publish_message_t *s_publish_head = NULL;
 static core_mqtt_publish_message_t *s_publish_tail = NULL;
 static size_t s_publish_count = 0;
+
+/*
+ * Wake the MQTT worker without tearing down the shared TLS context here.
+ * The worker owns TLS cleanup in core_mqtt_client_cleanup_session().
+ */
+static void core_mqtt_client_interrupt_socket(void)
+{
+	int sock = s_net_ctx.socket;
+
+	s_net_ctx.socket = -1;
+	if (sock >= 0) {
+		shutdown(sock, SHUT_RDWR);
+		close(sock);
+	}
+}
 
 static void core_mqtt_client_sync_wifi_ip_state(void)
 {
@@ -955,7 +971,7 @@ int core_mqtt_client_destroy(void)
 
 	BK_LOGI(TAG, "destroy mqtt session\r\n");
 	s_mqtt_running = 0;
-	core_mqtt_transport_abort(&s_net_ctx);
+	core_mqtt_client_interrupt_socket();
 
 	while (s_mqtt_started && waited < CORE_MQTT_DESTROY_WAIT_MS) {
 		rtos_delay_milliseconds(20);
