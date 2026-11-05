@@ -79,6 +79,11 @@ enum {
 /* Not exported by any SDK header, same as in the reference project. */
 void arch_interrupt_set_priority(uint32_t int_number, uint32_t int_priority);
 
+/* ISP_MI interrupt priority while the 3DNR assembler runs (smaller is more
+ * urgent) and the platform default it is restored to on stop. */
+#define PT_DNR_ISP_MI_IRQ_PRIO_BOOST   5
+#define PT_DNR_ISP_MI_IRQ_PRIO_DEFAULT 6
+
 typedef struct {
 	uint8_t  started;
 	uint16_t width;
@@ -112,9 +117,6 @@ typedef struct {
 	volatile uint8_t want_on;
 	volatile uint8_t blend_on;
 	volatile uint32_t blend_alpha;
-	/* Latched the same way, so the guard cannot change mid-frame and leave
-	 * some segments blended and the rest abandoned. */
-	volatile uint8_t iframe_guard;
 
 	isp_control_t *isp_control;
 	bk_isp_camera_ctlr_handle_t cam_handle;
@@ -307,30 +309,6 @@ static int pt_dnr_alpha_decide_index(uint32_t iso, uint32_t intra)
 	return 14;    /* o */
 }
 
-#if CONFIG_PT_DNR_LINE_DROP_ON_IFRAME
-static uint32_t s_iframe_guard = 1;
-
-void pt_frame_dnr_iframe_guard_set(uint8_t on)
-{
-	__atomic_store_n(&s_iframe_guard, on ? 1U : 0U, __ATOMIC_RELEASE);
-}
-
-uint8_t pt_frame_dnr_iframe_guard_get(void)
-{
-	return (uint8_t)__atomic_load_n(&s_iframe_guard, __ATOMIC_ACQUIRE);
-}
-#else
-void pt_frame_dnr_iframe_guard_set(uint8_t on)
-{
-	(void)on;
-}
-
-uint8_t pt_frame_dnr_iframe_guard_get(void)
-{
-	return 0;
-}
-#endif
-
 void pt_frame_dnr_mode_set(pt_frame_dnr_mode_t mode)
 {
 	if (mode > PT_FRAME_DNR_MODE_MANUAL_ON) {
@@ -475,7 +453,6 @@ static uint32_t pt_dnr_query_intra_cu8(pt_frame_dnr_ctx_t *ctx)
 	return stream_info.intra_cu8_num;
 }
 
-#if CONFIG_PT_DNR_LINE_DROP_ON_IFRAME
 uint32_t vcenc_h264_is_encoding_iframe(void *vcenc_inst);
 avdk_err_t bk_h264_encode_frame_ctlr_handle_to_instance(bk_h264_encode_ctlr_handle_t handle,
 							void **instance);
@@ -493,7 +470,6 @@ static uint32_t pt_dnr_is_encoding_iframe(pt_frame_dnr_ctx_t *ctx)
 	}
 	return vcenc_h264_is_encoding_iframe(instance);
 }
-#endif
 
 /*
  * Runs in the ISP MI interrupt. The ring holds ring_seg_cnt segments and the MI
@@ -556,7 +532,6 @@ static void pt_frame_dnr_line_isr(uint32_t sequence, uint32_t line, uint8_t chnl
 		return;
 	}
 
-#if CONFIG_PT_DNR_LINE_DROP_ON_IFRAME
 	/*
 	 * An I-frame encode saturates the bus for long enough that the remaining
 	 * segments of this frame would miss the ring wrap deadline. Abandon the
@@ -567,18 +542,17 @@ static void pt_frame_dnr_line_isr(uint32_t sequence, uint32_t line, uint8_t chnl
 	 * moves two thirds of the bus traffic and runs no CPU work, so guarding
 	 * it would cost a frame per GOP for nothing.
 	 *
-	 * Turning the guard off does not buy the frame back: measured against a
-	 * 735us segment period, a blend during an I-frame takes about 13ms
-	 * instead of the usual 400us, the frame loses some twenty line
+	 * Not guarding the blend does not buy the frame back either: measured
+	 * against a 735us segment period, a blend during an I-frame takes about
+	 * 13ms instead of the usual 400us, the frame loses some twenty line
 	 * interrupts and the ISP reports it short anyway. The guard only makes
-	 * the loss deterministic, which is why it stays on by default.
+	 * the loss deterministic, which is why it is unconditional.
 	 */
-	if (ctx->iframe_guard && pt_dnr_is_encoding_iframe(ctx)) {
+	if (pt_dnr_is_encoding_iframe(ctx)) {
 		ctx->corrupt_reason = PT_DNR_DROP_IFRAME;
 		ctx->frame_corrupt = 1;
 		return;
 	}
-#endif
 
 	uint8_t *phis_y = ctx->frame[ctx->fill_index ^ 1] + row0 * iwidth;
 	uint8_t *phis_uv = ctx->frame[ctx->fill_index ^ 1] + (uint32_t)iwidth * iheight + row0 * iwidth / 2;
@@ -664,7 +638,6 @@ static void pt_frame_dnr_end_isr(uint32_t sequence, uint32_t line, uint8_t chnl,
 	 * across all of that frame's segments. */
 	ctx->blend_on = ctx->want_on;
 	ctx->blend_alpha = __atomic_load_n(&s_dnr_alpha, __ATOMIC_RELAXED);
-	ctx->iframe_guard = pt_frame_dnr_iframe_guard_get();
 
 	/*
 	 * Prefetch segment 0 of the history the next frame will blend against.
@@ -844,7 +817,6 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 	ctx->want_on = 0;
 	ctx->blend_on = 0;
 	ctx->blend_alpha = pt_frame_dnr_alpha_get();
-	ctx->iframe_guard = pt_frame_dnr_iframe_guard_get();
 
 	ret = pt_frame_dnr_buffers_alloc(ctx);
 	if (ret != BK_OK) {
@@ -903,14 +875,13 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 		LOGW("MP channel acquire failed, camera reader will log flexa errors\r\n");
 	}
 
-#if CONFIG_PT_DNR_LINE_BOOST_ISP_IRQ
 	/*
 	 * The line ISR has to retire within (buf_cnt - 1) segment periods (~940us
 	 * at 1080p20). At the default priority a single long peer ISR can push it
-	 * past that, so raise ISP_MI above the other peripherals.
+	 * past that, so raise ISP_MI above the other peripherals. The stop path
+	 * restores the platform default (6) so later stock sessions are unaffected.
 	 */
-	arch_interrupt_set_priority(INT_SRC_ISP_MI, CONFIG_PT_DNR_LINE_ISP_IRQ_PRIO);
-#endif
+	arch_interrupt_set_priority(INT_SRC_ISP_MI, PT_DNR_ISP_MI_IRQ_PRIO_BOOST);
 
 	ret = bk_isp_camera_register_isr_callback(ctx->cam_handle, ISR_TYPE_16LINE_DONE,
 						  pt_frame_dnr_line_isr, ctx);
@@ -968,6 +939,11 @@ bk_err_t pt_frame_dnr_line_stop(void)
 
 	(void)bk_isp_camera_deregister_isr_callback(ctx->cam_handle, ISR_TYPE_16LINE_DONE, ctx);
 	(void)bk_isp_camera_deregister_isr_callback(ctx->cam_handle, ISR_TYPE_FRAME_COMPLETE, ctx);
+
+	/* Restore the platform-default ISP_MI priority (6) raised at start, so a
+	 * following stock (non-3DNR) session runs with the same interrupt
+	 * priorities as before the 3DNR session. */
+	arch_interrupt_set_priority(INT_SRC_ISP_MI, PT_DNR_ISP_MI_IRQ_PRIO_DEFAULT);
 
 	if (ctx->channel_acquired) {
 		(void)pt_frame_dnr_channel_control(ctx, BK_CAM_IOCTL_CHANNEL_RELEASE);

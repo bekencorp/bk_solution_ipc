@@ -4,7 +4,7 @@
 
 ## 1. 工程简介
 
-`ptz_camera` 是面向 BK7259 云台网络摄像机的示例工程，集成 MIPI 摄像头、双轴步进电机、BLE/二维码配网、设备云连接、移动侦测、人形检测与自动跟随、日夜模式切换、红外灯/白光灯控制和远程设备控制。
+`ptz_camera` 是面向 BK7259 云台网络摄像机的示例工程，集成 MIPI 摄像头、双轴步进电机、BLE/二维码配网、设备云连接、移动侦测、人形检测与自动跟随、日夜模式切换、红外灯/白光灯控制、远程设备控制，以及可选的运行时选择 3DNR（时域降噪）视频链路。
 
 工程基于 BK7259 AP/CP 双核架构。AP 运行摄像头、AI、云台和网络业务，CP 提供基础控制能力。当前默认配置为 Always-on 工作模式，不进入 AP 掉电保活流程。
 
@@ -18,6 +18,7 @@
 - **二维码配网**：使用 ISP SP `640×360 NV12` 图像和 ZBar 解码配网二维码；
 - **设备云连接**：解析二维码中的 Wi-Fi 和设备注册参数，完成联网、绑定和在线连接；
 - **工作摄像头**：ISP MP 使用 `1920×1080 NV12 Flexa`，SP 使用 `320×180 NV12`；
+- **3DNR（可选）**：MP 视频链路的行中断时域降噪，可通过客户端 App 或 UART CLI 按会话选择（默认关闭）；
 - **移动侦测**：对 SP 灰度数据执行帧间检测，触发时编码 `320×180 JPEG` 并上传设备云；
 - **人形检测**：使用 `320×180` 灰度输入运行 TFLite Micro 人形检测；
 - **自动跟随**：根据人形框位置驱动水平/垂直步进电机，使目标保持在画面中心区域；
@@ -165,6 +166,62 @@ Wi-Fi 和设备云事件日志。
 默认日转夜亮度阈值为 1000，夜转日阈值为 2000；连续 6 次满足条件后才切换，
 避免环境亮度临界波动造成频繁切换。
 
+### 3.5 3DNR 时域降噪
+
+MP 视频链路支持可选的 3DNR（时域降噪）管线，分为三层控制：
+
+| 层级 | 开关 | 作用 |
+| --- | --- | --- |
+| 编译期 | `CONFIG_PTZ_CAMERA_3DNR_SUPPORT`（默认 `y`） | 链接 `ap/src/3dnr/` 下的 3DNR 框架代码 |
+| 会话级 | RAM mode flag，由客户端（`DBCMD_SET_3DNR`）或 CLI（`pt_dnr mode on/off`）设置 | 选择本次摄像头会话使用的管线；camera 启动时读取一次并锁定整个会话 |
+| 管线内 | `pt_dnr auto\|on\|off` | 控制 3DNR 管线内部是否执行混合（blend） |
+
+mode flag 默认为**关**（stock 路径），仅保存在 RAM 中，重启后恢复默认；
+需要在摄像头会话开始前设置，图传运行中修改会在下一次会话生效。
+
+两条路径的 ISP 都工作在 flexa（行）模式，差异只在 ring buffer 之后：
+
+```text
+mode off（默认）
+  ISP MP flexa ring (SRAM)
+    └─ bk_flexa_isp_h264e_bond_start：硬件 bond，编码器逐片消费，无降噪
+
+mode on（3DNR）
+  ISP MP flexa ring (SRAM)
+    └─ ISR_TYPE_16LINE_DONE（68 次/帧）
+         ├─ HPDMA：history 16 行 PSRAM -> HSRAM 暂存
+         └─ MVE blend（.itcm）：ring + history -> 组帧双缓冲（PSRAM，write-through）
+    └─ ISR_TYPE_FRAME_COMPLETE：发布整帧，翻转双缓冲
+         └─ worker 线程 -> 帧模式 H264 编码器
+              └─ encoded_data_manager -> doorbell 图传（与 stock 路径相同）
+```
+
+AUTO 模式下混合权重来自 15 叶决策树，输入为 ISO（噪声）和上一编码帧的
+intra 8x8 CU 数（运动量）：ISO 越高降噪越强，运动越大降噪越弱，避免运动区域拖影。
+
+3DNR 管线的其他行为：
+
+- 3DNR 运行期间 ISP MI 中断优先级从 6 抬到 5，停止时恢复；
+- I 帧保护始终启用：I 帧编码期间放弃正在组装的帧，避免撕裂；
+- 3DNR 开启时，NPU 人形检测内存从 PSRAM0 改为 PSRAM1 分配，避免与行管线争抢 PSRAM0 总线。
+
+UART CLI 验证命令：
+
+```text
+pt_dnr mode                  # 查询会话级管线选择
+pt_dnr mode on | off         # 设置会话级管线选择；下一次摄像头会话生效
+pt_dnr status                # 混合模式 + 最近一次 AUTO 评估 + 发布/丢帧计数
+pt_dnr auto | on | off       # 3DNR 管线内部的混合控制
+pt_dnr alpha <1..255>        # 手动当前帧权重，会切换到 manual-on
+pt_dnr tbl get               # 打印 AUTO alpha 决策树（叶子 a..o）
+pt_dnr tbl set <a-o> <1..255> [...]  # 运行时修改决策树叶子
+pt_dnr trace on | off        # 逐帧打印 AUTO alpha 决策
+```
+
+`pt_dnr status` 里三个丢帧计数的含义不同，排查时不要混用：
+`drop_busy` 表示编码器或网络消费不过来，`drop_iframe` 是 I 帧保护主动丢的，
+`drop_isp_err` 表示 ISP 报了坏帧。
+
 ## 4. 客户端控制能力
 
 工程通过 `smart_ipc` 设备控制接口接收客户端命令，支持：
@@ -172,12 +229,16 @@ Wi-Fi 和设备云事件日志。
 - 查询和开关人形检测；
 - 查询和开关智能补光；
 - 查询和开关报警音；
+- 查询和开关 3DNR（见 3.5 节）；
 - 云台上、下、左、右移动；
 - 停止云台；
 - 云台回到默认中间位置。
 
 当前电机移动速度为固件固定值；客户端命令中的 `speed` 参数会记录到日志，但不会改变
 实际步进速度。方向移动达到软件边界或指定持续时间后自动停止。
+
+3DNR 通过 `DBCMD_GET_3DNR` / `DBCMD_SET_3DNR` 查询和设置。该配置仅保存在 RAM 中
+（重启后恢复默认），并在下一次摄像头会话生效。
 
 ## 5. 硬件配置
 
@@ -284,7 +345,9 @@ pt_cloud reset_registration
 - `pt_monitor`：移动侦测、JPEG 上传和人形检测；
 - `pt_motor`：电机初始化和速度模式；
 - `pt_light`：亮度、日夜模式、IR-CUT 和补光状态；
-- `pt_ctrl`：客户端设备控制命令。
+- `pt_ctrl`：客户端设备控制命令；
+- `pt_dnr_line`：3DNR 行组帧、alpha 评估和帧发布；
+- `ptz-frame`：3DNR 编码器生命周期和会话模式。
 
 ## 8. 工程目录
 
@@ -298,6 +361,10 @@ projects/ptz_camera
 │   │   ├── pt_person_detect.h
 │   │   └── ...
 │   ├── src/
+│   │   ├── 3dnr/
+│   │   │   ├── pt_3dnr_bringup.c
+│   │   │   ├── pt_frame_dnr_line.c
+│   │   │   └── pt_dma_copy.c
 │   │   ├── services/
 │   │   │   ├── pt_state_machine.c
 │   │   │   ├── pt_hardware_service.c
@@ -343,3 +410,12 @@ A：不会。默认配置为 `CONFIG_DOORBELL_KEEPALIVE_ALWAYS_ON=y`，当前工
 
 A：执行 `pt_cloud unregister` 后重启，或长按 GPIO_29 对应按键 5 秒。
 清除注册信息后，设备会同时恢复 BLE 广播和二维码扫描。
+
+**Q：为什么 `pt_dnr mode on` 后正在运行的视频没有立即变化？**
+
+A：mode flag 在 camera 启动时读取一次并锁定整个会话，设置后需要重启视频才会生效。
+
+**Q：`pt_dnr mode on/off` 和 `pt_dnr on/off` 有什么区别？**
+
+A：`pt_dnr mode on/off` 选择下一次摄像头会话使用的管线（stock 或 3DNR）；
+`pt_dnr on/off` 只控制正在运行的 3DNR 管线内部的混合。

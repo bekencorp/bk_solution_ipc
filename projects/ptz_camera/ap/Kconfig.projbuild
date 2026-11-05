@@ -1,0 +1,25 @@
+menu "PTZ Camera 3DNR Configuration"
+
+    config PTZ_CAMERA_3DNR_SUPPORT
+        bool "Compile in the 3DNR (temporal noise reduction) feature"
+        default y
+        help
+            Compile the line-interrupt temporal 3DNR (3D noise reduction)
+            framework into the project: the frame assembler
+            (pt_frame_dnr_line.c), its HPDMA fast-copy helper (pt_dma_copy.c)
+            and the frame-mode encoder bring-up (pt_3dnr_bringup.c). When
+            unset the firmware is functionally identical to the stock ptz_camera
+            before the merge: the flexa ISP->H264 bond drives the encoder slice
+            by slice with no denoise.
+
+            When set, the ACTIVE pipeline is still selected at runtime: the
+            RAM-only mode flag (pt_3dnr_mode_enabled, set via DBCMD_SET_3DNR
+            from the APK or "pt_dnr mode on|off" from the CLI, default off)
+            is read once per camera turn-on by doorbell_devices.c. Off keeps
+            the stock flexa path; on builds the 3DNR frame path.
+
+            The macro is checked by smart_ipc/smart_lock doorbell_devices.c,
+            avdk_nn_module's tflm_person_detection.cc and the SDK's isp_core.c
+            and sc3336p calib; do not rename it.
+
+endmenu

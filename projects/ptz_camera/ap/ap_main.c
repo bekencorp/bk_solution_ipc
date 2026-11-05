@@ -24,6 +24,9 @@
 #include "pt_device_control.h"
 #include "pt_state_machine.h"
 #include "prompt_tone.h"
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+#include "pt_3dnr_bringup.h"
+#endif
 
 extern int cli_pt_state_init(void);
 extern int cli_pt_cloud_init(void);
@@ -112,6 +115,9 @@ int main(void)
     cli_pt_state_init();
     cli_pt_cloud_init();
     cli_pt_isp_luma_init();
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    pt_3dnr_cli_init();
+#endif
 
 #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
     doorbell_ipc_wakeup_env_init();

@@ -45,4 +45,21 @@ set(priv_req
     psa_mbedtls
     json
 )
+
+# 3DNR framework: line-interrupt assembler + HPDMA copy + frame-mode bring-up.
+# The ACTIVE pipeline is still chosen at runtime via the RAM mode flag
+# (pt_3dnr_mode_enabled), read once per camera turn-on.
+if (CONFIG_PTZ_CAMERA_3DNR_SUPPORT)
+    list(APPEND srcs
+        src/3dnr/pt_dma_copy.c
+        src/3dnr/pt_frame_dnr_line.c
+        src/3dnr/pt_3dnr_bringup.c
+    )
+    list(APPEND priv_req
+        # Frame-mode encoder and the ISP flexa ring the NDR assembler reads from.
+        bk_camera
+        bk_encoder
+    )
+endif()
+
 armino_component_register(SRCS "${srcs}" INCLUDE_DIRS "${incs}" PRIV_REQUIRES "${priv_req}")

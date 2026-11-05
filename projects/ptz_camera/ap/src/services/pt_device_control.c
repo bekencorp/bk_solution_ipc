@@ -8,6 +8,9 @@
 #include "pt_monitor_service.h"
 #include "pt_motor.h"
 #include "pt_person_follow.h"
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+#include "pt_3dnr_bringup.h"
+#endif
 
 #define TAG "pt_ctrl"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -468,6 +471,42 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_stop(void)
     return pt_device_control_status(ret);
 }
 
+static ipc_device_ctrl_status_t pt_device_control_get_3dnr(bool *enabled)
+{
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    if (enabled == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    *enabled = pt_3dnr_mode_enabled();
+    return IPC_DEVICE_CTRL_OK;
+#else
+    (void)enabled;
+    return IPC_DEVICE_CTRL_UNSUPPORTED;
+#endif
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_3dnr(bool enabled,
+                                                           bool *final_enabled)
+{
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    /* Session-level setting: only the RAM flag is touched here, so a running
+     * preview keeps the pipeline it was started with and the new pipeline is
+     * built at the next camera turn-on. Like the other APK settings this is
+     * RAM-only and resets to disabled on reboot. */
+    pt_3dnr_mode_set(enabled);
+    if (final_enabled != NULL) {
+        *final_enabled = pt_3dnr_mode_enabled();
+    }
+    LOGI("APP SET 3DNR: enabled=%d (effective at next camera session)\r\n",
+         pt_3dnr_mode_enabled() ? 1 : 0);
+    return IPC_DEVICE_CTRL_OK;
+#else
+    (void)enabled;
+    (void)final_enabled;
+    return IPC_DEVICE_CTRL_UNSUPPORTED;
+#endif
+}
+
 static void pt_device_control_disconnected(void)
 {
     if (!s_control.initialized ||
@@ -498,6 +537,8 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .ptz_home = pt_device_control_ptz_home,
     .get_alarm_sound = pt_device_control_get_alarm_sound,
     .set_alarm_sound = pt_device_control_set_alarm_sound,
+    .get_3dnr = pt_device_control_get_3dnr,
+    .set_3dnr = pt_device_control_set_3dnr,
     .cmd_disconnected = pt_device_control_disconnected,
 };
 

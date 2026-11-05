@@ -484,7 +484,7 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
             goto err;
         }
 
-#if CONFIG_PT_MP_H264_FRAME_MODE
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
         /*
          * pt_camera_frame: the MP path runs in FRAME mode. A project-local
          * bring-up creates a frame-mode H264 encoder and starts a zero-copy
@@ -539,7 +539,7 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
             LOGE("%s, bk_flexa_isp_bond_start failed, ret = %d\n", __func__, ret);
             goto err;
         }
-#endif /* CONFIG_PT_MP_H264_FRAME_MODE */
+#endif /* CONFIG_PTZ_CAMERA_3DNR_SUPPORT */
 
 #ifdef CONFIG_MDS_SNAPSHOT
         /* Pre-allocate snapshot buffers only; open SP on capture to avoid idle ISP load. */
@@ -588,7 +588,7 @@ err:
     }
     else
     {
-#if CONFIG_PT_MP_H264_FRAME_MODE
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
         {
             extern int pt_camera_frame_codec_bond_stop(void);
             pt_camera_frame_codec_bond_stop();
@@ -662,7 +662,7 @@ int doorbell_camera_turn_off(void)
     {
         gpu_pipeline_detach(info);
 
-#if CONFIG_PT_MP_H264_FRAME_MODE
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
         {
             extern int pt_camera_frame_codec_bond_stop(void);
             pt_camera_frame_codec_bond_stop();

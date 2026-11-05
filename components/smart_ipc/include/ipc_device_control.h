@@ -40,6 +40,10 @@ typedef struct {
     ipc_device_ctrl_status_t (*get_alarm_sound)(bool *enabled);
     ipc_device_ctrl_status_t (*set_alarm_sound)(bool enabled,
                                                  bool *final_enabled);
+    /* Session-level 3DNR pipeline selection. set_3dnr only updates the RAM
+     * flag; the new pipeline is built at the next camera turn-on. */
+    ipc_device_ctrl_status_t (*get_3dnr)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_3dnr)(bool enabled, bool *final_enabled);
     void (*cmd_disconnected)(void);
 } ipc_device_control_ops_t;
 

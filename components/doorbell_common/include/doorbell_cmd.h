@@ -83,6 +83,8 @@ typedef enum
     DBCMD_PTZ_HOME = 26,
     DBCMD_GET_ALARM_SOUND = 27,
     DBCMD_SET_ALARM_SOUND = 28,
+    DBCMD_GET_3DNR = 29,
+    DBCMD_SET_3DNR = 30,
 
     DBCMD_PNG = 100,
 } dbcmd_t;

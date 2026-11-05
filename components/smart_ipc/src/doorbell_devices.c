@@ -47,6 +47,26 @@
 #define LOGD(...) BK_LOGD(TAG, ##__VA_ARGS__)
 #define LOGV(...) BK_LOGV(TAG, ##__VA_ARGS__)
 
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+/*
+ * Runtime 3DNR mode gate (session-level pipeline selection).
+ *
+ * Read once per camera turn-on and latched into s_session_3dnr below, so the
+ * teardown paths (turn_off / turn_on error rollback) always remove whichever
+ * pipeline this session actually built: a flag change during a live preview
+ * takes effect at the next session. Provided by the project (RAM-only, like
+ * every other APK setting, default off = stock flexa path). The weak default
+ * keeps every project linking smart_ipc without the 3DNR framework on the
+ * stock flexa path.
+ */
+__attribute__((weak)) bool pt_3dnr_mode_enabled(void)
+{
+    return false;
+}
+
+static bool s_session_3dnr = false;
+#endif /* CONFIG_PTZ_CAMERA_3DNR_SUPPORT */
+
 typedef enum
 {
     LCD_STATUS_CLOSE,
@@ -528,62 +548,72 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
             goto err;
         }
 
-#if CONFIG_PT_MP_H264_FRAME_MODE
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
         /*
-         * pt_camera_frame: the MP path runs in FRAME mode. A project-local
-         * bring-up creates a frame-mode H264 encoder and starts a zero-copy
-         * temporal-NDR bond (which takes over the MP channel), replacing the
-         * stock flexa encoder + flexa ISP->H264 bond below. Gated + default-off
-         * so every other project keeps the exact flexa path.
+         * Session-level mode gate: latch the current flag so turn_off and the
+         * error rollback below tear down whichever pipeline is built here.
          */
-        extern int pt_camera_frame_codec_bond_start(void);
+        s_session_3dnr = pt_3dnr_mode_enabled();
 
-        info->isp_handle = app_isp_handle_get();
-        if (info->isp_handle == NULL) {
-            LOGE("%s, app_isp_handle_get failed\n", __func__);
-            goto err;
-        }
-
-        ret = pt_camera_frame_codec_bond_start();
-        if (ret != BK_OK) {
-            LOGE("%s, pt_camera_frame_codec_bond_start failed, ret = %d\n", __func__, ret);
-            goto err;
-        }
-#else
-        ret = app_h264e_turn_on();
-
-        if (ret != BK_OK)
+        if (s_session_3dnr)
         {
-            LOGE("app_h264e_turn_on failed\n");
-            goto err;
-        }
+            /*
+             * 3DNR frame path: a project-local bring-up creates a frame-mode
+             * H264 encoder and starts a zero-copy temporal-NDR bond (which
+             * takes over the MP channel), replacing the stock flexa encoder +
+             * flexa ISP->H264 bond below.
+             */
+            extern int pt_camera_frame_codec_bond_start(void);
 
-        info->isp_handle = app_isp_handle_get();
-        if (info->isp_handle == NULL) {
-            LOGE("%s, app_isp_handle_get failed\n", __func__);
-            goto err;
-        }
+            info->isp_handle = app_isp_handle_get();
+            if (info->isp_handle == NULL) {
+                LOGE("%s, app_isp_handle_get failed\n", __func__);
+                goto err;
+            }
 
-        info->encode_handle = app_h264_encode_handle_get();
-        if (info->encode_handle == NULL) {
-            LOGE("%s, app_h264_encode_handle_get failed\n", __func__);
-            goto err;
+            ret = pt_camera_frame_codec_bond_start();
+            if (ret != BK_OK) {
+                LOGE("%s, pt_camera_frame_codec_bond_start failed, ret = %d\n", __func__, ret);
+                goto err;
+            }
         }
+        else
+#endif
+        {
+            ret = app_h264e_turn_on();
+
+            if (ret != BK_OK)
+            {
+                LOGE("app_h264e_turn_on failed\n");
+                goto err;
+            }
+
+            info->isp_handle = app_isp_handle_get();
+            if (info->isp_handle == NULL) {
+                LOGE("%s, app_isp_handle_get failed\n", __func__);
+                goto err;
+            }
+
+            info->encode_handle = app_h264_encode_handle_get();
+            if (info->encode_handle == NULL) {
+                LOGE("%s, app_h264_encode_handle_get failed\n", __func__);
+                goto err;
+            }
 
 #if CONFIG_H264_QP_PRESET_QUALITY || CONFIG_H264_QP_PRESET_FIXED_QP || CONFIG_H264_QP_PRESET_BALANCED || CONFIG_H264_QP_PRESET_ANTI_STUTTER || CONFIG_H264_QP_PRESET_LAN_HD
-        ret = doorbell_apply_h264_qp_preset(info->encode_handle);
-        if (ret != BK_OK)
-        {
-            goto err;
-        }
+            ret = doorbell_apply_h264_qp_preset(info->encode_handle);
+            if (ret != BK_OK)
+            {
+                goto err;
+            }
 #endif
 
-        ret = bk_flexa_isp_h264e_bond_start(&info->h264e_bond, info->isp_handle, info->encode_handle);
-        if (ret != BK_OK) {
-            LOGE("%s, bk_flexa_isp_bond_start failed, ret = %d\n", __func__, ret);
-            goto err;
+            ret = bk_flexa_isp_h264e_bond_start(&info->h264e_bond, info->isp_handle, info->encode_handle);
+            if (ret != BK_OK) {
+                LOGE("%s, bk_flexa_isp_bond_start failed, ret = %d\n", __func__, ret);
+                goto err;
+            }
         }
-#endif /* CONFIG_PT_MP_H264_FRAME_MODE */
 
 #ifdef CONFIG_MDS_SNAPSHOT
         /* Pre-allocate snapshot buffers only; open SP on capture to avoid idle ISP load. */
@@ -636,23 +666,25 @@ err:
     }
     else
     {
-#if CONFIG_PT_MP_H264_FRAME_MODE
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+        /* Roll back the pipeline this session latched at turn-on. */
+        if (s_session_3dnr)
         {
             extern int pt_camera_frame_codec_bond_stop(void);
             pt_camera_frame_codec_bond_stop();
         }
-        info->isp_handle = NULL;
-        info->encode_handle = NULL;
-#else
-        if (info->h264e_bond != NULL)
+        else
+#endif
         {
-            bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
-            info->h264e_bond = NULL;
+            if (info->h264e_bond != NULL)
+            {
+                bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
+                info->h264e_bond = NULL;
+            }
+            app_h264e_turn_off();
         }
         info->isp_handle = NULL;
         info->encode_handle = NULL;
-        app_h264e_turn_off();
-#endif
 #ifdef CONFIG_MDS_SNAPSHOT
         (void)bk_snapshot_sw_deinit();
 #endif
@@ -713,29 +745,34 @@ int doorbell_camera_turn_off(void)
     {
         gpu_pipeline_detach(info);
 
-#if CONFIG_PT_MP_H264_FRAME_MODE
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+        /* Tear down the pipeline this session latched at turn-on. */
+        if (s_session_3dnr)
         {
             extern int pt_camera_frame_codec_bond_stop(void);
             pt_camera_frame_codec_bond_stop();
-        }
-        info->isp_handle = NULL;
-        info->encode_handle = NULL;
-        info->h264e_bond = NULL;
-#else
-        bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
 
-        info->isp_handle = NULL;
-        info->encode_handle = NULL;
-        info->h264e_bond = NULL;
-
-        ret = app_h264e_turn_off();
-        if (ret != BK_OK)
-        {
-            LOGE("%s, app_h264e_turn_off failed, ret = %d\n", __func__, ret);
-            ret = BK_FAIL;
-            return ret;
+            info->isp_handle = NULL;
+            info->encode_handle = NULL;
+            info->h264e_bond = NULL;
         }
+        else
 #endif
+        {
+            bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
+
+            info->isp_handle = NULL;
+            info->encode_handle = NULL;
+            info->h264e_bond = NULL;
+
+            ret = app_h264e_turn_off();
+            if (ret != BK_OK)
+            {
+                LOGE("%s, app_h264e_turn_off failed, ret = %d\n", __func__, ret);
+                ret = BK_FAIL;
+                return ret;
+            }
+        }
 
 #ifdef CONFIG_MDS_SNAPSHOT
         (void)bk_snapshot_sw_deinit();

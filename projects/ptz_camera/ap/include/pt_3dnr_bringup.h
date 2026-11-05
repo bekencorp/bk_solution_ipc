@@ -21,12 +21,12 @@ extern "C" {
 /**
  * @brief Project-local frame-mode codec + NDR bond bring-up.
  *
- * Replaces app_h264e_turn_on() + bk_flexa_isp_h264e_bond_start() for this
- * project: creates a frame-mode H264 encoder fed by the line-interrupt 3DNR
- * assembler, which takes over the ISP MP channel.
+ * Called by doorbell_camera_turn_on() when 3DNR mode is enabled: creates a
+ * frame-mode H264 encoder fed by the line-interrupt 3DNR assembler, which
+ * takes over the ISP MP channel.
  *
  * The name is fixed by components/smart_ipc/src/doorbell_devices.c, which
- * declares and calls it from its CONFIG_PT_MP_H264_FRAME_MODE branch. Do not
+ * declares and calls it from its CONFIG_PTZ_CAMERA_3DNR_SUPPORT branch. Do not
  * rename it to match this project.
  *
  * Call after the MP camera has been turned on in flexa (line) mode.
@@ -41,8 +41,26 @@ int pt_camera_frame_codec_bond_start(void);
  */
 int pt_camera_frame_codec_bond_stop(void);
 
+/**
+ * @brief Get the RAM-only 3DNR mode flag (session-level pipeline selection).
+ *
+ * Read once per camera turn-on by doorbell_devices.c; false (default) keeps
+ * the stock flexa encoder path, true builds the 3DNR frame path. Resets to
+ * false on reboot, like every other APK setting in this project.
+ */
+bool pt_3dnr_mode_enabled(void);
+
+/**
+ * @brief Set the 3DNR mode flag (takes effect at the next camera session).
+ *
+ * Does not touch a running pipeline: a live preview keeps the pipeline it was
+ * started with. Set from DBCMD_SET_3DNR (APK) or the "pt_dnr mode on|off"
+ * CLI command.
+ */
+void pt_3dnr_mode_set(bool enabled);
+
 /** @brief Register the project-local pt_dnr command. */
-int ptz_camera_frame_cli_init(void);
+int pt_3dnr_cli_init(void);
 
 #ifdef __cplusplus
 }

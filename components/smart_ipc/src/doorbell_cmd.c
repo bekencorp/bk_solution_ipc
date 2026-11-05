@@ -575,6 +575,7 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
         case DBCMD_GET_HUMAN_DETECTION:
         case DBCMD_GET_SMART_LIGHT:
         case DBCMD_GET_ALARM_SOUND:
+        case DBCMD_GET_3DNR:
         {
             bool enabled = false;
             uint8_t payload[2] = {1, 0};
@@ -601,6 +602,11 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
                 {
                     status = s_device_control_ops->get_alarm_sound(&enabled);
                 }
+                else if (cmd.opcode == DBCMD_GET_3DNR &&
+                         s_device_control_ops->get_3dnr != NULL)
+                {
+                    status = s_device_control_ops->get_3dnr(&enabled);
+                }
             }
 
             payload[1] = enabled ? 1 : 0;
@@ -617,6 +623,7 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
         case DBCMD_SET_HUMAN_DETECTION:
         case DBCMD_SET_SMART_LIGHT:
         case DBCMD_SET_ALARM_SOUND:
+        case DBCMD_SET_3DNR:
         {
             bool final_enabled = false;
             uint8_t payload[2] = {1, 0};
@@ -650,6 +657,12 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
                          s_device_control_ops->set_alarm_sound != NULL)
                 {
                     status = s_device_control_ops->set_alarm_sound(
+                        ptr->payload[1] != 0, &final_enabled);
+                }
+                else if (cmd.opcode == DBCMD_SET_3DNR &&
+                         s_device_control_ops->set_3dnr != NULL)
+                {
+                    status = s_device_control_ops->set_3dnr(
                         ptr->payload[1] != 0, &final_enabled);
                 }
             }

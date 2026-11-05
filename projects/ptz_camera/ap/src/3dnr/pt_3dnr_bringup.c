@@ -13,17 +13,23 @@
 // limitations under the License.
 
 /*
- * Frame-mode H264 bring-up for ptz_camera_frame.
+ * Frame-mode H264 bring-up for the merged ptz_camera (3DNR framework).
  *
- * ptz_camera lets the stock flexa bond drive the encoder slice by slice
- * straight out of the ISP ring. Here the ISP ring is consumed by
- * pt_frame_dnr_line.c instead, which blends it against the previous frame in
- * the 16-line interrupt and hands over whole frames; the encoder therefore runs
- * in frame mode. Everything downstream of the encoder (encoded-data manager,
- * doorbell transfer, OSD) is kept identical to ptz_camera.
+ * The stock flexa bond lets the encoder consume the ISP ring slice by slice
+ * with no denoise. When 3DNR mode is enabled (see pt_3dnr_mode_set) the ISP
+ * ring is consumed by pt_frame_dnr_line.c instead, which blends it against the
+ * previous frame in the 16-line interrupt and hands over whole frames; the
+ * encoder therefore runs in frame mode. Everything downstream of the encoder
+ * (encoded-data manager, doorbell transfer, OSD) is identical for both modes.
  *
- * Day/night and IR-cut control are not handled here: ptz_camera covers those
- * with pt_light_service.
+ * Mode selection is session-level: doorbell_camera_turn_on() reads
+ * pt_3dnr_mode_enabled() once per camera turn-on and latches it, so the
+ * pipeline built for a session is also the one torn down for it. The flag is
+ * RAM-only (like every other APK setting in this project) and resets to
+ * disabled (stock flexa path) on reboot.
+ *
+ * Day/night and IR-cut control are not handled here: pt_light_service does
+ * that.
  */
 
 #include <os/os.h>
@@ -41,7 +47,7 @@
 #include "app_camera.h"
 #include "mds_img_manager.h"
 #include "pt_frame_dnr_line.h"
-#include "ptz_frame_bringup.h"
+#include "pt_3dnr_bringup.h"
 #if CONFIG_VIDEO_OSD
 #include <driver/aon_rtc.h>
 #include "video_osd.h"
@@ -52,9 +58,37 @@
 
 #define TAG "ptz-frame"
 
-#define LOGI(...) BK_LOGW(TAG, ##__VA_ARGS__)
+#define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
+
+/*
+ * RAM-only 3DNR mode flag (session-level pipeline selection).
+ *
+ * false (default): doorbell_camera_turn_on() builds the stock flexa encoder +
+ *                  ISP->H264 bond, exactly like ptz_camera before the merge.
+ * true:            it calls pt_camera_frame_codec_bond_start() instead, which
+ *                  runs the line-interrupt temporal 3DNR assembler in front of
+ *                  a frame-mode encoder.
+ *
+ * The flag is read once per camera turn-on and latched for the whole session
+ * (see doorbell_devices.c s_session_3dnr), so changing it during a live
+ * preview takes effect at the next session. Like the other APK settings
+ * (human detection, smart light) it is not persisted across reboot.
+ */
+static bool s_3dnr_mode_enabled = false;
+
+bool pt_3dnr_mode_enabled(void)
+{
+    return s_3dnr_mode_enabled;
+}
+
+void pt_3dnr_mode_set(bool enabled)
+{
+    s_3dnr_mode_enabled = enabled;
+    LOGI("3DNR mode %s (effective at next camera session)\r\n",
+         enabled ? "enabled" : "disabled");
+}
 
 /*
  * Reuse the stock output-buffer request callback from multimedia_device_service's
@@ -94,7 +128,7 @@ static uint32_t s_frame_height = 0;
 static volatile uint8_t s_kick_pending = 0;
 static uint8_t s_kick_stall = 0;
 
-static uint32_t ptz_frame_encoder_buffer_complete(bk_h264_encode_outbuf_info_t *info)
+static uint32_t pt_3dnr_encoder_buffer_complete(bk_h264_encode_outbuf_info_t *info)
 {
 	if (info == NULL || info->outbuf == NULL) {
 		return BK_FAIL;
@@ -128,7 +162,7 @@ static uint32_t ptz_frame_encoder_buffer_complete(bk_h264_encode_outbuf_info_t *
 }
 
 /* Runs on the assembler worker thread once a full NV12 frame is ready. */
-static void ptz_frame_encode_kick(uint8_t *frame, uint32_t length,
+static void pt_3dnr_encode_kick(uint8_t *frame, uint32_t length,
 				  uint32_t sequence, void *user_data)
 {
 	bk_h264_encode_input_t input;
@@ -167,7 +201,7 @@ static void ptz_frame_encode_kick(uint8_t *frame, uint32_t length,
 	}
 }
 
-static const char *ptz_frame_dnr_mode_name(pt_frame_dnr_mode_t mode)
+static const char *pt_3dnr_mode_name(pt_frame_dnr_mode_t mode)
 {
 	switch (mode) {
 	case PT_FRAME_DNR_MODE_AUTO:
@@ -181,7 +215,7 @@ static const char *ptz_frame_dnr_mode_name(pt_frame_dnr_mode_t mode)
 	}
 }
 
-static void ptz_frame_dnr_print_status(void)
+static void pt_3dnr_print_status(void)
 {
 	pt_frame_dnr_stats_t stats = {0};
 	uint32_t eval_iso = 0;
@@ -191,19 +225,18 @@ static void ptz_frame_dnr_print_status(void)
 
 	pt_frame_dnr_stats_get(&stats);
 	pt_frame_dnr_last_eval_get(&eval_iso, &eval_intra, &eval_leaf, &eval_alpha);
-	LOGI("NDR mode=%s want=%u active=%u alpha=%u iguard=%u\r\n",
-	     ptz_frame_dnr_mode_name(pt_frame_dnr_mode_get()),
+	LOGI("NDR mode=%s want=%u active=%u alpha=%u\r\n",
+	     pt_3dnr_mode_name(pt_frame_dnr_mode_get()),
 	     pt_frame_dnr_is_requested(),
 	     pt_frame_dnr_is_active(),
-	     pt_frame_dnr_alpha_get(),
-	     pt_frame_dnr_iframe_guard_get());
+	     pt_frame_dnr_alpha_get());
 	LOGI("NDR eval: iso=%u intra=%u leaf=%c alpha=%u trace=%u\r\n",
 	     eval_iso, eval_intra, eval_leaf, eval_alpha, pt_frame_dnr_trace_get());
 	LOGI("NDR published=%u drop busy=%u isp_err=%u iframe=%u\r\n",
 	     stats.published, stats.drop_busy, stats.drop_isp_err, stats.drop_iframe);
 }
 
-static uint8_t ptz_frame_parse_u32(const char *text, uint32_t *value)
+static uint8_t pt_3dnr_parse_u32(const char *text, uint32_t *value)
 {
 	char *end = NULL;
 	unsigned long parsed;
@@ -232,13 +265,20 @@ static void cli_ptz_dnr_cmd(char *pcWriteBuffer, int xWriteBufferLen,
 		pt_frame_dnr_mode_set(PT_FRAME_DNR_MODE_MANUAL_ON);
 	} else if (argc == 2 && os_strcmp(argv[1], "off") == 0) {
 		pt_frame_dnr_mode_set(PT_FRAME_DNR_MODE_MANUAL_OFF);
+	} else if (argc == 2 && os_strcmp(argv[1], "mode") == 0) {
+		LOGI("3DNR mode=%s (pipeline selection, effective at next "
+		     "camera session)\r\n",
+		     pt_3dnr_mode_enabled() ? "on(frame)" : "off(stock)");
+		return;
+	} else if (argc == 3 && os_strcmp(argv[1], "mode") == 0 &&
+		   (os_strcmp(argv[2], "on") == 0 ||
+		    os_strcmp(argv[2], "off") == 0)) {
+		pt_3dnr_mode_set(os_strcmp(argv[2], "on") == 0);
+		return;
 	} else if (argc == 3 && os_strcmp(argv[1], "alpha") == 0 &&
-		   ptz_frame_parse_u32(argv[2], &value) &&
+		   pt_3dnr_parse_u32(argv[2], &value) &&
 		   value >= 1U && value <= PT_FRAME_DNR_ALPHA_MAX) {
 		pt_frame_dnr_alpha_set(value);
-	} else if (argc == 3 && os_strcmp(argv[1], "iguard") == 0 &&
-		   (os_strcmp(argv[2], "on") == 0 || os_strcmp(argv[2], "off") == 0)) {
-		pt_frame_dnr_iframe_guard_set(os_strcmp(argv[2], "on") == 0);
 	} else if (argc == 3 && os_strcmp(argv[1], "trace") == 0 &&
 		   (os_strcmp(argv[2], "on") == 0 || os_strcmp(argv[2], "off") == 0)) {
 		pt_frame_dnr_trace_set(os_strcmp(argv[2], "on") == 0);
@@ -253,7 +293,7 @@ static void cli_ptz_dnr_cmd(char *pcWriteBuffer, int xWriteBufferLen,
 			uint32_t leaf_value;
 
 			if (argv[i][0] == '\0' || argv[i][1] != '\0' ||
-			    !ptz_frame_parse_u32(argv[i + 1], &leaf_value) ||
+			    !pt_3dnr_parse_u32(argv[i + 1], &leaf_value) ||
 			    leaf_value < 1U || leaf_value > PT_FRAME_DNR_ALPHA_MAX ||
 			    pt_frame_dnr_alpha_param_set(argv[i][0], leaf_value) != BK_OK) {
 				LOGI("invalid leaf spec '%s %s' (use <a-o> <1-255>)\r\n",
@@ -265,24 +305,24 @@ static void cli_ptz_dnr_cmd(char *pcWriteBuffer, int xWriteBufferLen,
 		pt_frame_dnr_alpha_param_dump();
 		return;
 	} else if (!(argc == 2 && os_strcmp(argv[1], "status") == 0)) {
-		LOGI("usage: pt_dnr <auto|on|off|status|alpha 1..255|"
-		     "iguard on|off|tbl get|tbl set <a-o> <1..255> ...|"
-		     "trace on|off>\r\n");
+		LOGI("usage: pt_dnr <auto|on|off|mode on|off|mode|status|"
+		     "alpha 1..255|tbl get|"
+		     "tbl set <a-o> <1..255> ...|trace on|off>\r\n");
 		return;
 	}
 
-	ptz_frame_dnr_print_status();
+	pt_3dnr_print_status();
 }
 
-static const struct cli_command s_ptz_camera_frame_commands[] = {
-	{"pt_dnr", "pt_dnr <auto|on|off|status|alpha|iguard|tbl|trace>", cli_ptz_dnr_cmd},
+static const struct cli_command s_pt_3dnr_commands[] = {
+	{"pt_dnr", "pt_dnr <auto|on|off|mode on|off|status|alpha|tbl|trace>", cli_ptz_dnr_cmd},
 };
 
-int ptz_camera_frame_cli_init(void)
+int pt_3dnr_cli_init(void)
 {
-	return cli_register_commands(s_ptz_camera_frame_commands,
-				     sizeof(s_ptz_camera_frame_commands) /
-				     sizeof(s_ptz_camera_frame_commands[0]));
+	return cli_register_commands(s_pt_3dnr_commands,
+				     sizeof(s_pt_3dnr_commands) /
+				     sizeof(s_pt_3dnr_commands[0]));
 }
 
 /*
@@ -293,7 +333,7 @@ int ptz_camera_frame_cli_init(void)
  * (doorbell_apply_h264_qp_preset, which is static in smart_ipc), so the two
  * projects produce comparable bitstreams.
  */
-static bk_err_t ptz_frame_apply_h264_qp_preset(bk_h264_encode_ctlr_handle_t enc)
+static bk_err_t pt_3dnr_apply_h264_qp_preset(bk_h264_encode_ctlr_handle_t enc)
 {
 	bk_h264_encode_rate_ctrl_t rate_ctrl = {0};
 	const char *preset_name = NULL;
@@ -354,9 +394,9 @@ static bk_err_t ptz_frame_apply_h264_qp_preset(bk_h264_encode_ctlr_handle_t enc)
 /*
  * doorbell_camera_turn_on() starts the timestamp OSD from info->encode_handle,
  * which the frame-mode branch leaves NULL because the encoder is private to this
- * file. Drive it from here instead so ptz_camera_frame keeps ptz_camera's OSD.
+ * file. Drive it from here instead so the 3DNR path keeps the stock OSD.
  */
-static void ptz_frame_video_osd_start(void)
+static void pt_3dnr_video_osd_start(void)
 {
 	struct timeval tv = {0};
 	struct tm tm_info = {0};
@@ -416,7 +456,7 @@ int pt_camera_frame_codec_bond_start(void)
 	 * though every frame re-points it through SET_INPUT_BUF.
 	 */
 	ret = pt_frame_dnr_line_start(isp_control, app_isp_camera_ctlr_handle_get(),
-				      NULL, ptz_frame_encode_kick, NULL);
+				      NULL, pt_3dnr_encode_kick, NULL);
 	if (ret != BK_OK) {
 		LOGE("dnr line assembler start failed: %d\r\n", ret);
 		goto err_mgr;
@@ -433,7 +473,7 @@ int pt_camera_frame_codec_bond_start(void)
 		.input_size = pt_frame_dnr_line_size(),
 		.outbuf_malloc = encoder_buffer_request,
 		.outbuf_malloc_args = NULL,
-		.outbuf_complete = ptz_frame_encoder_buffer_complete,
+		.outbuf_complete = pt_3dnr_encoder_buffer_complete,
 		.outbuf_complete_args = NULL,
 	};
 
@@ -454,8 +494,10 @@ int pt_camera_frame_codec_bond_start(void)
 	}
 
 	/* Align rate control with the doorbell QP preset (see helper). */
-	(void)ptz_frame_apply_h264_qp_preset(s_frame_enc);
+	(void)pt_3dnr_apply_h264_qp_preset(s_frame_enc);
 
+	/* Encoder debug stats every 2s (fps / frame-size counters). Useful for
+	 * bring-up verification; remove for mass production to save the timer. */
 	uint32_t debug_interval = 2000;
 	bk_h264_encode_ioctl(s_frame_enc, BK_H264_ENCODE_IOCTL_DEBUG_START, &debug_interval);
 
@@ -464,7 +506,7 @@ int pt_camera_frame_codec_bond_start(void)
 	pt_frame_dnr_line_encoder_set(s_frame_enc);
 
 #if CONFIG_VIDEO_OSD
-	ptz_frame_video_osd_start();
+	pt_3dnr_video_osd_start();
 #endif
 
 	LOGI("ptz frame codec+bond started %ux%u\r\n", width, height);

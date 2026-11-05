@@ -567,6 +567,19 @@ void PersonDetectModel::resolverLoad(void)
     MicroPrintf("PersonDetection resolverLoad\r\n");
 }
 
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+/*
+ * Runtime 3DNR mode gate, read once at model load time. Strong symbol comes
+ * from the project (ptz_camera's pt_3dnr_bringup.c, RAM-only flag); this
+ * weak default keeps every other project on the stock PSRAM0 placement.
+ * See doorbell_devices.c for the session-level pipeline gate.
+ */
+extern "C" __attribute__((weak)) bool pt_3dnr_mode_enabled(void)
+{
+    return false;
+}
+#endif
+
 void PersonDetectModel::resourceLoad(void)
 {
     name = "PersonDetectionModel";
@@ -575,8 +588,8 @@ void PersonDetectModel::resourceLoad(void)
     format = kPersonModelFormat;
 
     model_type = AVDK_NN_MODEL_TYPE_NPU;
-#if CONFIG_PT_MP_H264_FRAME_MODE
-    /* ptz_camera_frame: place the whole NPU working set on PSRAM1
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    /* 3DNR mode: place the whole NPU working set on PSRAM1
      * (MEM_SLAB_HEAP_CODED, 0x64000000+, independent controller). Each
      * inference streams model(2MB) + arena(700KB) + scratch(128KB) ~= 2.8MB.
      * On the stock PSRAM0 slab these streams contend with the 3DNR line
@@ -586,9 +599,11 @@ void PersonDetectModel::resourceLoad(void)
      * PSRAM0 and PSRAM1 are physically separate dies with independent
      * arbitration; PSRAM1 mostly carries the encoder bitstream and has
      * ample bandwidth headroom, so NPU weight streams no longer compete
-     * with the DNR line pipeline. The full ptz_camera project keeps the
-     * stock PSRAM0 placement. */
-    model_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB;
+     * with the DNR line pipeline. Stock mode (3DNR off) keeps the stock
+     * PSRAM0 placement, matching the pre-merge ptz_camera behaviour. */
+    model_ram_type = pt_3dnr_mode_enabled() ?
+                     AVDK_NN_MEM_TYPE_PSRAM_SLAB :
+                     AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
 #else
     model_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
 #endif
@@ -597,8 +612,10 @@ void PersonDetectModel::resourceLoad(void)
     model_data = (uint8_t *)person_detection_vela_tflite;
     model_data_size = person_detection_vela_tflite_len;
 
-#if CONFIG_PT_MP_H264_FRAME_MODE
-    fast_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB;
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    fast_ram_type = pt_3dnr_mode_enabled() ?
+                    AVDK_NN_MEM_TYPE_PSRAM_SLAB :
+                    AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
 #else
     fast_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
 #endif
@@ -606,8 +623,10 @@ void PersonDetectModel::resourceLoad(void)
     fast_ram_data = NULL;
 
     arena_data_size = kPersonArenaSize;
-#if CONFIG_PT_MP_H264_FRAME_MODE
-    arena_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB;
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    arena_ram_type = pt_3dnr_mode_enabled() ?
+                     AVDK_NN_MEM_TYPE_PSRAM_SLAB :
+                     AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
 #else
     arena_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
 #endif

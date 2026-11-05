@@ -4,7 +4,7 @@
 
 ## 1. Overview
 
-`ptz_camera` is an example project for a BK7259 pan-tilt network camera. It integrates a MIPI camera, dual-axis stepper motors, BLE/QR-code provisioning, device-cloud connectivity, motion detection, person detection and tracking, automatic day/night switching, IR/white-light control, and remote device control.
+`ptz_camera` is an example project for a BK7259 pan-tilt network camera. It integrates a MIPI camera, dual-axis stepper motors, BLE/QR-code provisioning, device-cloud connectivity, motion detection, person detection and tracking, automatic day/night switching, IR/white-light control, remote device control, and an optional runtime-selectable 3DNR (temporal noise reduction) video path.
 
 The project uses the BK7259 AP/CP dual-core architecture. The AP runs the camera, AI, PTZ, and network services, while the CP provides basic control services. The default configuration uses Always-on mode and does not enter the AP-powerdown keepalive flow.
 
@@ -18,6 +18,7 @@ This document covers only features that are currently integrated and observable 
 - **QR-code provisioning**: scans provisioning QR codes using `640×360 NV12` frames from the ISP SP channel and ZBar;
 - **Device-cloud connection**: parses Wi-Fi and device-registration data and completes network connection, binding, and cloud login;
 - **Working camera profile**: uses `1920×1080 NV12 Flexa` on ISP MP and `320×180 NV12` on ISP SP;
+- **3DNR (optional)**: line-interrupt temporal denoising on the MP video path, selected per camera session through the client App or the UART CLI (default off);
 - **Motion detection**: compares SP grayscale frames, encodes a `320×180 JPEG` when motion is detected, and uploads it to the device cloud;
 - **Person detection**: runs TFLite Micro person detection on `320×180` grayscale input;
 - **Automatic tracking**: drives the pan/tilt motors according to the detected person bounding box;
@@ -159,6 +160,58 @@ The automatic light service reads ISP luminance once per second and supports:
 
 The default day-to-night threshold is 1000 and the night-to-day threshold is 2000. A condition must be met for six consecutive samples before switching modes, preventing repeated transitions near a threshold.
 
+### 3.5 3DNR Temporal Denoising
+
+The MP video path has an optional 3DNR (temporal noise reduction) pipeline. It is controlled at three layers:
+
+| Layer | Switch | Effect |
+| --- | --- | --- |
+| Compile time | `CONFIG_PTZ_CAMERA_3DNR_SUPPORT` (default `y`) | Links the 3DNR framework in `ap/src/3dnr/` |
+| Session level | RAM mode flag, set from the client (`DBCMD_SET_3DNR`) or the CLI (`pt_dnr mode on/off`) | Selects the pipeline for the whole camera session; read once at camera turn-on |
+| Intra-pipeline | `pt_dnr auto\|on\|off` | Enables or disables blending inside the running 3DNR pipeline |
+
+The mode flag defaults to **off** (stock path), is RAM-only, and resets on reboot. Set it before the camera session starts; changing it while video is running takes effect at the next session.
+
+Both paths run the ISP in flexa (line) mode and only diverge after the ring buffer:
+
+```text
+mode off (default)
+  ISP MP flexa ring (SRAM)
+    └─ bk_flexa_isp_h264e_bond_start: hardware bond, encoder consumes slices, no denoise
+
+mode on (3DNR)
+  ISP MP flexa ring (SRAM)
+    └─ ISR_TYPE_16LINE_DONE (68 per frame)
+         ├─ HPDMA: 16 lines of history, PSRAM -> HSRAM staging
+         └─ MVE blend (.itcm): ring + history -> assembly double buffer (write-through PSRAM)
+    └─ ISR_TYPE_FRAME_COMPLETE: publish the frame, flip the double buffer
+         └─ worker thread -> frame-mode H264 encoder
+              └─ encoded_data_manager -> doorbell transfer (same as stock)
+```
+
+In AUTO mode the blend weight comes from a 15-leaf decision tree indexed by ISO (noise) and the previous encoded frame's intra 8x8 CU count (motion): higher ISO denoises harder, and higher motion denoises less so moving areas do not smear.
+
+Additional behavior of the 3DNR pipeline:
+
+- The ISP MI interrupt priority is raised from 6 to 5 while 3DNR runs and restored on stop;
+- The I-frame guard abandons the frame being assembled while an I-frame encodes, avoiding tearing; it is always active;
+- When 3DNR is on, NPU person-detection memory is allocated from PSRAM1 instead of PSRAM0, avoiding bus contention with the line pipeline.
+
+UART CLI for verification:
+
+```text
+pt_dnr mode                  # query the session-level pipeline selection
+pt_dnr mode on | off         # set it; effective at the next camera session
+pt_dnr status                # blend mode, last AUTO eval, published/dropped counters
+pt_dnr auto | on | off       # blend control inside the 3DNR pipeline
+pt_dnr alpha <1..255>        # manual current-frame weight; switches to manual-on
+pt_dnr tbl get               # dump the AUTO alpha decision tree (leaves a..o)
+pt_dnr tbl set <a-o> <1..255> [...]  # tune tree leaves at runtime
+pt_dnr trace on | off        # per-frame log of the AUTO alpha decision
+```
+
+The three drop counters in `pt_dnr status` have different meanings: `drop_busy` means the encoder or the network cannot keep up, `drop_iframe` is the I-frame guard doing its job, and `drop_isp_err` means the ISP reported a bad frame.
+
 ## 4. Client Control
 
 The project receives client commands through the `smart_ipc` device-control interface and supports:
@@ -166,11 +219,14 @@ The project receives client commands through the `smart_ipc` device-control inte
 - Querying and enabling/disabling person detection;
 - Querying and enabling/disabling smart illumination;
 - Querying and enabling/disabling alarm sound;
+- Querying and enabling/disabling 3DNR (see Section 3.5);
 - Moving the PTZ up, down, left, or right;
 - Stopping the PTZ;
-- Returning the PTZ to its default center position.
+- Returning the PTZ to the default center position.
 
 The motor speed is currently fixed by the firmware. The `speed` field in a client command is logged but does not change the actual stepping speed. Directional movement stops when it reaches a software limit or the requested duration expires.
+
+3DNR is queried and set through `DBCMD_GET_3DNR` / `DBCMD_SET_3DNR`. The setting is RAM-only (resets on reboot) and takes effect at the next camera session.
 
 ## 5. Hardware Configuration
 
@@ -277,7 +333,9 @@ Useful log tags include:
 - `pt_monitor`: motion detection, JPEG upload, and person detection;
 - `pt_motor`: motor initialization and speed mode;
 - `pt_light`: luminance, day/night mode, IR-CUT, and illumination state;
-- `pt_ctrl`: client device-control commands.
+- `pt_ctrl`: client device-control commands;
+- `pt_dnr_line`: 3DNR line assembly, alpha evaluation, and frame publishing;
+- `ptz-frame`: 3DNR encoder bring-up and the session mode flag.
 
 ## 8. Project Layout
 
@@ -291,6 +349,10 @@ projects/ptz_camera
 │   │   ├── pt_person_detect.h
 │   │   └── ...
 │   ├── src/
+│   │   ├── 3dnr/
+│   │   │   ├── pt_3dnr_bringup.c
+│   │   │   ├── pt_frame_dnr_line.c
+│   │   │   └── pt_dma_copy.c
 │   │   ├── services/
 │   │   │   ├── pt_state_machine.c
 │   │   │   ├── pt_hardware_service.c
@@ -334,3 +396,11 @@ A: No. The default configuration uses `CONFIG_DOORBELL_KEEPALIVE_ALWAYS_ON=y`, s
 **Q: How do I return the device to provisioning mode?**
 
 A: Run `pt_cloud unregister` and reboot, or hold the GPIO_29 reset key for five seconds. After the registration profile is cleared, the device resumes both BLE advertising and QR-code scanning.
+
+**Q: Why does `pt_dnr mode on` not change the running video immediately?**
+
+A: The mode flag is read once at camera turn-on and latched for the whole session. Restart the video after setting it.
+
+**Q: What is the difference between `pt_dnr mode on/off` and `pt_dnr on/off`?**
+
+A: `pt_dnr mode on/off` selects the pipeline (stock or 3DNR) for the next camera session. `pt_dnr on/off` only controls blending inside the already-running 3DNR pipeline.

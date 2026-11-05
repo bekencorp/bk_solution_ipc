@@ -138,22 +138,6 @@ uint8_t pt_frame_dnr_trace_get(void);
  */
 void pt_frame_dnr_last_eval_get(uint32_t *iso, uint32_t *intra, char *leaf, uint32_t *alpha);
 
-/**
- * @brief Enable or disable dropping the frame being assembled while an I-frame
- *        is encoding.
- *
- * The guard costs one frame per GOP, but turning it off does not recover that
- * frame: the I-frame encode starves the blend badly enough that the ISP reports
- * the frame short regardless. Switchable so the comparison can be repeated on
- * other sensors or GOP settings.
- *
- * No-op unless CONFIG_PT_DNR_LINE_DROP_ON_IFRAME is set.
- */
-void pt_frame_dnr_iframe_guard_set(uint8_t on);
-
-/** @brief Whether the I-frame guard is armed. Always 0 if compiled out. */
-uint8_t pt_frame_dnr_iframe_guard_get(void);
-
 /** @brief Select automatic policy, forced-off, or forced-on NDR operation. */
 void pt_frame_dnr_mode_set(pt_frame_dnr_mode_t mode);
 
