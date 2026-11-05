@@ -18,6 +18,15 @@
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
+#if defined(CONFIG_INTEGRATION_DOORBELL) && defined(CONFIG_VOICE_SERVICE) && \
+    CONFIG_DOORBELL_AUDIO_SHARED_CAPTURE
+/*
+ * Implemented in doorbell_common. Declared locally to avoid a hard component
+ * dependency: prompt_tone is also built by projects without the doorbell.
+ */
+bool doorbell_audio_is_talking(void);
+#endif
+
 #define PROMPT_TONE_TASK_STACK       4096
 #define PROMPT_TONE_PA_GPIO          GPIO_55
 #define PROMPT_TONE_PA_ON_LEVEL      1
@@ -205,7 +214,18 @@ static bk_err_t prompt_tone_play_one(prompt_tone_id_t tone)
     uint32_t offset = 0;
     uint32_t frame_size = desc->sample_rate * (PROMPT_TONE_BITS / 8U) *
                           PROMPT_TONE_CHANNELS * 20U / 1000U;
-    bk_err_t result = prompt_tone_device_open(&dev, desc->sample_rate);
+    bk_err_t result;
+
+#if defined(CONFIG_INTEGRATION_DOORBELL) && defined(CONFIG_VOICE_SERVICE) && \
+    CONFIG_DOORBELL_AUDIO_SHARED_CAPTURE
+    /* The talk session owns the DAC while active: talk wins, the tone is dropped. */
+    if (doorbell_audio_is_talking()) {
+        LOGW("drop %s, talk session active\r\n", desc->name);
+        return BK_OK;
+    }
+#endif
+
+    result = prompt_tone_device_open(&dev, desc->sample_rate);
 
     if (result == BK_OK) {
         LOGI("play %s, rate=%u, bytes=%u\r\n", desc->name,

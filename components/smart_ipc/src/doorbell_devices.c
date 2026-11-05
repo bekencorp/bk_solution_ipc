@@ -28,8 +28,8 @@
 #include "bk_snapshot.h"
 #include "bk_snapshot_sw.h"
 #endif
-#if CONFIG_VIDEO_OSD
 #include <driver/aon_rtc.h>
+#if CONFIG_VIDEO_OSD
 #include "video_osd.h"
 #endif
 #if CONFIG_INTEGRATION_DOORBELL_KVS
@@ -1494,6 +1494,16 @@ bk_err_t doorbell_devices_set_transfer_port(uint8_t port_id)
     return BK_OK;
 }
 
+/* Preview resyncs to the newest IDR once the reader is more than 50 frames
+ * behind, i.e. 2.5 s at the 20 fps encode rate. */
+#define DOORBELL_PREVIEW_MAX_LAG_FRAMES 50U
+/* Upper bound for waiting on the IDR requested when preview starts. */
+#define DOORBELL_PREVIEW_IDR_WAIT_MS    1000U
+#define DOORBELL_PREVIEW_LAG_LOG_MS     1000U
+
+static uint64_t s_preview_idr_request_ms = 0U;
+static uint64_t s_preview_lag_log_ms = 0U;
+
 static void doorbell_devices_task_entry(beken_thread_arg_t data)
 {
     db_trans_cfg_t *cfg = (db_trans_cfg_t *)data;
@@ -1503,6 +1513,8 @@ static void doorbell_devices_task_entry(beken_thread_arg_t data)
     cfg->enable = true;
     rtos_set_semaphore(&cfg->sem);
     uint8_t log_enable = 0;
+    uint32_t lag_frames = 0U;
+    uint64_t first_idr_ms = 0U;
     bk_err_t ret = BK_OK;
 
     ret = h264_stream_hub_reader_open(&reader);
@@ -1514,10 +1526,26 @@ static void doorbell_devices_task_entry(beken_thread_arg_t data)
     else
     {
         (void)h264_stream_hub_reader_seek_latest_idr(reader);
+        first_idr_ms = s_preview_idr_request_ms;
     }
 
     while (cfg->enable)
     {
+        (void)h264_stream_hub_reader_get_lag(reader, &lag_frames);
+        if (first_idr_ms == 0U && lag_frames > DOORBELL_PREVIEW_MAX_LAG_FRAMES)
+        {
+            uint64_t now_ms = bk_aon_rtc_get_ms();
+
+            if (now_ms - s_preview_lag_log_ms >= DOORBELL_PREVIEW_LAG_LOG_MS)
+            {
+                LOGW("%s, preview lag %u frames, resync IDR\n",
+                     __func__, (unsigned int)lag_frames);
+                s_preview_lag_log_ms = now_ms;
+            }
+            (void)h264_stream_hub_reader_seek_latest_idr(reader);
+            continue;
+        }
+
         ret = h264_stream_hub_reader_acquire(reader, &hub_frame, 50U);
         if (ret == H264_STREAM_HUB_ERR_OVERRUN)
         {
@@ -1535,6 +1563,25 @@ static void doorbell_devices_task_entry(beken_thread_arg_t data)
                 log_enable = 0;
             }
             continue;
+        }
+
+        if (first_idr_ms != 0U)
+        {
+            if (hub_frame.is_idr && hub_frame.aon_timestamp_ms >= first_idr_ms)
+            {
+                first_idr_ms = 0U;
+            }
+            else
+            {
+                h264_stream_hub_reader_release(reader, &hub_frame);
+                if (bk_aon_rtc_get_ms() - first_idr_ms >=
+                    DOORBELL_PREVIEW_IDR_WAIT_MS)
+                {
+                    first_idr_ms = 0U;
+                    (void)h264_stream_hub_reader_seek_latest_idr(reader);
+                }
+                continue;
+            }
         }
 
         if (hub_frame.sequence < 5)
@@ -1621,6 +1668,17 @@ bk_err_t doorbell_devices_start(uint16_t img_format)
     {
         LOGE("%s rtos_init_semaphore failed\n", __func__);
         goto error;
+    }
+
+    /* Force a fresh IDR so preview starts on a frame encoded after this
+     * request instead of the previous GOP boundary. */
+    s_preview_idr_request_ms = 0U;
+    s_preview_lag_log_ms = 0U;
+    if (db_device_info != NULL && db_device_info->encode_handle != NULL)
+    {
+        (void)bk_h264_encode_force_idr(
+            (bk_h264_encode_ctlr_handle_t)db_device_info->encode_handle);
+        s_preview_idr_request_ms = bk_aon_rtc_get_ms();
     }
 
     // need create task to read frame

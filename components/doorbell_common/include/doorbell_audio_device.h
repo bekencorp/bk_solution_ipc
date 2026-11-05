@@ -2,6 +2,7 @@
 #define __DOORBELL_AUDIO_DEVICE_H__
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include <components/bk_voice_service_types.h>
 #include <components/bk_voice_read_service_types.h>
@@ -70,6 +71,27 @@ typedef struct
     aud_asr_handle_t aud_asr_handle;
 #endif
 } db_audio_device_info_t;
+
+#if CONFIG_DOORBELL_AUDIO_SHARED_CAPTURE
+/**
+ * @brief      Whether a two-way talk session currently owns the speaker
+ *
+ * The microphone is captured continuously for recording; this flag only tells
+ * the capture pump whether frames must be echo-cancelled and sent upstream.
+ */
+bool doorbell_audio_is_talking(void);
+
+/**
+ * @brief      Echo-cancel one microphone frame for the uplink
+ *
+ * @param[in]      mic      Raw mono PCM16 samples (16 kHz)
+ * @param[out]     out      Processed samples, same count as mic
+ * @param[in]      samples  Sample count of one AEC frame (20 ms)
+ *
+ * @return         Bytes written to out, 0 when no talk session is active
+ */
+int doorbell_audio_talk_process(const int16_t *mic, int16_t *out, uint32_t samples);
+#endif
 
 
 /**

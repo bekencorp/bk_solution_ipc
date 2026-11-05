@@ -16,6 +16,7 @@
 #include "device_cloud.h"
 #include "prompt_tone.h"
 #if defined(CONFIG_INTEGRATION_DOORBELL)
+#include "audio_frame_pump.h"
 #include "doorbell_comm.h"
 #endif
 #include "pt_motor.h"
@@ -335,6 +336,16 @@ static bk_err_t pt_hardware_service_camera_turn_on(
 
     if (ret == BK_OK) {
         s_hardware_service.camera_profile = profile;
+#if defined(CONFIG_INTEGRATION_DOORBELL) && CONFIG_DOORBELL_AUDIO_SHARED_CAPTURE
+        /*
+         * Always-on capture starts together with the camera: during BOOTING
+         * the ADC gets no DMA interrupt, so it only streams correctly after
+         * the system reaches WORKING and the clocks and power are stable.
+         */
+        if (audio_frame_pump_start() != BK_OK) {
+            LOGW("audio capture start failed\r\n");
+        }
+#endif
     }
     return ret;
 }
@@ -411,8 +422,9 @@ static bk_err_t pt_hardware_service_boot_init(const pt_command_t *cmd)
 
 #if defined(CONFIG_INTEGRATION_DOORBELL)
     /*
-     * 自检完成后再 bring-up 门铃子系统（包含 BLE 配网广播）。
-     * 这样自检期间不会广播，手机无法在自检过程中完成配网。
+     * Bring up the doorbell subsystem (including BLE provisioning
+     * advertising) only after the self check completes, so the phone cannot
+     * finish provisioning while the self check is still running.
      */
     doorbell_core_init();
 #endif

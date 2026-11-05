@@ -29,11 +29,19 @@
 
 #define PT_SD_CD_GPIO                    GPIO_5
 #define PT_SD_DEBOUNCE_MS                50U
-#define PT_SD_TASK_STACK                 3072U
+#define PT_SD_TASK_STACK                 6144U
 #define PT_SD_MOUNT_RETRIES              3U
 #define PT_SD_MOUNT_RETRY_MS             200U
 #define PT_RTC_MIN_VALID_EPOCH           1704067200LL
-#define PT_RECORD_INDEX_PATH             PT_RECORD_ROOT_DIR "/index.dat"
+#define PT_RECORD_INDEX_NAME             "index.dat"
+#define PT_RECORD_INDEX_TMP_NAME         "index.tmp"
+/* 索引首行版本头。不匹配时视为损坏，只重建当天索引（旧数据不兼容）。 */
+#define PT_RECORD_INDEX_HEADER           "#ptrec1"
+/* 单天索引重建时最多纳入的文件数（超出截断，限制 PSRAM 占用）。 */
+#define PT_SD_DAY_FILE_MAX               1024U
+/* 空间回收时批量重写索引的受影响天数上限。 */
+#define PT_SD_GC_DAY_MAX                 8U
+#define PT_RECORD_NAME_MAX               40U
 #define PT_RECORD_SEGMENT_RESERVE_BYTES  (170ULL * 1024ULL * 1024ULL)
 
 typedef struct {
@@ -50,6 +58,8 @@ typedef struct {
     void *callback_user_data;
     /* 回放引用锁：被回放打开的文件路径（fs_lock 保护），GC 不删除它。 */
     char ref_path[PT_RECORD_MAX_PATH];
+    /* 已确认存在有效索引的日期（YYYYMMDD，0 表示未知）。 */
+    uint32_t index_valid_day;
 } pt_sd_storage_ctx_t;
 
 static pt_sd_storage_ctx_t s_storage;
@@ -159,6 +169,15 @@ static int pt_sd_u32_cmp(const void *a, const void *b)
     return (x < y) ? -1 : ((x > y) ? 1 : 0);
 }
 
+static int pt_sd_seg_cmp(const void *a, const void *b)
+{
+    const pt_sd_seg_info_t *x = (const pt_sd_seg_info_t *)a;
+    const pt_sd_seg_info_t *y = (const pt_sd_seg_info_t *)b;
+
+    return (x->utc_start < y->utc_start) ? -1 :
+           ((x->utc_start > y->utc_start) ? 1 : 0);
+}
+
 typedef struct {
     int fd;
     char buf[512];
@@ -201,88 +220,181 @@ static bool pt_sd_line_next(pt_sd_line_reader_t *r, char *out, size_t out_size)
     }
 }
 
-typedef bool (*pt_sd_index_line_cb_t)(uint64_t utc_start, uint32_t mode,
-                                      const char *path, void *user_data);
+/* ---------------- 按天索引 ---------------- */
 
-/* 遍历 index.dat（调用者须持有 fs_lock）。 */
-static void pt_sd_index_foreach(pt_sd_index_line_cb_t cb, void *user_data)
+/*
+ * 索引按天分片：<record>/<YYYYMMDD>/index.dat，首行为版本头，后续每行：
+ *   utc_start,mode,duration_ms,event_group_id,file_size,basename
+ * 只保存 basename，完整路径由日期目录拼出。查询某一窗口时只读取覆盖到的
+ * 日期（通常 1 天，最多 2 天），不再全卡遍历。
+ */
+typedef struct {
+    uint64_t utc_start;
+    uint32_t mode;
+    uint32_t duration_ms;
+    uint32_t event_group_id;
+    uint64_t file_size;
+    char name[PT_RECORD_NAME_MAX];
+} pt_sd_index_entry_t;
+
+typedef bool (*pt_sd_index_entry_cb_t)(const pt_sd_index_entry_t *entry,
+                                       void *user_data);
+
+static bool pt_sd_day_is_valid(uint32_t day)
+{
+    return day >= 19700101U && day <= 99991231U;
+}
+
+static bool pt_sd_parse_day_name(const char *name, uint32_t *day)
+{
+    uint32_t value = 0U;
+    int i;
+
+    if (name == NULL || day == NULL || strlen(name) != 8U) {
+        return false;
+    }
+    for (i = 0; i < 8; i++) {
+        if (name[i] < '0' || name[i] > '9') {
+            return false;
+        }
+        value = value * 10U + (uint32_t)(name[i] - '0');
+    }
+    if (!pt_sd_day_is_valid(value)) {
+        return false;
+    }
+    *day = value;
+    return true;
+}
+
+static bool pt_sd_day_dir_path(uint32_t day, char *buf, size_t size)
+{
+    int len;
+
+    if (!pt_sd_day_is_valid(day)) {
+        return false;
+    }
+    len = snprintf(buf, size, "%s/%08u", PT_RECORD_ROOT_DIR,
+                   (unsigned int)day);
+    return len > 0 && (size_t)len < size;
+}
+
+static bool pt_sd_day_file_path(uint32_t day, const char *file,
+                                char *buf, size_t size)
+{
+    char dir[PT_RECORD_MAX_PATH];
+    int len;
+
+    if (file == NULL || !pt_sd_day_dir_path(day, dir, sizeof(dir))) {
+        return false;
+    }
+    len = snprintf(buf, size, "%s/%s", dir, file);
+    return len > 0 && (size_t)len < size;
+}
+
+/* 仅校验版本头，用于快速判断某天索引是否可用。 */
+static bool pt_sd_index_header_ok(uint32_t day)
 {
     pt_sd_line_reader_t r = {0};
-    char line[320];
+    char path[PT_RECORD_MAX_PATH];
+    char line[32];
+    bool ok = false;
 
-    r.fd = open(PT_RECORD_INDEX_PATH, O_RDONLY);
-    if (r.fd < 0) {
-        return;
+    if (!pt_sd_day_file_path(day, PT_RECORD_INDEX_NAME, path, sizeof(path))) {
+        return false;
     }
-    while (pt_sd_line_next(&r, line, sizeof(line))) {
-        char *p = line;
-        uint64_t utc;
-        uint32_t mode;
+    r.fd = open(path, O_RDONLY);
+    if (r.fd < 0) {
+        return false;
+    }
+    if (pt_sd_line_next(&r, line, sizeof(line)) &&
+        strcmp(line, PT_RECORD_INDEX_HEADER) == 0) {
+        ok = true;
+    }
+    close(r.fd);
+    return ok;
+}
 
-        utc = strtoull(p, &p, 10);
+/*
+ * 遍历某天索引（调用者须持有 fs_lock）。返回 false 表示索引缺失或版本头
+ * 不匹配，调用方应按损坏处理并重建该天。
+ */
+static bool pt_sd_index_read_day(uint32_t day, pt_sd_index_entry_cb_t cb,
+                                 void *user_data)
+{
+    pt_sd_line_reader_t r = {0};
+    char path[PT_RECORD_MAX_PATH];
+    char line[320];
+    bool header_ok = false;
+
+    if (!pt_sd_day_file_path(day, PT_RECORD_INDEX_NAME, path, sizeof(path))) {
+        return false;
+    }
+    r.fd = open(path, O_RDONLY);
+    if (r.fd < 0) {
+        return false;
+    }
+    if (pt_sd_line_next(&r, line, sizeof(line)) &&
+        strcmp(line, PT_RECORD_INDEX_HEADER) == 0) {
+        header_ok = true;
+    }
+    while (header_ok && pt_sd_line_next(&r, line, sizeof(line))) {
+        pt_sd_index_entry_t entry = {0};
+        char *p = line;
+
+        entry.utc_start = strtoull(p, &p, 10);
         if (*p != ',') {
             continue;
         }
         p++;
-        mode = (uint32_t)strtoul(p, &p, 10);
+        entry.mode = (uint32_t)strtoul(p, &p, 10);
         if (*p != ',') {
             continue;
         }
         p++;
-        (void)strtoul(p, &p, 10);       /* duration_ms：回放不依赖 */
+        entry.duration_ms = (uint32_t)strtoul(p, &p, 10);
         if (*p != ',') {
             continue;
         }
         p++;
-        (void)strtoul(p, &p, 10);       /* event_group_id：不需要 */
+        entry.event_group_id = (uint32_t)strtoul(p, &p, 10);
         if (*p != ',') {
             continue;
         }
         p++;
-        (void)strtoll(p, &p, 10);       /* file_size */
+        entry.file_size = strtoull(p, &p, 10);
         if (*p != ',') {
             continue;
         }
         p++;
-        if (p[0] == '\0') {
+        if (p[0] == '\0' || strlen(p) >= sizeof(entry.name) ||
+            strchr(p, '/') != NULL) {
             continue;
         }
-        if (!cb(utc, mode, p, user_data)) {
+        snprintf(entry.name, sizeof(entry.name), "%s", p);
+        if (entry.utc_start == 0U ||
+            pt_sd_utc_to_day(entry.utc_start) != day) {
+            continue;
+        }
+        if (cb != NULL && !cb(&entry, user_data)) {
             break;
         }
     }
     close(r.fd);
+    return header_ok;
 }
 
-typedef struct {
-    uint32_t *days;
-    size_t max_days;
-    size_t stored;
-    size_t total;
-} pt_sd_days_ctx_t;
-
-static bool pt_sd_collect_days_cb(uint64_t utc, uint32_t mode,
-                                  const char *path, void *user_data)
+static size_t pt_sd_entry_format(char *line, size_t size,
+                                 const pt_sd_index_entry_t *entry)
 {
-    pt_sd_days_ctx_t *ctx = (pt_sd_days_ctx_t *)user_data;
-    uint32_t day = pt_sd_utc_to_day(utc);
-    size_t i;
+    int len = snprintf(line, size, "%llu,%u,%u,%u,%llu,%s\n",
+                       (unsigned long long)entry->utc_start,
+                       (unsigned int)entry->mode,
+                       (unsigned int)entry->duration_ms,
+                       (unsigned int)entry->event_group_id,
+                       (unsigned long long)entry->file_size,
+                       entry->name);
 
-    (void)mode;
-    (void)path;
-    if (day == 0U) {
-        return true;
-    }
-    for (i = 0U; i < ctx->stored; i++) {
-        if (ctx->days[i] == day) {
-            return true;
-        }
-    }
-    ctx->total++;
-    if (ctx->stored < ctx->max_days) {
-        ctx->days[ctx->stored++] = day;
-    }
-    return true;
+    return (len > 0 && (size_t)len < size) ? (size_t)len : 0U;
 }
 
 typedef struct {
@@ -290,48 +402,74 @@ typedef struct {
     size_t max;
     size_t stored;
     size_t total;
-    uint64_t begin;
-    uint64_t end;
+    uint64_t begin_ms;
+    uint64_t end_ms;
 } pt_sd_utc_ctx_t;
 
-static bool pt_sd_collect_utc_cb(uint64_t utc, uint32_t mode,
-                                 const char *path, void *user_data)
+typedef struct {
+    pt_sd_seg_info_t *list;
+    size_t max;
+    size_t stored;
+    size_t total;
+    uint64_t begin_ms;
+    uint64_t end_ms;
+} pt_sd_seg_ctx_t;
+
+/* 重叠判定：段 [utc, utc+duration) 与窗口 [begin, end] 有交集即命中；
+ * duration 为 0（未知）时按一个点处理。 */
+static bool pt_sd_collect_utc_cb(const pt_sd_index_entry_t *entry,
+                                 void *user_data)
 {
     pt_sd_utc_ctx_t *ctx = (pt_sd_utc_ctx_t *)user_data;
+    uint64_t seg_begin = entry->utc_start * 1000ULL;
+    uint64_t seg_end = seg_begin + entry->duration_ms;
 
-    (void)mode;
-    (void)path;
-    if (utc < ctx->begin || utc > ctx->end) {
+    if (seg_begin > ctx->end_ms || seg_end < ctx->begin_ms) {
         return true;
     }
     ctx->total++;
     if (ctx->stored < ctx->max) {
-        ctx->list[ctx->stored++] = (uint32_t)utc;
+        ctx->list[ctx->stored++] = (uint32_t)entry->utc_start;
+    }
+    return true;
+}
+
+static bool pt_sd_collect_seg_cb(const pt_sd_index_entry_t *entry,
+                                 void *user_data)
+{
+    pt_sd_seg_ctx_t *ctx = (pt_sd_seg_ctx_t *)user_data;
+    uint64_t seg_begin = entry->utc_start * 1000ULL;
+    uint64_t seg_end = seg_begin + entry->duration_ms;
+
+    if (seg_begin > ctx->end_ms || seg_end < ctx->begin_ms) {
+        return true;
+    }
+    ctx->total++;
+    if (ctx->stored < ctx->max) {
+        pt_sd_seg_info_t *out = &ctx->list[ctx->stored++];
+
+        out->utc_start = (uint32_t)entry->utc_start;
+        out->duration_s = (uint32_t)(entry->duration_ms / 1000U);
+        out->mode = (pt_record_file_mode_t)entry->mode;
     }
     return true;
 }
 
 typedef struct {
     uint64_t target;
-    char *path;
-    size_t path_size;
-    pt_record_file_mode_t *mode;
+    pt_sd_index_entry_t entry;
     bool found;
 } pt_sd_find_ctx_t;
 
-static bool pt_sd_find_seg_cb(uint64_t utc, uint32_t mode,
-                              const char *path, void *user_data)
+static bool pt_sd_find_seg_cb(const pt_sd_index_entry_t *entry,
+                              void *user_data)
 {
     pt_sd_find_ctx_t *ctx = (pt_sd_find_ctx_t *)user_data;
 
-    if (utc != ctx->target) {
+    if (entry->utc_start != ctx->target) {
         return true;
     }
-    snprintf(ctx->path, ctx->path_size, "%s", path);
-    if (ctx->mode != NULL) {
-        *ctx->mode = (mode == (uint32_t)PT_RECORD_FILE_CONTINUOUS) ?
-                         PT_RECORD_FILE_CONTINUOUS : PT_RECORD_FILE_EVENT;
-    }
+    ctx->entry = *entry;
     ctx->found = true;
     return false;
 }
@@ -454,143 +592,293 @@ static void pt_sd_fs_unlock(void)
 }
 
 /*
- * 索引是只追加的日志文件：就地 O_APPEND 追加一行即可，无需临时文件 + 改名
- * （本平台 FatFS 的 rename 不支持覆盖已存在的目标）。调用者需持有 fs_lock。
+ * 追加一条索引记录。索引文件缺失时先补写版本头，避免产生无头文件。
+ * 调用者需持有 fs_lock。
  */
-static bk_err_t pt_sd_index_append(const char *path,
-                                   pt_record_file_mode_t mode,
-                                   uint64_t utc_start,
-                                   uint32_t duration_ms,
-                                   uint32_t event_group_id)
+static bk_err_t pt_sd_index_append(uint32_t day,
+                                   const pt_sd_index_entry_t *entry)
 {
+    char path[PT_RECORD_MAX_PATH];
     char line[320];
     struct stat st = {0};
+    bool need_header;
+    size_t len;
     int fd;
-    int len;
 
-    fd = open(PT_RECORD_INDEX_PATH, O_WRONLY | O_CREAT | O_APPEND);
+    if (entry == NULL ||
+        !pt_sd_day_file_path(day, PT_RECORD_INDEX_NAME, path, sizeof(path))) {
+        return BK_ERR_PARAM;
+    }
+    need_header = (stat(path, &st) != BK_OK || st.st_size == 0);
+    fd = open(path, O_WRONLY | O_CREAT | O_APPEND);
     if (fd < 0) {
-        LOGE("index append: open %s failed fd=%d\n",
-             PT_RECORD_INDEX_PATH, fd);
+        LOGE("index append: open %s failed fd=%d\n", path, fd);
         return BK_FAIL;
     }
-    (void)stat(path, &st);
-    len = snprintf(line, sizeof(line), "%llu,%u,%u,%u,%lld,%s\n",
-                   (unsigned long long)utc_start,
-                   (unsigned int)mode,
-                   (unsigned int)duration_ms,
-                   (unsigned int)event_group_id,
-                   (long long)st.st_size,
-                   path);
-    if (len <= 0 || (size_t)len >= sizeof(line) ||
-        pt_sd_write_all(fd, line, (size_t)len) != BK_OK) {
-        LOGE("index append: write entry failed len=%d\n", len);
+    if (need_header) {
+        len = (size_t)snprintf(line, sizeof(line), "%s\n",
+                               PT_RECORD_INDEX_HEADER);
+        if (pt_sd_write_all(fd, line, len) != BK_OK) {
+            close(fd);
+            return BK_FAIL;
+        }
+    }
+    len = pt_sd_entry_format(line, sizeof(line), entry);
+    if (len == 0U || pt_sd_write_all(fd, line, len) != BK_OK) {
+        LOGE("index append: write entry failed\n");
         close(fd);
         return BK_FAIL;
     }
     (void)fsync(fd);
     close(fd);
-    LOGI("index append ok: size=%lld path=%s\n", (long long)st.st_size, path);
+    LOGI("index append ok: day=%u utc=%llu dur=%u name=%s\n",
+         (unsigned int)day, (unsigned long long)entry->utc_start,
+         (unsigned int)entry->duration_ms, entry->name);
     return BK_OK;
 }
 
-static void pt_sd_cleanup_parts_in_dir(const char *dir_path)
+/* 只清理某天目录下的 .part/.tmp，不做全卡递归。 */
+static void pt_sd_cleanup_day_parts(uint32_t day)
 {
-    DIR *dir = opendir(dir_path);
+    char dir_path[PT_RECORD_MAX_PATH];
     struct dirent *entry;
+    DIR *dir;
     char path[PT_RECORD_MAX_PATH];
     struct stat st;
 
+    if (!pt_sd_day_dir_path(day, dir_path, sizeof(dir_path))) {
+        return;
+    }
+    dir = opendir(dir_path);
     if (dir == NULL) {
         return;
     }
     while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 ||
-            strcmp(entry->d_name, "..") == 0) {
+        if (!pt_sd_name_has_suffix(entry->d_name, ".part") &&
+            !pt_sd_name_has_suffix(entry->d_name, ".tmp")) {
             continue;
         }
-        if (snprintf(path, sizeof(path), "%s/%s",
-                     dir_path, entry->d_name) >= (int)sizeof(path)) {
+        if (snprintf(path, sizeof(path), "%s/%s", dir_path, entry->d_name) >=
+                (int)sizeof(path) ||
+            stat(path, &st) != BK_OK || S_ISDIR(st.st_mode)) {
             continue;
         }
-        if (stat(path, &st) != BK_OK) {
-            continue;
-        }
-        if (S_ISDIR(st.st_mode)) {
-            pt_sd_cleanup_parts_in_dir(path);
-        } else if (pt_sd_name_has_suffix(entry->d_name, ".part") ||
-                   pt_sd_name_has_suffix(entry->d_name, ".tmp")) {
-            (void)unlink(path);
-        }
+        (void)unlink(path);
     }
     closedir(dir);
 }
 
-static void pt_sd_index_scan_dir(const char *dir_path, int fd)
+typedef struct {
+    char name[PT_RECORD_NAME_MAX];
+    uint64_t utc_start;
+    uint64_t file_size;
+    uint32_t mode;
+    bool kept;
+} pt_sd_day_file_t;
+
+typedef struct {
+    int fd;
+    pt_sd_day_file_t *files;
+    size_t count;
+    size_t written;
+    bool write_error;
+} pt_sd_rebuild_ctx_t;
+
+static int pt_sd_day_file_cmp(const void *a, const void *b)
 {
-    DIR *dir = opendir(dir_path);
-    struct dirent *entry;
-    char path[PT_RECORD_MAX_PATH];
-    char line[320];
-    struct stat st;
+    const pt_sd_day_file_t *x = (const pt_sd_day_file_t *)a;
+    const pt_sd_day_file_t *y = (const pt_sd_day_file_t *)b;
 
-    if (dir == NULL) {
-        return;
+    if (x->utc_start != y->utc_start) {
+        return (x->utc_start < y->utc_start) ? -1 : 1;
     }
-    while ((entry = readdir(dir)) != NULL) {
-        uint64_t utc_start;
-        pt_record_file_mode_t mode;
-        int len;
+    return strcmp(x->name, y->name);
+}
 
-        if (strcmp(entry->d_name, ".") == 0 ||
-            strcmp(entry->d_name, "..") == 0) {
+/* 合并旧索引：仅保留文件仍存在的条目，并沿用其时长等元数据。 */
+static bool pt_sd_rebuild_merge_cb(const pt_sd_index_entry_t *entry,
+                                   void *user_data)
+{
+    pt_sd_rebuild_ctx_t *ctx = (pt_sd_rebuild_ctx_t *)user_data;
+    pt_sd_index_entry_t out;
+    char line[320];
+    size_t len;
+    size_t i;
+
+    for (i = 0U; i < ctx->count; i++) {
+        pt_sd_day_file_t *file = &ctx->files[i];
+
+        if (strcmp(file->name, entry->name) != 0) {
             continue;
         }
-        if (snprintf(path, sizeof(path), "%s/%s",
-                     dir_path, entry->d_name) >= (int)sizeof(path) ||
+        if (file->kept) {
+            return true;            /* 重复条目直接丢弃 */
+        }
+        file->kept = true;
+        out = *entry;
+        out.file_size = file->file_size;
+        len = pt_sd_entry_format(line, sizeof(line), &out);
+        if (len == 0U || pt_sd_write_all(ctx->fd, line, len) != BK_OK) {
+            ctx->write_error = true;
+            return false;
+        }
+        ctx->written++;
+        return true;
+    }
+    return true;                    /* 文件已被删除：丢弃该条目 */
+}
+
+/*
+ * 重建某天索引：保留旧条目中仍存在文件的元数据，补齐目录里缺失的条目
+ * （时长未知记 0）。调用者需持有 fs_lock。
+ * skip_name 指定的文件不写入，由调用方（finalize）随后追加权威条目。
+ */
+static bk_err_t pt_sd_rebuild_day(uint32_t day, const char *skip_name)
+{
+    char day_dir[PT_RECORD_MAX_PATH];
+    char tmp_path[PT_RECORD_MAX_PATH];
+    char index_path[PT_RECORD_MAX_PATH];
+    pt_sd_rebuild_ctx_t ctx = {0};
+    pt_sd_day_file_t *files;
+    struct dirent *entry;
+    DIR *dir;
+    char line[320];
+    size_t len;
+    int fd = -1;
+    size_t i;
+
+    if (!pt_sd_day_dir_path(day, day_dir, sizeof(day_dir)) ||
+        !pt_sd_day_file_path(day, PT_RECORD_INDEX_TMP_NAME, tmp_path,
+                             sizeof(tmp_path)) ||
+        !pt_sd_day_file_path(day, PT_RECORD_INDEX_NAME, index_path,
+                             sizeof(index_path))) {
+        return BK_ERR_PARAM;
+    }
+    dir = opendir(day_dir);
+    if (dir == NULL) {
+        return BK_ERR_NOT_FOUND;
+    }
+    files = (pt_sd_day_file_t *)psram_malloc(PT_SD_DAY_FILE_MAX *
+                                             sizeof(*files));
+    if (files == NULL) {
+        closedir(dir);
+        LOGE("rebuild day %u: no mem\n", (unsigned int)day);
+        return BK_ERR_NO_MEM;
+    }
+    os_memset(files, 0, PT_SD_DAY_FILE_MAX * sizeof(*files));
+    while ((entry = readdir(dir)) != NULL &&
+           ctx.count < PT_SD_DAY_FILE_MAX) {
+        pt_sd_day_file_t *file;
+        struct stat st;
+        char path[PT_RECORD_MAX_PATH];
+        uint64_t utc_start;
+        pt_record_file_mode_t mode;
+
+        if (!pt_sd_name_has_suffix(entry->d_name, ".mp4") ||
+            !pt_sd_parse_record_name(entry->d_name, &utc_start, &mode)) {
+            continue;
+        }
+        if (snprintf(path, sizeof(path), "%s/%s", day_dir, entry->d_name) >=
+                (int)sizeof(path) ||
             stat(path, &st) != BK_OK) {
             continue;
         }
-        if (S_ISDIR(st.st_mode)) {
-            pt_sd_index_scan_dir(path, fd);
-            continue;
-        }
-        if (!pt_sd_name_has_suffix(entry->d_name, ".mp4")) {
-            continue;
-        }
-        /* utc_start/mode 从文件名解析回填；不符合本机命名规则的文件
-         * （如外部拷入）直接跳过，避免写入 utc=0 的脏条目。 */
-        if (!pt_sd_parse_record_name(entry->d_name, &utc_start, &mode)) {
-            continue;
-        }
-        len = snprintf(line, sizeof(line), "%llu,%u,0,0,%lld,%s\n",
-                       (unsigned long long)utc_start, (unsigned int)mode,
-                       (long long)st.st_size, path);
-        if (len > 0 && (size_t)len < sizeof(line)) {
-            (void)pt_sd_write_all(fd, line, (size_t)len);
-        }
+        file = &files[ctx.count++];
+        snprintf(file->name, sizeof(file->name), "%s", entry->d_name);
+        file->utc_start = utc_start;
+        file->file_size = (uint64_t)st.st_size;
+        file->mode = (uint32_t)mode;
+        file->kept = (skip_name != NULL &&
+                      strcmp(skip_name, entry->d_name) == 0);
     }
     closedir(dir);
-}
+    if (ctx.count > 1U) {
+        qsort(files, ctx.count, sizeof(*files), pt_sd_day_file_cmp);
+    }
 
-static bk_err_t pt_sd_rebuild_index(void)
-{
-    int fd;
-
-    fd = open(PT_RECORD_INDEX_PATH, O_WRONLY | O_CREAT | O_TRUNC);
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) {
-        LOGE("rebuild index: open %s failed fd=%d\n",
-             PT_RECORD_INDEX_PATH, fd);
+        psram_free(files);
         return BK_FAIL;
     }
-    pt_sd_index_scan_dir(PT_RECORD_ROOT_DIR, fd);
+    len = (size_t)snprintf(line, sizeof(line), "%s\n",
+                           PT_RECORD_INDEX_HEADER);
+    if (pt_sd_write_all(fd, line, len) != BK_OK) {
+        goto fail;
+    }
+    ctx.fd = fd;
+    ctx.files = files;
+    (void)pt_sd_index_read_day(day, pt_sd_rebuild_merge_cb, &ctx);
+    if (ctx.write_error) {
+        goto fail;
+    }
+    for (i = 0U; i < ctx.count; i++) {
+        pt_sd_index_entry_t out = {0};
+
+        if (files[i].kept) {
+            continue;
+        }
+        out.utc_start = files[i].utc_start;
+        out.mode = files[i].mode;
+        out.file_size = files[i].file_size;
+        snprintf(out.name, sizeof(out.name), "%s", files[i].name);
+        len = pt_sd_entry_format(line, sizeof(line), &out);
+        if (len == 0U || pt_sd_write_all(fd, line, len) != BK_OK) {
+            goto fail;
+        }
+        ctx.written++;
+    }
     (void)fsync(fd);
     close(fd);
-    LOGI("rebuild index ok: %s\n", PT_RECORD_INDEX_PATH);
+    fd = -1;
+    /* 本平台 FatFS 的 rename 不支持覆盖，先删旧索引再改名。 */
+    (void)unlink(index_path);
+    if (ctx.written == 0U) {
+        (void)unlink(tmp_path);
+    } else if (rename(tmp_path, index_path) != BK_OK) {
+        LOGE("rebuild day %u: rename failed\n", (unsigned int)day);
+        (void)unlink(tmp_path);
+        psram_free(files);
+        return BK_FAIL;
+    }
+    if (s_storage.index_valid_day == day) {
+        s_storage.index_valid_day = 0U;     /* 下次 finalize 重新校验 */
+    }
+    LOGI("rebuild day %u: %u entries\n", (unsigned int)day,
+         (unsigned int)ctx.written);
+    psram_free(files);
     return BK_OK;
+
+fail:
+    if (fd >= 0) {
+        close(fd);
+    }
+    (void)unlink(tmp_path);
+    psram_free(files);
+    LOGW("rebuild day %u failed\n", (unsigned int)day);
+    return BK_FAIL;
 }
 
-static bool pt_sd_find_oldest_mp4(char *oldest, size_t oldest_size)
+/*
+ * 确保某天索引可用：缺失或版本头不匹配时只重建该天。
+ * skip_name 语义见 pt_sd_rebuild_day。
+ */
+static bool pt_sd_index_ensure_day(uint32_t day, const char *skip_name)
+{
+    if (day == 0U) {
+        return false;
+    }
+    if (pt_sd_index_header_ok(day)) {
+        return true;
+    }
+    if (pt_sd_rebuild_day(day, skip_name) != BK_OK) {
+        return false;
+    }
+    return pt_sd_index_header_ok(day);
+}
+
+static bool pt_sd_find_oldest_mp4(char *oldest, size_t oldest_size,
+                                  uint32_t *oldest_day)
 {
     DIR *root = opendir(PT_RECORD_ROOT_DIR);
     struct dirent *day;
@@ -605,8 +893,9 @@ static bool pt_sd_find_oldest_mp4(char *oldest, size_t oldest_size)
         DIR *dir;
         struct dirent *entry;
         struct stat st;
+        uint32_t day_id;
 
-        if (day->d_name[0] == '.') {
+        if (!pt_sd_parse_day_name(day->d_name, &day_id)) {
             continue;
         }
         if (snprintf(day_path, sizeof(day_path), "%s/%s",
@@ -633,6 +922,9 @@ static bool pt_sd_find_oldest_mp4(char *oldest, size_t oldest_size)
             }
             if (!found || strcmp(file_path, oldest) < 0) {
                 snprintf(oldest, oldest_size, "%s", file_path);
+                if (oldest_day != NULL) {
+                    *oldest_day = day_id;
+                }
                 found = true;
             }
         }
@@ -642,6 +934,111 @@ static bool pt_sd_find_oldest_mp4(char *oldest, size_t oldest_size)
     return found;
 }
 
+/* 单日事件录像段数上限，超出后删除最旧的事件段；连续录像不参与计数。 */
+#define PT_SD_EVENT_MAX_PER_DAY   500U
+
+typedef struct {
+    char name[PT_RECORD_NAME_MAX];
+    uint32_t utc_start;
+} pt_sd_prune_entry_t;
+
+typedef struct {
+    pt_sd_prune_entry_t *list;
+    size_t cap;
+    size_t count;
+} pt_sd_prune_ctx_t;
+
+static bool pt_sd_prune_count_cb(const pt_sd_index_entry_t *entry,
+                                 void *user_data)
+{
+    size_t *total = (size_t *)user_data;
+
+    if (entry->mode == (uint32_t)PT_RECORD_FILE_EVENT) {
+        (*total)++;
+    }
+    return true;
+}
+
+static bool pt_sd_prune_collect_cb(const pt_sd_index_entry_t *entry,
+                                   void *user_data)
+{
+    pt_sd_prune_ctx_t *ctx = (pt_sd_prune_ctx_t *)user_data;
+
+    if (entry->mode != (uint32_t)PT_RECORD_FILE_EVENT) {
+        return true;
+    }
+    if (ctx->count < ctx->cap) {
+        pt_sd_prune_entry_t *out = &ctx->list[ctx->count++];
+
+        out->utc_start = (uint32_t)entry->utc_start;
+        snprintf(out->name, sizeof(out->name), "%s", entry->name);
+    }
+    return true;
+}
+
+static int pt_sd_prune_cmp(const void *a, const void *b)
+{
+    const pt_sd_prune_entry_t *x = (const pt_sd_prune_entry_t *)a;
+    const pt_sd_prune_entry_t *y = (const pt_sd_prune_entry_t *)b;
+
+    return (x->utc_start < y->utc_start) ? -1 :
+           ((x->utc_start > y->utc_start) ? 1 : 0);
+}
+
+/* 当天事件段超过上限时删除最旧的若干段，并重写当天索引。
+ * 调用方必须已持有 fs 锁。 */
+static void pt_sd_prune_events_locked(uint32_t day)
+{
+    pt_sd_prune_ctx_t ctx = {0};
+    char path[PT_RECORD_MAX_PATH];
+    size_t total = 0U;
+    size_t excess;
+    size_t i;
+
+    (void)pt_sd_index_read_day(day, pt_sd_prune_count_cb, &total);
+    if (total <= PT_SD_EVENT_MAX_PER_DAY) {
+        return;
+    }
+    ctx.cap = total;
+    ctx.list = (pt_sd_prune_entry_t *)psram_malloc(total * sizeof(*ctx.list));
+    if (ctx.list == NULL) {
+        LOGE("prune day %u: no mem (%u segs)\n",
+             (unsigned int)day, (unsigned int)total);
+        return;
+    }
+    (void)pt_sd_index_read_day(day, pt_sd_prune_collect_cb, &ctx);
+    if (ctx.count == 0U) {
+        psram_free(ctx.list);
+        return;
+    }
+    qsort(ctx.list, ctx.count, sizeof(*ctx.list), pt_sd_prune_cmp);
+    excess = total - PT_SD_EVENT_MAX_PER_DAY;
+    if (excess > ctx.count) {
+        excess = ctx.count;
+    }
+    LOGI("prune day %u: %u event segs, drop %u oldest\n",
+         (unsigned int)day, (unsigned int)total, (unsigned int)excess);
+    for (i = 0U; i < excess; i++) {
+        if (!pt_sd_day_file_path(day, ctx.list[i].name, path, sizeof(path))) {
+            continue;
+        }
+        (void)unlink(path);
+    }
+    psram_free(ctx.list);
+    (void)pt_sd_rebuild_day(day, NULL);
+}
+
+/* 把受影响的日期批量重写索引，避免每删一个文件就全量重建。 */
+static void pt_sd_gc_flush_days(uint32_t *days, size_t *count)
+{
+    size_t i;
+
+    for (i = 0U; i < *count; i++) {
+        (void)pt_sd_rebuild_day(days[i], NULL);
+    }
+    *count = 0U;
+}
+
 bk_err_t pt_sd_storage_ensure_record_space(void)
 {
     struct statfs fs = {0};
@@ -649,6 +1046,8 @@ bk_err_t pt_sd_storage_ensure_record_space(void)
     uint64_t available;
     uint64_t required;
     char oldest[PT_RECORD_MAX_PATH];
+    uint32_t affected[PT_SD_GC_DAY_MAX];
+    size_t affected_count = 0U;
     bk_err_t ret = BK_OK;
 
     if (!pt_sd_storage_is_ready()) {
@@ -656,6 +1055,9 @@ bk_err_t pt_sd_storage_ensure_record_space(void)
     }
     pt_sd_fs_lock();
     for (;;) {
+        uint32_t day_id = 0U;
+        size_t i;
+
         if (statfs(VFS_SD_0_PATITION_0, &fs) != BK_OK) {
             ret = BK_FAIL;
             break;
@@ -667,7 +1069,7 @@ bk_err_t pt_sd_storage_ensure_record_space(void)
             break;
         }
         os_memset(oldest, 0, sizeof(oldest));
-        if (!pt_sd_find_oldest_mp4(oldest, sizeof(oldest))) {
+        if (!pt_sd_find_oldest_mp4(oldest, sizeof(oldest), &day_id)) {
             LOGE("insufficient space and no finalized file to delete\n");
             ret = BK_ERR_NO_MEM;
             break;
@@ -677,8 +1079,19 @@ bk_err_t pt_sd_storage_ensure_record_space(void)
             ret = BK_FAIL;
             break;
         }
-        (void)pt_sd_rebuild_index();
+        for (i = 0U; i < affected_count; i++) {
+            if (affected[i] == day_id) {
+                break;
+            }
+        }
+        if (i == affected_count && day_id != 0U) {
+            if (affected_count == PT_SD_GC_DAY_MAX) {
+                pt_sd_gc_flush_days(affected, &affected_count);
+            }
+            affected[affected_count++] = day_id;
+        }
     }
+    pt_sd_gc_flush_days(affected, &affected_count);
     pt_sd_fs_unlock();
     return ret;
 }
@@ -780,7 +1193,11 @@ bk_err_t pt_sd_storage_finalize_record(const char *part_path,
                                        uint32_t duration_ms,
                                        uint32_t event_group_id)
 {
-    bk_err_t ret;
+    pt_sd_index_entry_t entry = {0};
+    const char *name;
+    const char *slash;
+    uint32_t day;
+    bk_err_t ret = BK_OK;
 
     if (part_path == NULL || final_path == NULL ||
         !pt_sd_storage_is_ready()) {
@@ -788,6 +1205,9 @@ bk_err_t pt_sd_storage_finalize_record(const char *part_path,
              part_path, final_path, pt_sd_storage_is_ready());
         return BK_ERR_PARAM;
     }
+    day = pt_sd_utc_to_day(utc_start);
+    slash = strrchr(final_path, '/');
+    name = (slash != NULL) ? slash + 1 : final_path;
     pt_sd_fs_lock();
     if (rename(part_path, final_path) != BK_OK) {
         LOGE("rename %s -> %s failed\n", part_path, final_path);
@@ -795,11 +1215,38 @@ bk_err_t pt_sd_storage_finalize_record(const char *part_path,
         return BK_FAIL;
     }
     LOGI("finalize: renamed %s -> %s\n", part_path, final_path);
-    ret = pt_sd_index_append(final_path, mode, utc_start,
-                             duration_ms, event_group_id);
+    if (day == 0U) {
+        LOGE("finalize: invalid utc=%llu\n", (unsigned long long)utc_start);
+        pt_sd_fs_unlock();
+        return BK_FAIL;
+    }
+    /* 当天索引缺失/损坏时先重建（排除本文件，随后追加权威条目）。 */
+    if (s_storage.index_valid_day != day) {
+        if (!pt_sd_index_ensure_day(day, name)) {
+            LOGE("finalize: ensure index failed day=%u\n", (unsigned int)day);
+        }
+        s_storage.index_valid_day = day;
+    }
+    entry.utc_start = utc_start;
+    entry.mode = (uint32_t)mode;
+    entry.duration_ms = duration_ms;
+    entry.event_group_id = event_group_id;
+    {
+        struct stat st = {0};
+
+        if (stat(final_path, &st) == BK_OK) {
+            entry.file_size = (uint64_t)st.st_size;
+        }
+    }
+    snprintf(entry.name, sizeof(entry.name), "%s", name);
+    ret = pt_sd_index_append(day, &entry);
     if (ret != BK_OK) {
         LOGE("finalize: index append failed ret=%d path=%s\n",
              (int)ret, final_path);
+        s_storage.index_valid_day = 0U;
+    } else if (mode == PT_RECORD_FILE_EVENT) {
+        /* 单日事件段超过上限后淘汰最旧，避免事件密集时无限膨胀。 */
+        pt_sd_prune_events_locked(day);
     }
     pt_sd_fs_unlock();
     return ret;
@@ -811,6 +1258,37 @@ void pt_sd_storage_abort_record(const char *part_path)
         pt_sd_fs_lock();
         (void)unlink(part_path);
         pt_sd_fs_unlock();
+    }
+}
+
+/*
+ * 挂载成功后只做两件事：清理今天/昨天的残留 .part/.tmp，确保当天索引存在。
+ * 不做全卡遍历；旧版本数据不兼容、不迁移，由空间回收自然淘汰。
+ */
+static void pt_sd_on_mount_index_locked(void)
+{
+    struct timeval tv = {0};
+    uint64_t utc;
+    uint32_t day;
+    uint32_t prev_day;
+
+    s_storage.index_valid_day = 0U;
+    if (bk_rtc_gettimeofday(&tv, NULL) != BK_OK ||
+        (int64_t)tv.tv_sec < PT_RTC_MIN_VALID_EPOCH) {
+        return;
+    }
+    utc = (uint64_t)tv.tv_sec;
+    day = pt_sd_utc_to_day(utc);
+    if (day == 0U) {
+        return;
+    }
+    pt_sd_cleanup_day_parts(day);
+    prev_day = pt_sd_utc_to_day(utc - 86400ULL);
+    if (prev_day != 0U && prev_day != day) {
+        pt_sd_cleanup_day_parts(prev_day);
+    }
+    if (pt_sd_index_ensure_day(day, NULL)) {
+        s_storage.index_valid_day = day;
     }
 }
 
@@ -834,8 +1312,7 @@ static void pt_sd_storage_task(void *arg)
             pt_sd_publish_status(PT_SD_STATUS_MOUNTING);
             pt_sd_fs_lock();
             if (pt_sd_mount() == BK_OK) {
-                pt_sd_cleanup_parts_in_dir(PT_RECORD_ROOT_DIR);
-                (void)pt_sd_rebuild_index();
+                pt_sd_on_mount_index_locked();
                 pt_sd_fs_unlock();
                 pt_sd_publish_status(PT_SD_STATUS_READY);
             } else {
@@ -846,6 +1323,7 @@ static void pt_sd_storage_task(void *arg)
             pt_sd_publish_status(PT_SD_STATUS_ABSENT);
             pt_sd_fs_lock();
             (void)umount(VFS_SD_0_PATITION_0);
+            s_storage.index_valid_day = 0U;
             pt_sd_fs_unlock();
         }
         pt_sd_arm_next_edge();
@@ -969,10 +1447,14 @@ void pt_sd_storage_register_callback(pt_sd_status_callback_t callback,
 
 /* ---- SD 卡回放：索引查询与文件引用锁 ---- */
 
+/* 枚举各天目录下的索引文件，得到有录像的日期（升序）。 */
 bk_err_t pt_sd_storage_query_days(uint32_t *days, size_t max_days,
                                   size_t *out_count)
 {
-    pt_sd_days_ctx_t ctx = {0};
+    struct dirent *entry;
+    DIR *root;
+    size_t stored = 0U;
+    size_t total = 0U;
 
     if (days == NULL || out_count == NULL || max_days == 0U) {
         return BK_ERR_PARAM;
@@ -980,23 +1462,42 @@ bk_err_t pt_sd_storage_query_days(uint32_t *days, size_t max_days,
     if (!pt_sd_storage_is_ready()) {
         return BK_ERR_STATE;
     }
-    ctx.days = days;
-    ctx.max_days = max_days;
     pt_sd_fs_lock();
-    pt_sd_index_foreach(pt_sd_collect_days_cb, &ctx);
-    pt_sd_fs_unlock();
-    if (ctx.stored > 1U) {
-        qsort(days, ctx.stored, sizeof(uint32_t), pt_sd_u32_cmp);
+    root = opendir(PT_RECORD_ROOT_DIR);
+    if (root != NULL) {
+        while ((entry = readdir(root)) != NULL) {
+            uint32_t day;
+
+            if (!pt_sd_parse_day_name(entry->d_name, &day) ||
+                !pt_sd_index_header_ok(day)) {
+                continue;
+            }
+            total++;
+            if (stored < max_days) {
+                days[stored++] = day;
+            }
+        }
+        closedir(root);
     }
-    *out_count = ctx.stored;
-    return (ctx.total > ctx.stored) ? BK_ERR_NO_MEM : BK_OK;
+    pt_sd_fs_unlock();
+    if (stored > 1U) {
+        qsort(days, stored, sizeof(uint32_t), pt_sd_u32_cmp);
+    }
+    *out_count = stored;
+    return (total > stored) ? BK_ERR_NO_MEM : BK_OK;
 }
 
+/*
+ * 收集与 [begin_utc, end_utc] 有交集的已 finalize 段 utc_start（升序）。
+ * 只读取窗口覆盖到的日期索引（最多 2 天）。
+ */
 bk_err_t pt_sd_storage_query_utc_list(uint64_t begin_utc, uint64_t end_utc,
                                       uint32_t *utc_list, size_t max_count,
                                       size_t *out_count)
 {
     pt_sd_utc_ctx_t ctx = {0};
+    uint64_t day_start;
+    uint32_t guard;
 
     if (utc_list == NULL || out_count == NULL || max_count == 0U ||
         begin_utc > end_utc) {
@@ -1007,13 +1508,62 @@ bk_err_t pt_sd_storage_query_utc_list(uint64_t begin_utc, uint64_t end_utc,
     }
     ctx.list = utc_list;
     ctx.max = max_count;
-    ctx.begin = begin_utc;
-    ctx.end = end_utc;
+    ctx.begin_ms = begin_utc * 1000ULL;
+    ctx.end_ms = end_utc * 1000ULL;
+    day_start = (begin_utc / 86400ULL) * 86400ULL;
     pt_sd_fs_lock();
-    pt_sd_index_foreach(pt_sd_collect_utc_cb, &ctx);
+    for (guard = 0U; guard < 4U && day_start <= end_utc; guard++) {
+        uint32_t day = pt_sd_utc_to_day(day_start);
+
+        if (day != 0U) {
+            (void)pt_sd_index_read_day(day, pt_sd_collect_utc_cb, &ctx);
+        }
+        day_start += 86400ULL;
+    }
     pt_sd_fs_unlock();
     if (ctx.stored > 1U) {
         qsort(utc_list, ctx.stored, sizeof(uint32_t), pt_sd_u32_cmp);
+    }
+    *out_count = ctx.stored;
+    return (ctx.total > ctx.stored) ? BK_ERR_NO_MEM : BK_OK;
+}
+
+/*
+ * 同 pt_sd_storage_query_utc_list，额外带上每段内容时长与录像模式。
+ * 索引按天分片，只读取窗口覆盖到的日期（最多 4 次跨天）。
+ */
+bk_err_t pt_sd_storage_query_seg_list(uint64_t begin_utc, uint64_t end_utc,
+                                      pt_sd_seg_info_t *list, size_t max_count,
+                                      size_t *out_count)
+{
+    pt_sd_seg_ctx_t ctx = {0};
+    uint64_t day_start;
+    uint32_t guard;
+
+    if (list == NULL || out_count == NULL || max_count == 0U ||
+        begin_utc > end_utc) {
+        return BK_ERR_PARAM;
+    }
+    if (!pt_sd_storage_is_ready()) {
+        return BK_ERR_STATE;
+    }
+    ctx.list = list;
+    ctx.max = max_count;
+    ctx.begin_ms = begin_utc * 1000ULL;
+    ctx.end_ms = end_utc * 1000ULL;
+    day_start = (begin_utc / 86400ULL) * 86400ULL;
+    pt_sd_fs_lock();
+    for (guard = 0U; guard < 4U && day_start <= end_utc; guard++) {
+        uint32_t day = pt_sd_utc_to_day(day_start);
+
+        if (day != 0U) {
+            (void)pt_sd_index_read_day(day, pt_sd_collect_seg_cb, &ctx);
+        }
+        day_start += 86400ULL;
+    }
+    pt_sd_fs_unlock();
+    if (ctx.stored > 1U) {
+        qsort(list, ctx.stored, sizeof(pt_sd_seg_info_t), pt_sd_seg_cmp);
     }
     *out_count = ctx.stored;
     return (ctx.total > ctx.stored) ? BK_ERR_NO_MEM : BK_OK;
@@ -1024,6 +1574,8 @@ bk_err_t pt_sd_storage_find_segment(uint64_t utc_start,
                                     pt_record_file_mode_t *mode)
 {
     pt_sd_find_ctx_t ctx = {0};
+    struct stat st = {0};
+    uint32_t day;
 
     if (path == NULL || path_size == 0U) {
         return BK_ERR_PARAM;
@@ -1032,12 +1584,24 @@ bk_err_t pt_sd_storage_find_segment(uint64_t utc_start,
         return BK_ERR_STATE;
     }
     path[0] = '\0';
+    day = pt_sd_utc_to_day(utc_start);
+    if (day == 0U) {
+        return BK_ERR_NOT_FOUND;
+    }
     ctx.target = utc_start;
-    ctx.path = path;
-    ctx.path_size = path_size;
-    ctx.mode = mode;
     pt_sd_fs_lock();
-    pt_sd_index_foreach(pt_sd_find_seg_cb, &ctx);
+    (void)pt_sd_index_read_day(day, pt_sd_find_seg_cb, &ctx);
+    if (ctx.found &&
+        pt_sd_day_file_path(day, ctx.entry.name, path, path_size) &&
+        stat(path, &st) == BK_OK) {
+        if (mode != NULL) {
+            *mode = (ctx.entry.mode == (uint32_t)PT_RECORD_FILE_CONTINUOUS) ?
+                        PT_RECORD_FILE_CONTINUOUS : PT_RECORD_FILE_EVENT;
+        }
+    } else {
+        ctx.found = false;
+        path[0] = '\0';
+    }
     pt_sd_fs_unlock();
     return ctx.found ? BK_OK : BK_ERR_NOT_FOUND;
 }

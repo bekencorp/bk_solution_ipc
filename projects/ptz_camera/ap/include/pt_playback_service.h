@@ -29,6 +29,8 @@ void pt_playback_service_cmd_query_days(void *params, void *id);
 void pt_playback_service_cmd_query_range(void *params, void *id);
 void pt_playback_service_cmd_start(void *params, void *id);
 void pt_playback_service_cmd_seek(void *params, void *id);
+void pt_playback_service_cmd_set_speed(void *params, void *id);
+void pt_playback_service_cmd_set_audio(void *params, void *id);
 void pt_playback_service_cmd_pause(void *params, void *id);
 void pt_playback_service_cmd_resume(void *params, void *id);
 void pt_playback_service_cmd_stop(void *params, void *id);

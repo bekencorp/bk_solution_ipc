@@ -22,6 +22,8 @@ elseif (CONFIG_INTEGRATION_DOORBELL)
 		src/bk_smart_config.c
 		src/h264_stream_hub.c
 		src/h264_frame_pump.c
+		src/audio_stream_hub.c
+		src/audio_frame_pump.c
 	)
 endif()
 
@@ -33,7 +35,10 @@ endif()
 
 endif() # CONFIG_SMART_IPC
 
-set(req doorbell_common media_utils bk_network_transfer avdk_utils lwip_intf_v2_1 bk_wifi_driver cs2p2p bk_bluetooth multimedia_device_service bk_peripheral media_service bk_asr_service bk_vfs bk_encoder bk_frame_buffer json)
+# audio_record only provides sources when CONFIG_AUDIO_RECORD is enabled; it
+# registers as an interface library otherwise. Listed unconditionally because
+# CONFIG_* values are not reliably visible while component CMake files run.
+set(req doorbell_common media_utils bk_network_transfer avdk_utils lwip_intf_v2_1 bk_wifi_driver cs2p2p bk_bluetooth multimedia_device_service bk_peripheral media_service bk_asr_service bk_vfs bk_encoder bk_frame_buffer json audio_record)
 
 if (CONFIG_VIDEO_OSD)
 	list(APPEND req video_osd)

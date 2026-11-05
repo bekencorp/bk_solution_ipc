@@ -29,7 +29,7 @@
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
 #define PT_STATE_MACHINE_QUEUE_DEPTH 16
-#define PT_STATE_MACHINE_TASK_STACK  (1024 * 4)
+#define PT_STATE_MACHINE_TASK_STACK  (1024 * 8)
 
 typedef struct {
     bool initialized;

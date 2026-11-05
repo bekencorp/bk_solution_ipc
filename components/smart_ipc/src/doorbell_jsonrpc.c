@@ -48,6 +48,8 @@ static const db_rpc_entry_t s_rpc_table[] =
     { "doorbell.playback.queryRange",         doorbell_rpc_playback_query_range },
     { "doorbell.playback.start",              doorbell_rpc_playback_start },
     { "doorbell.playback.seek",               doorbell_rpc_playback_seek },
+    { "doorbell.playback.setSpeed",           doorbell_rpc_playback_set_speed },
+    { "doorbell.playback.setAudio",           doorbell_rpc_playback_set_audio },
     { "doorbell.playback.pause",              doorbell_rpc_playback_pause },
     { "doorbell.playback.resume",             doorbell_rpc_playback_resume },
     { "doorbell.playback.stop",               doorbell_rpc_playback_stop },

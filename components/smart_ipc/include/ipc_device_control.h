@@ -59,6 +59,8 @@ typedef struct {
     void (*playback_query_range)(void *params, void *id);
     void (*playback_start)(void *params, void *id);
     void (*playback_seek)(void *params, void *id);
+    void (*playback_set_speed)(void *params, void *id);
+    void (*playback_set_audio)(void *params, void *id);
     void (*playback_pause)(void *params, void *id);
     void (*playback_resume)(void *params, void *id);
     void (*playback_stop)(void *params, void *id);

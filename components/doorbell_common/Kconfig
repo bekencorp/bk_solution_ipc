@@ -11,6 +11,17 @@ menu "Doorbell Common"
             Builds doorbell camera/media with kvs_service transport. Enable CONFIG_KVS_NTWK_BRIDGE
             and KVS/AWS options in the project defconfig.
 
+    config DOORBELL_AUDIO_SHARED_CAPTURE
+        bool "Always-on shared audio capture"
+        default n
+        help
+            Capture the microphone continuously through audio_record so that
+            recording pre-roll and playback share one never-restarted stream.
+            The speaker is opened only for a two-way session, prompt tones keep
+            their own short pipeline and are dropped while talking. When
+            disabled, the voice pipeline is still created and destroyed per
+            two-way session as before.
+
     config DOORBELL_KEEPALIVE_ALWAYS_ON
         bool "Doorbell keep network service always online"
         default n

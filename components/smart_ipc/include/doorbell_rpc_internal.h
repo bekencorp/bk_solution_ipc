@@ -53,6 +53,8 @@ bk_err_t doorbell_rpc_playback_query_days(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_playback_query_range(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_playback_start(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_playback_seek(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_playback_set_speed(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_playback_set_audio(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_playback_pause(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_playback_resume(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_playback_stop(cJSON *params, cJSON *id);

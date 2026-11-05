@@ -26,6 +26,13 @@ typedef enum {
 
 typedef void (*pt_sd_status_callback_t)(pt_sd_status_t status, void *user_data);
 
+/* 回放查询返回的单段信息，duration 为内容时长（秒）。 */
+typedef struct {
+    uint32_t utc_start;
+    uint32_t duration_s;
+    pt_record_file_mode_t mode;
+} pt_sd_seg_info_t;
+
 bk_err_t pt_sd_storage_service_init(void);
 bk_err_t pt_sd_storage_service_deinit(void);
 pt_sd_status_t pt_sd_storage_get_status(void);
@@ -59,12 +66,21 @@ bk_err_t pt_sd_storage_query_days(uint32_t *days, size_t max_days,
                                   size_t *out_count);
 
 /*
- * 收集 [begin_utc, end_utc] 内已 finalize 录像段的 utc_start，升序。
+ * 收集与 [begin_utc, end_utc] 有交集的已 finalize 录像段 utc_start，升序。
+ * 索引按天分片，只读取窗口覆盖到的日期（通常 1 天，最多 2 天）。
  * 写入 utc_list 最多 max_count 个，*out_count 返回实际写入个数；缓冲区
  * 不足被截断时返回 BK_ERR_NO_MEM，调用方可扩容重试。
  */
 bk_err_t pt_sd_storage_query_utc_list(uint64_t begin_utc, uint64_t end_utc,
                                       uint32_t *utc_list, size_t max_count,
+                                      size_t *out_count);
+
+/*
+ * 同 pt_sd_storage_query_utc_list，但同时返回每段内容时长与录像模式。
+ * 用于回放时间轴一次性拿到 utc_start/duration/mode 三元组。
+ */
+bk_err_t pt_sd_storage_query_seg_list(uint64_t begin_utc, uint64_t end_utc,
+                                      pt_sd_seg_info_t *list, size_t max_count,
                                       size_t *out_count);
 
 /*

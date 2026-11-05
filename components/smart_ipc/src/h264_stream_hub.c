@@ -426,6 +426,39 @@ static bk_err_t h264_hub_reader_try_acquire(
     return BK_ERR_NOT_FOUND;
 }
 
+bk_err_t h264_stream_hub_reader_get_lag(h264_stream_hub_reader_t reader,
+                                        uint32_t *lag_frames)
+{
+    uint64_t newest;
+    uint32_t lag = 0U;
+
+    if (reader == NULL || lag_frames == NULL)
+    {
+        return BK_ERR_PARAM;
+    }
+    if (reader->closed || !s_hub.initialized || s_hub.closing ||
+        reader->generation != s_hub.generation)
+    {
+        return BK_ERR_STATE;
+    }
+    if (rtos_lock_mutex(&s_hub.lock) != BK_OK)
+    {
+        return BK_FAIL;
+    }
+    if (s_hub.count > 0U)
+    {
+        newest = h264_hub_node_at(s_hub.count - 1U, NULL)->serial;
+        if (reader->next_serial <= newest)
+        {
+            lag = (uint32_t)(newest - reader->next_serial + 1U);
+        }
+    }
+    (void)rtos_unlock_mutex(&s_hub.lock);
+
+    *lag_frames = lag;
+    return BK_OK;
+}
+
 bk_err_t h264_stream_hub_reader_acquire(h264_stream_hub_reader_t reader,
                                         h264_stream_hub_frame_t *frame,
                                         uint32_t timeout_ms)

@@ -48,6 +48,18 @@ bk_err_t doorbell_rpc_playback_seek(cJSON *params, cJSON *id)
     return db_rpc_playback_invoke(ops ? ops->playback_seek : NULL, params, id);
 }
 
+bk_err_t doorbell_rpc_playback_set_speed(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    return db_rpc_playback_invoke(ops ? ops->playback_set_speed : NULL, params, id);
+}
+
+bk_err_t doorbell_rpc_playback_set_audio(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    return db_rpc_playback_invoke(ops ? ops->playback_set_audio : NULL, params, id);
+}
+
 bk_err_t doorbell_rpc_playback_pause(cJSON *params, cJSON *id)
 {
     const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();

@@ -61,6 +61,10 @@ bk_err_t h264_stream_hub_reader_seek_latest_idr(h264_stream_hub_reader_t reader)
 bk_err_t h264_stream_hub_reader_seek_idr_before(
     h264_stream_hub_reader_t reader, uint64_t aon_timestamp_ms);
 
+/* Number of frames published but not yet consumed by this reader. */
+bk_err_t h264_stream_hub_reader_get_lag(h264_stream_hub_reader_t reader,
+                                        uint32_t *lag_frames);
+
 bk_err_t h264_stream_hub_get_stats(h264_stream_hub_stats_t *stats);
 
 #ifdef __cplusplus

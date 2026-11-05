@@ -69,6 +69,16 @@ bk_err_t doorbell_rpc_audio_turn_on(cJSON *params, cJSON *id)
         return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Unsupported playFmt", NULL);
     }
 
+    /* The capture pipeline is shared and fixed to onboard mic + 16 kHz PCM. */
+    if (parameters.uac != 0 ||
+        parameters.rmt_recorder_sample_rate != DB_SAMPLE_RARE_16K ||
+        parameters.rmt_player_sample_rate != DB_SAMPLE_RARE_16K ||
+        parameters.rmt_recorder_fmt != CODEC_FORMAT_PCM ||
+        parameters.rmt_player_fmt != CODEC_FORMAT_PCM)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Unsupported audio params", NULL);
+    }
+
 #if (CONFIG_ASR_SERVICE_WITH_MIC)
     doorbell_asr_turn_off();
 #endif

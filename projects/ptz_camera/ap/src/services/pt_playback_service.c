@@ -46,6 +46,13 @@
 #define PT_PB_DAYS_MAX           512U
 /* QUERY_RANGE 单次窗口上限（秒）。 */
 #define PT_PB_RANGE_MAX_SEC      86400U
+/* QUERY_RANGE 单包最多携带的段数（三数组并行，约 20B/段，留足 JSON 外壳余量）。 */
+#define PT_PB_RANGE_PAGE_SEGS    300U
+
+/* Playback audio pacing: max packets per video frame, resync beyond this lag. */
+#define PT_PB_AUDIO_BUF_MAX      1280U
+#define PT_PB_AUDIO_CATCHUP_MAX  3U
+#define PT_PB_AUDIO_LAG_MAX_MS   200U
 
 typedef struct {
     mp4_t *mp4;
@@ -60,6 +67,15 @@ typedef struct {
     uint32_t sequence;                 /* 连续递增，8 位回绕，跨段不重置 */
     uint8_t param[PT_PB_PARAM_MAX];    /* Annex-B 格式 SPS/PPS 前缀 */
     uint32_t param_len;
+    /* Audio track of the current segment (audio_enc == 0 means no audio). */
+    uint8_t audio_enc;                 /* audio_enc_type_t */
+    uint16_t audio_channels;
+    uint16_t audio_bits;
+    uint32_t audio_rate;
+    uint32_t audio_samples;
+    uint32_t audio_ms_per_sample;
+    uint32_t audio_next;
+    uint8_t audio_buf[PT_PB_AUDIO_BUF_MAX];
 } pt_pb_seg_t;
 
 typedef struct {
@@ -76,6 +92,10 @@ typedef struct {
     volatile bool resume_req;
     volatile bool paused;
     volatile uint32_t utc_current;
+    volatile float speed;              /* applied playback speed */
+    volatile bool speed_req;
+    volatile float speed_target;
+    volatile bool audio_on;            /* playback audio switch, default on */
 } pt_pb_ctx_t;
 
 static pt_pb_ctx_t s_pb;
@@ -155,29 +175,76 @@ static uint32_t *pt_pb_collect_utc(uint32_t begin, uint32_t end, size_t *out_cou
     return NULL;
 }
 
-/* 查找 target 之前（forward=false 取最大）/ 之后（true 取最小）最近的一段。 */
+/* 收集窗口内所有段的 utc_start/duration/mode，按 utc_start 升序。 */
+static pt_sd_seg_info_t *pt_pb_collect_segs(uint32_t begin, uint32_t end,
+                                            size_t *out_count)
+{
+    size_t cap = 512U;
+
+    *out_count = 0U;
+    while (cap <= PT_PB_SEEK_MAX_SEG) {
+        pt_sd_seg_info_t *list =
+            (pt_sd_seg_info_t *)psram_malloc(cap * sizeof(pt_sd_seg_info_t));
+        bk_err_t ret;
+
+        if (list == NULL) {
+            return NULL;
+        }
+        ret = pt_sd_storage_query_seg_list(begin, end, list, cap, out_count);
+        if (ret == BK_ERR_NO_MEM) {
+            psram_free(list);
+            cap *= 2U;
+            continue;
+        }
+        return list;
+    }
+    return NULL;
+}
+
+/* 查找 target 之后（forward=true 取最小）/ 之前（false 取最大）最近的一段
+ * 的 utc_start。索引查询按“时段重叠”返回，需再按 utc_start 关系过滤；检索
+ * 窗口钳制在 target 所属当天，设备不自动跨天接力。 */
 static bool pt_pb_find_neighbor(uint32_t base, bool forward, uint32_t *out)
 {
+    uint32_t day_start = (base / PT_PB_SEEK_WINDOW_SEC) * PT_PB_SEEK_WINDOW_SEC;
     uint32_t begin;
     uint32_t end;
     size_t count = 0;
+    size_t i;
     uint32_t *list;
     bool found = false;
 
     if (forward) {
         begin = base + 1U;
-        end = base + PT_PB_SEEK_WINDOW_SEC;
+        end = day_start + PT_PB_SEEK_WINDOW_SEC - 1U;
     } else {
-        begin = (base > PT_PB_SEEK_WINDOW_SEC) ? base - PT_PB_SEEK_WINDOW_SEC : 0U;
+        begin = day_start;
         end = base;
+    }
+    if (begin > end) {
+        return false;
     }
     list = pt_pb_collect_utc(begin, end, &count);
     if (list == NULL) {
         return false;
     }
-    if (count > 0U) {
-        *out = forward ? list[0] : list[count - 1U];
-        found = true;
+    /* 列表升序：forward 取首个 > base，backward 取末个 <= base。 */
+    if (forward) {
+        for (i = 0U; i < count; i++) {
+            if (list[i] > base) {
+                *out = list[i];
+                found = true;
+                break;
+            }
+        }
+    } else {
+        for (i = count; i > 0U; i--) {
+            if (list[i - 1U] <= base) {
+                *out = list[i - 1U];
+                found = true;
+                break;
+            }
+        }
     }
     psram_free(list);
     return found;
@@ -252,6 +319,79 @@ static void pt_pb_build_params(pt_pb_seg_t *seg)
     seg->param_len = out;
 }
 
+static void pt_pb_reset_audio(pt_pb_seg_t *seg)
+{
+    seg->audio_enc = 0U;
+    seg->audio_channels = 0U;
+    seg->audio_bits = 0U;
+    seg->audio_rate = 0U;
+    seg->audio_samples = 0U;
+    seg->audio_ms_per_sample = 0U;
+    seg->audio_next = 0U;
+}
+
+/* Load the audio track description; segments without a known codec stay muted. */
+static void pt_pb_open_audio(pt_pb_seg_t *seg)
+{
+    uint32_t bytes_per_sec;
+    uint32_t first_size = 0U;
+    uint32_t codec;
+
+    pt_pb_reset_audio(seg);
+    if (MP4_audio_track_count(seg->mp4) == 0U) {
+        return;
+    }
+    if (MP4_select_audio_track(seg->mp4, 0U, MP4_AUDIO_SEEK_SAMPLE_NONE) != 0) {
+        LOGW("select audio track failed\n");
+        return;
+    }
+    seg->audio_channels = MP4_audio_channels(seg->mp4);
+    seg->audio_bits = MP4_audio_bits(seg->mp4);
+    seg->audio_rate = MP4_audio_rate(seg->mp4);
+    seg->audio_samples = MP4_audio_samples(seg->mp4);
+    codec = MP4_audio_format(seg->mp4);
+    if (codec == MP4_CODEC_PCM_SOWT || codec == MP4_CODEC_PCM_TWOS) {
+        seg->audio_enc = (uint8_t)AUDIO_ENC_TYPE_PCM;
+    } else if (codec == MP4_CODEC_ALAW) {
+        seg->audio_enc = (uint8_t)AUDIO_ENC_TYPE_G711A;
+    } else if (codec == MP4_CODEC_ULAW) {
+        seg->audio_enc = (uint8_t)AUDIO_ENC_TYPE_G711U;
+    }
+    if (seg->audio_enc == 0U || seg->audio_channels == 0U ||
+        seg->audio_bits == 0U || seg->audio_rate == 0U ||
+        seg->audio_samples == 0U ||
+        MP4_set_audio_read_index(seg->mp4, 0U, &first_size) != 0 ||
+        first_size == 0U) {
+        pt_pb_reset_audio(seg);
+        return;
+    }
+    /* Packets carry a fixed duration; derive it from the first packet size. */
+    bytes_per_sec = seg->audio_rate * seg->audio_channels * (seg->audio_bits / 8U);
+    seg->audio_ms_per_sample = (bytes_per_sec > 0U) ?
+                                   (first_size * 1000U) / bytes_per_sec : 0U;
+    if (seg->audio_ms_per_sample == 0U) {
+        seg->audio_ms_per_sample = 20U;
+    }
+    LOGI("open audio: %uch %ubit %uHz pkt=%u ms=%u n=%u enc=%u\n",
+         (unsigned)seg->audio_channels, (unsigned)seg->audio_bits,
+         (unsigned)seg->audio_rate, (unsigned)first_size,
+         (unsigned)seg->audio_ms_per_sample,
+         (unsigned)seg->audio_samples, (unsigned)seg->audio_enc);
+}
+
+/* Re-anchor the audio read position to a video sample. */
+static void pt_pb_audio_resync(pt_pb_seg_t *seg, uint32_t sample)
+{
+    uint32_t index;
+
+    if (seg->audio_enc == 0U || seg->audio_ms_per_sample == 0U) {
+        return;
+    }
+    index = (uint32_t)((double)sample * 1000.0 / seg->fps) /
+            seg->audio_ms_per_sample;
+    seg->audio_next = (index < seg->audio_samples) ? index : seg->audio_samples;
+}
+
 static bool pt_pb_open_segment(pt_pb_seg_t *seg, uint32_t utc_start)
 {
     pt_record_file_mode_t mode = PT_RECORD_FILE_EVENT;
@@ -262,7 +402,9 @@ static bool pt_pb_open_segment(pt_pb_seg_t *seg, uint32_t utc_start)
         LOGW("segment %u not found\n", (unsigned int)utc_start);
         return false;
     }
-    seg->mp4 = MP4_open_input_file(seg->path, 1, MP4_MEM_PSRAM);
+    /* Large per-segment sample caches (video + audio) come from the PSRAM
+     * UNCODED slab; the general PSRAM heap (~388KB) is too small for them. */
+    seg->mp4 = MP4_open_input_file(seg->path, 1, MP4_MEM_UNCODED);
     if (seg->mp4 == NULL) {
         LOGE("open mp4 failed: %s\n", seg->path);
         seg->path[0] = '\0';
@@ -273,6 +415,7 @@ static bool pt_pb_open_segment(pt_pb_seg_t *seg, uint32_t utc_start)
     fps = MP4_video_frame_rate(seg->mp4);
     seg->fps = (fps > 0.0) ? fps : 20.0;
     pt_pb_build_params(seg);
+    pt_pb_open_audio(seg);
     pt_sd_storage_acquire_file(seg->path);
     LOGI("open segment: utc=%u frames=%u fps=%u.%u param=%u\n",
          (unsigned int)utc_start, (unsigned int)seg->frames,
@@ -293,6 +436,7 @@ static void pt_pb_close_segment(pt_pb_seg_t *seg)
     }
     seg->frames = 0U;
     seg->next_sample = 0U;
+    pt_pb_reset_audio(seg);
 }
 
 static uint32_t pt_pb_seg_end(const pt_pb_seg_t *seg)
@@ -353,16 +497,66 @@ static uint32_t pt_pb_throttle_delay(const pt_pb_seg_t *seg, uint32_t sample)
 {
     uint64_t expect;
     uint64_t elapsed;
+    double fps = seg->fps * (double)s_pb.speed;
 
-    if (sample <= seg->play_start_sample) {
+    if (fps <= 0.0) {
+        fps = seg->fps;
+    }
+    if (sample <= seg->play_start_sample || fps <= 0.0) {
         return 0U;
     }
-    expect = (uint64_t)((double)(sample - seg->play_start_sample) * 1000.0 / seg->fps);
+    expect = (uint64_t)((double)(sample - seg->play_start_sample) * 1000.0 / fps);
     elapsed = (uint64_t)pt_pb_now_ms() - seg->throttle_base_ms;
     if (expect > elapsed) {
         return (uint32_t)(expect - elapsed);
     }
     return 0U;
+}
+
+/*
+ * Push audio packets up to the current video position. Audio is only sent at
+ * 1x: other speeds would require resampling that the device does not do.
+ */
+static void pt_pb_send_audio(pt_pb_seg_t *seg, uint32_t sample)
+{
+    uint32_t video_ms;
+    uint32_t sent = 0U;
+
+    if (seg->audio_enc == 0U || !s_pb.audio_on || s_pb.paused ||
+        s_pb.speed != 1.0f) {
+        return;
+    }
+    video_ms = (uint32_t)((double)sample * 1000.0 / seg->fps);
+    /* Too far behind: jump to the current position instead of bursting. */
+    if (seg->audio_next * seg->audio_ms_per_sample + PT_PB_AUDIO_LAG_MAX_MS <
+        video_ms) {
+        pt_pb_audio_resync(seg, sample);
+    }
+    while (sent < PT_PB_AUDIO_CATCHUP_MAX && seg->audio_next < seg->audio_samples) {
+        uint32_t size = 0U;
+        uint32_t n;
+
+        if (seg->audio_next * seg->audio_ms_per_sample > video_ms) {
+            break;
+        }
+        if (MP4_set_audio_read_index(seg->mp4, seg->audio_next, &size) != 0 ||
+            size == 0U || size > (uint32_t)sizeof(seg->audio_buf)) {
+            LOGW("audio sample %u invalid, mute segment\n",
+                 (unsigned int)seg->audio_next);
+            seg->audio_next = seg->audio_samples;
+            break;
+        }
+        n = MP4_read_next_audio_sample(seg->mp4, seg->audio_buf,
+                                       (uint32_t)sizeof(seg->audio_buf));
+        if (n == 0U) {
+            seg->audio_next = seg->audio_samples;
+            break;
+        }
+        (void)ntwk_trans_audio_send(seg->audio_buf, n,
+                                    (audio_enc_type_t)seg->audio_enc);
+        seg->audio_next++;
+        sent++;
+    }
 }
 
 /* 发送一段内的下一个样本；返回 false 表示段结束或不可恢复错误。 */
@@ -433,6 +627,7 @@ static bool pt_pb_send_sample(pt_pb_seg_t *seg, uint8_t *buf)
     seg->next_sample = sample + 1U;
     seg->utc_last = seg->utc_start + (uint32_t)((double)sample / seg->fps);
     s_pb.utc_current = seg->utc_last;   /* 供进度 / 状态上报 */
+    pt_pb_send_audio(seg, sample);
     return true;
 }
 
@@ -442,6 +637,7 @@ static void pt_pb_begin_play(pt_pb_seg_t *seg, uint32_t start_sample)
     seg->play_start_sample = start_sample;
     seg->throttle_base_ms = pt_pb_now_ms();
     seg->utc_last = seg->utc_start + (uint32_t)((double)start_sample / seg->fps);
+    pt_pb_audio_resync(seg, start_sample);
 }
 
 /* 当前段播完，按当天范围自动接力下一段。 */
@@ -567,6 +763,16 @@ static void pt_pb_thread(void *arg)
         if (s_pb.stop_req) {
             break;
         }
+        if (s_pb.speed_req) {
+            s_pb.speed_req = false;
+            s_pb.speed = s_pb.speed_target;
+            /* Re-anchor pacing so the new speed applies from this sample. */
+            if (seg->mp4 != NULL) {
+                seg->play_start_sample = seg->next_sample;
+                seg->throttle_base_ms = pt_pb_now_ms();
+                pt_pb_audio_resync(seg, seg->next_sample);
+            }
+        }
         if (s_pb.pause_req) {
             s_pb.pause_req = false;
             s_pb.paused = true;
@@ -578,6 +784,7 @@ static void pt_pb_thread(void *arg)
             if (seg->mp4 != NULL) {
                 seg->play_start_sample = seg->next_sample;
                 seg->throttle_base_ms = pt_pb_now_ms();
+                pt_pb_audio_resync(seg, seg->next_sample);
             }
         }
         /* SD 拔出：结束当前会话，上报错误。 */
@@ -626,6 +833,8 @@ exit:
 
 static bk_err_t pt_pb_thread_start(void)
 {
+    const char *service_name;
+
     /* 清掉上一次会话可能残留的退出/启动信号。 */
     while (rtos_get_semaphore(&s_pb.exit_sem, 0) == BK_OK) {
     }
@@ -638,13 +847,28 @@ static bk_err_t pt_pb_thread_start(void)
     s_pb.paused = false;
     s_pb.utc_current = 0U;
     s_pb.start_ok = false;
+    s_pb.speed = 1.0f;
+    s_pb.speed_target = 1.0f;
+    s_pb.speed_req = false;
+    s_pb.audio_on = true;
     ntwk_trans_chan_abort(NTWK_TRANS_CHAN_VIDEO, false);
+    /* Playback audio rides on the audio channel; cs2 needs it started. */
+    ntwk_trans_chan_abort(NTWK_TRANS_CHAN_AUDIO, false);
+    service_name = ntwk_trans_get_service_name();
+    if (service_name != NULL && strcmp(service_name, "cs2_service") == 0) {
+        (void)ntwk_trans_chan_start(NTWK_TRANS_CHAN_AUDIO, NULL);
+    }
     bk_wifi_set_wifi_media_mode(true);
     s_pb.session_active = true;
     if (rtos_create_thread(&s_pb.thread, BEKEN_DEFAULT_WORKER_PRIORITY, "pt_pb",
                            pt_pb_thread, PT_PB_THREAD_STACK, NULL) != BK_OK) {
         s_pb.session_active = false;
         bk_wifi_set_wifi_media_mode(false);
+        /* Undo the audio channel started above; the thread never runs. */
+        (void)ntwk_trans_chan_abort(NTWK_TRANS_CHAN_AUDIO, false);
+        if (service_name != NULL && strcmp(service_name, "cs2_service") == 0) {
+            (void)ntwk_trans_chan_stop(NTWK_TRANS_CHAN_AUDIO);
+        }
         LOGE("create playback thread failed\n");
         return BK_FAIL;
     }
@@ -660,6 +884,8 @@ static bk_err_t pt_pb_thread_start(void)
 
 void pt_playback_service_stop(void)
 {
+    const char *service_name;
+
     if (!s_pb.session_active) {
         return;
     }
@@ -667,8 +893,17 @@ void pt_playback_service_stop(void)
     s_pb.seek_req = false;
     /* 先打断阻塞中的发送，再等待线程退出。 */
     ntwk_trans_chan_abort(NTWK_TRANS_CHAN_VIDEO, true);
+    ntwk_trans_chan_abort(NTWK_TRANS_CHAN_AUDIO, true);
     (void)rtos_get_semaphore(&s_pb.exit_sem, PT_PB_STOP_WAIT_MS);
+    service_name = ntwk_trans_get_service_name();
+    if (service_name != NULL && strcmp(service_name, "cs2_service") == 0) {
+        (void)ntwk_trans_chan_stop(NTWK_TRANS_CHAN_AUDIO);
+    }
     s_pb.session_active = false;
+    /* Report 1x again while idle; the next session starts from scratch anyway. */
+    s_pb.speed = 1.0f;
+    s_pb.speed_target = 1.0f;
+    s_pb.audio_on = true;
     LOGI("playback stopped\n");
 }
 
@@ -717,18 +952,23 @@ static void pt_pb_handle_query_days(cJSON *id)
 }
 
 /* QUERY_RANGE: params = { "start": u32, "end": u32 };
- * result = { "segments": [utc_start, ...] }。 */
+ * result = { "segments": [utc_start...], "dur": [seconds...],
+ *            "mode": [0=event,1=continuous...], "seq": page, "more": 0|1 }。
+ * 段数超过单包预算时按页连续下发同 id 响应，APP 按 seq 拼接到 more=0。 */
 static void pt_pb_handle_query_range(cJSON *id, cJSON *params)
 {
     cJSON *js = params ? cJSON_GetObjectItem(params, "start") : NULL;
     cJSON *je = params ? cJSON_GetObjectItem(params, "end") : NULL;
     uint32_t begin;
     uint32_t end;
-    uint32_t *list;
+    pt_sd_seg_info_t *list;
     size_t count = 0U;
-    size_t i;
-    cJSON *result;
-    cJSON *arr;
+    size_t offset = 0U;
+    uint32_t page = 0U;
+    uint32_t t_idx;
+    uint32_t t_json = 0U;
+    uint32_t t_tx = 0U;
+    uint32_t t0;
 
     if (js == NULL || je == NULL || !cJSON_IsNumber(js) || !cJSON_IsNumber(je)) {
         pt_pb_reply(id, EVT_STATUS_INVALID_PARAM, NULL);
@@ -744,27 +984,70 @@ static void pt_pb_handle_query_range(cJSON *id, cJSON *params)
         pt_pb_reply(id, EVT_STATUS_NOT_READY, NULL);
         return;
     }
-    list = pt_pb_collect_utc(begin, end, &count);
+    t0 = rtos_get_time();
+    list = pt_pb_collect_segs(begin, end, &count);
+    t_idx = rtos_get_time() - t0;
     if (list == NULL) {
         pt_pb_reply(id, EVT_STATUS_ERROR, NULL);
         return;
     }
 
-    result = cJSON_CreateObject();
-    arr = cJSON_CreateArray();
-    if (result == NULL || arr == NULL) {
-        cJSON_Delete(result);
-        cJSON_Delete(arr);
-        psram_free(list);
-        pt_pb_reply(id, EVT_STATUS_ERROR, NULL);
-        return;
-    }
-    for (i = 0U; i < count; i++) {
-        cJSON_AddItemToArray(arr, cJSON_CreateNumber((double)list[i]));
-    }
-    cJSON_AddItemToObject(result, "segments", arr);
+    do {
+        size_t n = count - offset;
+        size_t i;
+        uint32_t t_build;
+        uint32_t t_sent;
+        cJSON *result;
+        cJSON *seg_arr;
+        cJSON *dur_arr;
+        cJSON *mode_arr;
+
+        if (n > PT_PB_RANGE_PAGE_SEGS) {
+            n = PT_PB_RANGE_PAGE_SEGS;
+        }
+        t_build = rtos_get_time();
+        result = cJSON_CreateObject();
+        seg_arr = cJSON_CreateArray();
+        dur_arr = cJSON_CreateArray();
+        mode_arr = cJSON_CreateArray();
+        if (result == NULL || seg_arr == NULL || dur_arr == NULL ||
+            mode_arr == NULL) {
+            cJSON_Delete(result);
+            cJSON_Delete(seg_arr);
+            cJSON_Delete(dur_arr);
+            cJSON_Delete(mode_arr);
+            psram_free(list);
+            pt_pb_reply(id, EVT_STATUS_ERROR, NULL);
+            return;
+        }
+        for (i = 0U; i < n; i++) {
+            const pt_sd_seg_info_t *seg = &list[offset + i];
+
+            cJSON_AddItemToArray(seg_arr,
+                                 cJSON_CreateNumber((double)seg->utc_start));
+            cJSON_AddItemToArray(dur_arr,
+                                 cJSON_CreateNumber((double)seg->duration_s));
+            cJSON_AddItemToArray(mode_arr,
+                                 cJSON_CreateNumber((double)seg->mode));
+        }
+        cJSON_AddItemToObject(result, "segments", seg_arr);
+        cJSON_AddItemToObject(result, "dur", dur_arr);
+        cJSON_AddItemToObject(result, "mode", mode_arr);
+        cJSON_AddNumberToObject(result, "seq", (double)page);
+        cJSON_AddNumberToObject(result, "more",
+                                (offset + n < count) ? 1.0 : 0.0);
+        t_json += rtos_get_time() - t_build;
+        t_sent = rtos_get_time();
+        pt_pb_reply(id, EVT_STATUS_OK, result);
+        t_tx += rtos_get_time() - t_sent;
+        offset += n;
+        page++;
+    } while (offset < count);
+
     psram_free(list);
-    pt_pb_reply(id, EVT_STATUS_OK, result);
+    LOGI("%s: segs=%u pages=%u idx=%u ms json=%u ms tx=%u ms\n", __func__,
+         (unsigned int)count, (unsigned int)page,
+         (unsigned int)t_idx, (unsigned int)t_json, (unsigned int)t_tx);
 }
 
 static void pt_pb_handle_start(cJSON *id)
@@ -805,6 +1088,67 @@ static void pt_pb_handle_seek(cJSON *id, cJSON *params)
     pt_pb_reply(id, EVT_STATUS_OK, NULL);
 }
 
+/* SET_SPEED: params = { "speed": 0.5|1|2|4 }; result = { "speed": value }。 */
+static void pt_pb_handle_set_speed(cJSON *id, cJSON *params)
+{
+    cJSON *js = params ? cJSON_GetObjectItem(params, "speed") : NULL;
+    cJSON *result;
+    double speed;
+
+    if (js == NULL || !cJSON_IsNumber(js)) {
+        pt_pb_reply(id, EVT_STATUS_INVALID_PARAM, NULL);
+        return;
+    }
+    speed = js->valuedouble;
+    /* Only the four rates exposed by the APP are accepted. */
+    if (speed != 0.5 && speed != 1.0 && speed != 2.0 && speed != 4.0) {
+        pt_pb_reply(id, EVT_STATUS_INVALID_PARAM, NULL);
+        return;
+    }
+    if (!s_pb.session_active) {
+        pt_pb_reply(id, EVT_STATUS_ERROR, NULL);
+        return;
+    }
+    s_pb.speed_target = (float)speed;
+    s_pb.speed_req = true;
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        pt_pb_reply(id, EVT_STATUS_ERROR, NULL);
+        return;
+    }
+    cJSON_AddNumberToObject(result, "speed", speed);
+    pt_pb_reply(id, EVT_STATUS_OK, result);
+}
+
+/* SET_AUDIO: params = { "enabled": true|false }; result = { "enabled": value }。 */
+static void pt_pb_handle_set_audio(cJSON *id, cJSON *params)
+{
+    cJSON *je = params ? cJSON_GetObjectItem(params, "enabled") : NULL;
+    cJSON *result;
+    bool enabled;
+
+    if (je == NULL || !cJSON_IsBool(je)) {
+        pt_pb_reply(id, EVT_STATUS_INVALID_PARAM, NULL);
+        return;
+    }
+    if (!s_pb.session_active) {
+        pt_pb_reply(id, EVT_STATUS_ERROR, NULL);
+        return;
+    }
+    enabled = cJSON_IsTrue(je);
+    /* The flag only gates the send path: audio position is derived from the
+     * video sample index on every frame and re-anchored when it falls too far
+     * behind, so toggling mid-playback never accumulates an A/V offset. */
+    s_pb.audio_on = enabled;
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        pt_pb_reply(id, EVT_STATUS_ERROR, NULL);
+        return;
+    }
+    cJSON_AddBoolToObject(result, "enabled", enabled);
+    pt_pb_reply(id, EVT_STATUS_OK, result);
+}
+
 /* GET_STATUS: result = { "state": "idle"|"playing"|"paused", "utc": u32 }。 */
 static void pt_pb_handle_get_status(cJSON *id)
 {
@@ -825,6 +1169,7 @@ static void pt_pb_handle_get_status(cJSON *id)
     }
     cJSON_AddStringToObject(result, "state", state);
     cJSON_AddNumberToObject(result, "utc", (double)s_pb.utc_current);
+    cJSON_AddNumberToObject(result, "speed", (double)s_pb.speed);
     pt_pb_reply(id, EVT_STATUS_OK, result);
 }
 
@@ -848,6 +1193,16 @@ void pt_playback_service_cmd_start(void *params, void *id)
 void pt_playback_service_cmd_seek(void *params, void *id)
 {
     pt_pb_handle_seek((cJSON *)id, (cJSON *)params);
+}
+
+void pt_playback_service_cmd_set_speed(void *params, void *id)
+{
+    pt_pb_handle_set_speed((cJSON *)id, (cJSON *)params);
+}
+
+void pt_playback_service_cmd_set_audio(void *params, void *id)
+{
+    pt_pb_handle_set_audio((cJSON *)id, (cJSON *)params);
 }
 
 void pt_playback_service_cmd_pause(void *params, void *id)
@@ -911,6 +1266,9 @@ bk_err_t pt_playback_service_init(void)
         s_pb.exit_sem = NULL;
         return BK_FAIL;
     }
+    s_pb.speed = 1.0f;
+    s_pb.speed_target = 1.0f;
+    s_pb.audio_on = true;
     s_pb.initialized = true;
     LOGI("playback service ready\n");
     return BK_OK;
