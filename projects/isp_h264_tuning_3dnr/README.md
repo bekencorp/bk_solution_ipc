@@ -1,155 +1,135 @@
-# ISP / H264E Tuning Project
+# BK7259 ISP/H264E 3DNR Joint Tuning Example Project
 
-* [中文](./README_CN.md)
+- [中文](./README_CN.md)
 
-## 1 Overview
+## 1. Project Overview
 
-This project (`isp_h264_tuning`) is a standalone **PC-side image quality tuning** firmware. It provides a unified preview service over Wi-Fi, supporting ISP raw frame capture and H264E encoded stream modes.
+`isp_h264_tuning_3dnr` is an example project for joint BK7259 image quality and H.264 encoding tuning. The device provides a unified preview service to a PC over Wi-Fi, supporting ISP image frame capture and H.264 ES stream output. It also adds software temporal 3DNR based on current and previous frame blending to the H264E path.
 
-**Typical uses:**
+Unlike the direct Flexa encoding path in `isp_h264_tuning`, this project first assembles complete NV12 frames from the ISP MP Flexa ring, performs temporal noise reduction, and then passes them to the frame-mode H.264 encoder. This path can be observed through serial logs, 3DNR parameter commands, and PC-side preview results.
 
-- ISP tuning (AE/AWB/NR, etc.) with live NV12 preview on PC
-- H264E parameter tuning (bitrate, QP, etc.) with live H.264 ES preview on PC
-- Validate Flexa zero-copy ISP→H264E encode pipeline
+This project does not include doorbell, pan-tilt, device cloud, or product network provisioning functionality. BLE and USB are disabled by default.
 
-### 1.1 Network architecture
+## 2. Main Features
 
-PC and board communicate over Wi-Fi via a single `network_transfer` instance:
+- **Unified preview service**: Automatically starts the CTRL, VIDEO, and SDP services at power-on;
+- **ISP frame capture**: Retrieves ISP image frames such as NV12 from a PC for image quality analysis;
+- **H264E stream**: Retrieves an H.264 ES stream from a PC for bitrate, QP, and GOP tuning;
+- **Software temporal 3DNR**: Blends the current and historical frames before full-frame encoding;
+- **Automatic alpha**: Automatically selects the blending weight based on ISP ISO and H.264 `intra_cu8_num`;
+- **Manual alpha**: Supports a fixed current-frame weight from 0 to 255;
+- **Decision parameter adjustment**: Supports viewing and modifying the leaf parameters of the automatic-mode decision tree;
+- **Mutually exclusive modules**: Runs either the H264E or ISP module at any given time;
+- **JSON-RPC control**: Starts and stops modules and configures encoding/frame capture parameters through a TCP control channel;
+- **Wi-Fi STA**: Connects to a specified wireless router through a serial command;
+- **Multiple sensor drivers**: Builds the GC2053, GC20C3, CV2005, SC3336, and SC3336P drivers and detects the actual sensor at runtime.
 
-| Channel | Port | Protocol | Purpose |
-| --- | --- | --- | --- |
-| CTRL | TCP 7100 | JSON-RPC 2.0 | param query/set, start/stop |
-| VIDEO | TCP 7150 | binary stream | H264 ES or ISP NV12 frames |
+## 3. Workflow
 
-PC selects H264E or ISP module via JSON-RPC `method`. Only one module is active at a time.
-
-### 1.2 Software components
-
-| Component | Source file | Role |
-| --- | --- | --- |
-| `media_preview_server` | `ap/media_preview_server.c` | unified network service, RPC dispatch, module switch |
-| `h264e_stream_project` | `ap/h264e_stream_project.c` | H264 encode session, `h264EScream.*` RPC |
-| `isp_frame_project` | `ap/isp_frame_project.c` | ISP capture session, `ispFrame.*` RPC |
-
-## 2 Default parameters
-
-| Item | Default | Notes |
-| --- | --- | --- |
-| Resolution | 2304×1296 | switchable via CLI / RPC |
-| FPS | 20 | |
-| H264E bitrate | 1200 kbps | change via `setRateControl` |
-| Sensors | GC2053 / CV2005 / SC3336 | all enabled in defconfig |
-| Wi-Fi STA | UART CLI | `wifi_sta connect <ssid> <password>` |
-| BLE / USB | disabled | Wi-Fi-only tuning project |
-
-Supported resolutions: 2304×1296, 1920×1080, 1280×720 (CLI shorthand `1080p` / `720p`).
-
-### 2.1 Default board config
-
-MIPI pins (same as doorbell, see `h264e_stream_project.c` / `isp_frame_project.c`):
-
-| Signal | GPIO |
-| --- | --- |
-| I2C SCL / SDA | GPIO_69 / GPIO_70 |
-| Sensor Reset / XCLK | GPIO_71 / GPIO_59 |
-
-### 2.2 H264E vs ISP pipeline
-
-| Item | H264E mode | ISP mode |
-| --- | --- | --- |
-| ISP mode | Flexa (zero-copy) | Frame (non-Flexa) |
-| Downstream | H264E encoder (Flexa bond) | direct NV12 output |
-| RPC prefix | `h264EScream.*` / `h264e.*` | `ispFrame.*` / `isp.*` |
-| VIDEO data | H.264 ES stream | NV12 raw frames |
-| Typical use | encode quality / bitrate tuning | ISP image quality tuning |
-
-## 3 Layout
+### 3.1 Startup and Network Connection
 
 ```text
-projects/isp_h264_tuning/
-├── ap/
-│   ├── ap_main.c                 # Wi-Fi CLI + preview service auto start
-│   ├── media_preview_server.c    # unified RPC dispatch
-│   ├── h264e_stream_project.c    # H264E module
-│   ├── isp_frame_project.c       # ISP capture module
-│   └── config/bk7259_ap/defconfig
-├── cp/
-│   ├── cp_main.c
-│   └── config/bk7259/defconfig
-├── partitions/bk7259/
-├── CMakeLists.txt
-├── Makefile
-└── dbuild.sh
+Power-on
+  │
+  ▼
+bk_init → media_service_init → devices_mgmt_init
+  │
+  ▼
+Register H264E / ISP / media_preview / Wi-Fi commands
+  │
+  ▼
+Automatically start media_preview_server
+Default: 1920×1080@20fps
+  │
+  ▼
+Connect to Wi-Fi through the serial port and obtain the device IP
+  │
+  ▼
+PC connects to CTRL 7100 and VIDEO 7150
+  │
+  ▼
+media.start selects h264 or isp
 ```
 
-## 4 Build
-
-```bash
-cd projects/isp_h264_tuning
-SDK_DIR=/abs/path/to/avdk_sdk ./dbuild.sh make bk7259 PROJECT=isp_h264_tuning
-```
-
-Output:
-
-```
-projects/isp_h264_tuning/build/bk7259/isp_h264_tuning/package/all-app.bin
-```
-
-## 5 Boot and PC connection
-
-### 5.1 Auto start on power-up
-
-1. `bk_init()` → `media_service_init()` → `devices_mgmt_init()`
-2. Register CLI (h264e / isp / media_preview)
-3. Auto connect STA Wi-Fi (params in `ap_main.c`)
-4. Auto start `media_preview_server` (2304×1296@20fps)
-
-### 5.2 UART log
-
-```
-media preview example ready.
-  Unified server : default 2304x1296 @ 20fps
-  PC selects H264E or ISP by JSON-RPC method
-  CTRL:  TCP 7100 JSON-RPC (H264E or ISP methods)
-  VIDEO: TCP 7150 H264 ES or ISP frames
-  STA IP: x.x.x.x ...
-```
-
-### 5.3 PC connection steps
-
-1. Ensure PC and board are on the same Wi-Fi network
-2. Read board IP from UART log
-3. PC tool connects to board_ip:7100 (CTRL) and board_ip:7150 (VIDEO)
-4. Select module and control start/stop via JSON-RPC
-
-## 6 CLI
+The project does not connect to Wi-Fi automatically. Run:
 
 ```text
-# Wi-Fi
-wifi_sta connect MyRouter mypassword
-
-# unified preview service
-ap_cmd media_preview start 2304x1296 20
-ap_cmd media_preview start 1080p 25          # shorthand resolution
-ap_cmd media_preview stop
-
-# standalone modules (when not using unified server)
-ap_cmd h264e_stream server start 2304x1296 20
-ap_cmd h264e_stream server stop
-ap_cmd isp_frame server start 2304x1296 20
-ap_cmd isp_frame server stop
+wifi_sta connect <ssid> <password>
 ```
 
-## 7 JSON-RPC reference
+### 3.2 H264E 3DNR Encoding Path
 
-### 7.1 Generic control
+```text
+MIPI CSI
+  │
+  ▼
+ISP MP Flexa NV12 ring
+  │
+  ▼
+16-line interrupts and worker assemble a complete NV12 frame
+  │
+  ▼
+Perform temporal 3DNR blending on the current and historical frames
+  │
+  ▼
+Frame-mode H.264 encoding
+  │
+  ▼
+Output H.264 ES over TCP 7150
+```
+
+3DNR applies only to the H264E path. ISP frame capture mode uses non-Flexa MP channel reads and does not perform temporal blending.
+
+Automatic mode is enabled by default, with an initial alpha of 100. Alpha represents the current-frame weight: a lower value increases the contribution of the historical frame and strengthens noise reduction, but may also make motion ghosting more noticeable.
+
+### 3.3 ISP Frame Capture Path
+
+```text
+MIPI CSI
+  │
+  ▼
+ISP MP non-Flexa mode
+  │
+  ▼
+app_isp_camera_channel_read()
+  │
+  ▼
+Output ISP image frames over TCP 7150
+```
+
+ISP mode is used to inspect NV12 or image data specified by the session configuration. It does not pass through H.264 encoding or 3DNR.
+
+### 3.4 Module Switching
+
+The PC must first call `media.start` and specify the module in `params.server`:
 
 ```json
-{"jsonrpc":"2.0","method":"media.start","params":{},"id":1}
-{"jsonrpc":"2.0","method":"media.stop","params":{},"id":2}
+{"jsonrpc":"2.0","method":"media.start","params":{"server":"h264"},"id":1}
 ```
 
-### 7.2 H264E mode
+```json
+{"jsonrpc":"2.0","method":"media.start","params":{"server":"isp"},"id":2}
+```
+
+Stop the current module:
+
+```json
+{"jsonrpc":"2.0","method":"media.stop","params":{"server":"h264"},"id":3}
+```
+
+If a module method is sent before starting a server, the control channel returns JSON-RPC error `-32003`.
+
+## 4. PC Control and Tuning
+
+### 4.1 Network Channels
+
+- CTRL: TCP 7100, the JSON-RPC 2.0 control and parameter channel;
+- VIDEO: TCP 7150, outputs an H.264 ES stream or ISP image frames;
+- SDP: UDP 52110, used to discover the service named `beken-media-tools`.
+
+SDP may contain audio port information, but this project does not provide audio functionality.
+
+### 4.2 Common H264E Methods
 
 Query rate control:
 
@@ -157,59 +137,195 @@ Query rate control:
 {"jsonrpc":"2.0","method":"h264EScream.getRateControl","params":{},"id":1}
 ```
 
-Set bitrate and QP:
+Set the bitrate and QP:
 
 ```json
 {"jsonrpc":"2.0","method":"h264EScream.setRateControl","params":{"rateCtrl":{"bitrate":1200000,"qpMinI":18,"qpMaxI":40,"qpMinP":22,"qpMaxP":44}},"id":2}
 ```
 
-Other supported method prefixes: `h264e.*`, `doorbell.encoder.*`, `encode_preview.*`, `start_encode`, `stop_encode`, `force_idr`, `get_rate_ctrl`, `set_rate_ctrl`.
+Other commonly used methods include:
 
-### 7.3 ISP mode
+- `h264EScream.turnOn` / `h264EScream.turnOff`;
+- `h264EScream.getConfig` / `h264EScream.set_config`;
+- `force_idr`;
+- `start_encode` / `stop_encode`;
+- `h264e.*` and `encode_preview.*` aliases.
 
-```json
-{"jsonrpc":"2.0","method":"ispFrame.start","params":{},"id":1}
-{"jsonrpc":"2.0","method":"ispFrame.stop","params":{},"id":2}
-{"jsonrpc":"2.0","method":"ispFrame.getConfig","params":{},"id":3}
-{"jsonrpc":"2.0","method":"ispFrame.setConfig","params":{},"id":4}
-{"jsonrpc":"2.0","method":"ispFrame.captureFrame","params":{},"id":5}
+### 4.3 Common ISP Methods
+
+- `ispFrame.start` / `ispFrame.stop`;
+- `ispFrame.getConfig` / `ispFrame.setConfig`;
+- `ispFrame.preview`;
+- `ispFrame.captureFrame` / `ispFrame.captureFrames`;
+- `isp.*` and `isp_capture.*` aliases.
+
+### 4.4 3DNR Parameters
+
+```text
+isp_frame alpha get
+isp_frame alpha set <0-255>
+isp_frame alpha mode auto|manual
+isp_frame alpha tbl get
+isp_frame alpha tbl set <a-o> <0-255> [<a-o> <0-255> ...]
 ```
 
-Other supported method prefixes: `isp.*`, `isp_capture.*`, `doorbell.isp.*`.
+- `alpha get`: Displays the current alpha and mode;
+- `alpha set`: Sets a fixed alpha and switches to manual mode;
+- `alpha mode auto`: Automatically selects alpha based on ISO and motion level;
+- `alpha tbl get`: Displays the automatic decision-tree parameters;
+- `alpha tbl set`: Modifies one or more decision-tree leaf parameters.
 
-### 7.4 Module switch rules
+While an H264E stream is running, the automatic decision result can be observed through the `dnr_alpha`, `iso`, and `intra` logs.
 
-- PC sends H264E method → activate H264E module, stop ISP module
-- PC sends ISP method → activate ISP module, stop H264E module
-- Send stop method (e.g. `stop_encode`, `ispFrame.stop`) → release current module
-- Method mismatch with active module → JSON-RPC error `-32003`
+## 5. Hardware and Default Parameters
 
-## 8 Key defconfig
+### 5.1 Camera
 
-| Config | Description |
-| --- | --- |
-| `CONFIG_H264E_STREAM_SESSION` | H264E encode session |
-| `CONFIG_ISP_FRAME_SESSION` | ISP capture session |
-| `CONFIG_NTWK_CTRL_CHAN_JSON` | JSON-RPC control channel |
-| `CONFIG_ENCODER_H264_CLK_240M` | H264E clock 240 MHz |
-| `CONFIG_CJSON_USE` | cJSON parser |
-| `# CONFIG_BLUETOOTH_AP` | BLE disabled |
-| `# CONFIG_USB` | USB disabled |
+- MIPI I2C SCL: GPIO_64, I2C bus id 1;
+- MIPI I2C SDA: GPIO_65;
+- Sensor Reset: GPIO_60;
+- Sensor XCLK: GPIO_59;
+- Default resolution: 1920×1080;
+- Default frame rate: 20 fps;
+- H264E input: MP NV12, Flexa enabled;
+- ISP frame capture input: MP channel read, Flexa disabled.
 
-## 9 FAQ
+### 5.2 Encoding Parameters
 
-**Q: Wi-Fi connection fails?**
+- Default target bitrate: 1200 kbps;
+- H.264 clock: 240 MHz;
+- Default preview resolution: 1920×1080@20fps;
+- CLI options: `720p` or `1080p`;
+- The set of resolutions supported by the project code also includes 2304×1296, but the CLI does not accept the `2304x1296` string.
 
-A: Run `wifi_sta connect <ssid> <password>` on UART. Verify credentials and that PC and board are on the same network.
+### 5.3 Display and Peripherals
 
-**Q: PC connects to 7100 but no data on 7150?**
+The defconfig retains the Display, DSI, LCD, and GPU driver configurations, but this project does not initialize a local display preview path. BLE, USB, and JPEG decoding are disabled by default.
 
-A: Send a start method first (e.g. `h264EScream.turnOn` or `ispFrame.start`) to start the media pipeline.
+## 6. Building the Project
 
-**Q: How to change resolution?**
+First install the Armino SMP build environment and prepare the `bk_avdk_smp` SDK version that matches the solution code.
 
-A: Specify at CLI start (e.g. `media_preview start 1080p 25`), or stop and restart. No dynamic switch while running.
+Local build:
 
-**Q: Relationship to doorbell project?**
+```bash
+cd ~/armino/bk_solution_ipc/projects/isp_h264_tuning_3dnr
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=isp_h264_tuning_3dnr
+```
 
-A: Standalone tuning tool — no doorbell business (BLE provisioning, APK protocol, etc.). Uses SDK `h264e_stream_session` and `isp_frame_session` components.
+Perform a full clean rebuild:
+
+```bash
+make clean SDK_DIR=~/armino/bk_avdk_smp PROJECT=isp_h264_tuning_3dnr
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=isp_h264_tuning_3dnr
+```
+
+Docker build:
+
+```bash
+cd ~/armino/bk_solution_ipc/projects/isp_h264_tuning_3dnr
+export SDK_DIR=~/armino/bk_avdk_smp
+./dbuild.sh make bk7259 PROJECT=isp_h264_tuning_3dnr
+```
+
+After a successful build, the flashing image is:
+
+```text
+build/bk7259/isp_h264_tuning_3dnr/package/all-app.bin
+```
+
+For flashing instructions and build environment installation, refer to the [Chinese instructions](../../README_CN.md) in the repository root.
+
+## 7. Usage and Verification
+
+### 7.1 Preparation
+
+1. Connect the BK7259 development board and MIPI CSI camera;
+2. Build and flash `all-app.bin`;
+3. Open the serial log;
+4. Run `wifi_sta connect <ssid> <password>`;
+5. Obtain the device IP from the network log or router;
+6. Ensure that the PC and device are on the same network.
+
+After a successful startup, the following output can be observed:
+
+```text
+media preview example ready.
+Unified server : default 1920x1080 @ 20fps
+```
+
+### 7.2 Unified Preview Service
+
+```text
+media_preview start [720p|1080p] [fps]
+media_preview stop
+```
+
+The service starts automatically at power-on with 1920×1080@20fps. To change the resolution or frame rate, stop the service before restarting it.
+
+### 7.3 Standalone Module Verification
+
+```text
+h264e_stream server start [720p|1080p] [fps]
+h264e_stream encode start
+h264e_stream encode stop
+h264e_stream server stop
+
+isp_frame server start [720p|1080p] [fps]
+isp_frame server stop
+```
+
+The unified preview service and standalone modules use the same network ports and should not be started at the same time.
+
+### 7.4 3DNR Verification
+
+1. On the PC, select `h264` through `media.start`;
+2. Start H.264 encoding and the VIDEO stream;
+3. Run `isp_frame alpha mode auto`;
+4. Observe the `dnr_alpha / iso / intra` logs and moving images;
+5. Use `isp_frame alpha set <0-255>` to compare different blending strengths.
+
+## 8. Project Directory
+
+```text
+projects/isp_h264_tuning_3dnr
+├── ap/
+│   ├── ap_main.c
+│   ├── media_preview_server.c    # Unified network service and RPC dispatch
+│   ├── h264e_stream_project.c    # H264E frame-mode encoding
+│   ├── isp_frame_project.c       # ISP frame capture and 3DNR parameter commands
+│   ├── isp_flexa_frame.c         # Flexa frame assembly and temporal 3DNR
+│   ├── dma.c                     # DMA support for the frame assembly path
+│   └── config/bk7259_ap/
+├── cp/
+│   ├── cp_main.c
+│   └── config/bk7259/
+├── partitions/bk7259/
+├── CMakeLists.txt
+├── Makefile
+└── dbuild.sh / dbuild.ps1
+```
+
+Shared components are located in `../../components/`.
+
+## 9. FAQ
+
+**Q: Why is there no IP address after power-on?**
+
+A: This project does not connect to Wi-Fi automatically. First run `wifi_sta connect <ssid> <password>`.
+
+**Q: CTRL 7100 is connected, but why is there no data on VIDEO 7150?**
+
+A: First select `h264` or `isp` through `media.start`, and then call the corresponding module's start method.
+
+**Q: Why does the ISP frame capture image remain unchanged after setting the 3DNR alpha?**
+
+A: 3DNR is located only in the H264E frame assembly and encoding path. ISP frame capture mode does not perform temporal blending.
+
+**Q: How do I change the preview resolution?**
+
+A: Stop the service, and then run `media_preview start 720p [fps]` or `media_preview start 1080p [fps]`. The current CLI does not support directly entering `2304x1296`.
+
+**Q: What is the main difference between this project and `isp_h264_tuning`?**
+
+A: This project uses 1920×1080@20fps and GPIO_64/65/60/59 by default, and adds Flexa frame assembly, software temporal 3DNR, and frame-mode encoding before H264E. `isp_h264_tuning` uses direct encoding through Flexa bond.

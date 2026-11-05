@@ -1,208 +1,270 @@
-# IPC 项目（BK7259 SMP 解决方案）
+# BK7259 AOV 低功耗摄像头示例工程
 
-* [English](./README.md)
+- [English](./README.md)
 
 > **开发状态：开发中（WIP）。**
-> 当前接口、状态切换、低功耗流程和测试覆盖仍在持续完善，
-> 暂不建议用于量产发布。
+> 本工程用于验证 BK7259 CP/AP 协同、周期唤醒和低功耗运动检测，当前接口和测试覆盖仍在持续完善，暂不建议直接用于量产。
 
-## 1 项目概述
+## 1. 工程简介
 
-本工程是 doorbell 解决方案中的 **IPC 网络摄像头方案**，基于 BK7259 SMP 双核架构。
-与 `doorbell` 共用 `smart_lock` 门铃业务栈（BLE 配网、TCP/UDP 图传、双向音频、ASR），但 **默认不启用 LCD/GPU 显示链路**，
-面向无屏 IPC / 网络摄像头产品。当前工程已参考 `doorbell_lp` 启用 AP powerdown 低功耗保活能力。
+`aov` 是基于 BK7259 AP/CP 双核架构的 AOV（Always-On Video）低功耗摄像头示例工程。CP 常驻并维护产品状态、AON RTC 定时器和 AP 电源投票；需要采集图像时由 CP 启动 AP，AP 完成摄像头采集和运动检测后释放多媒体资源，再由 CP 关闭 AP。
 
-### 1.1 与 doorbell 的定位差异
+当前默认检测周期为 1 秒。检测任务使用 MIPI CSI 摄像头的 ISP SP 通道采集 `640×360 NV12` 图像，通过 VG Lite GPU 转换为 `320×180 L8` 灰度图，再调用 SDK `motion_detect_compare_gray()` 完成帧间运动检测。
 
-| 对比项 | doorbell | ipc（本工程） |
-| --- | --- | --- |
-| 目标场景 | 可视门铃（带屏） | 无屏 IPC 摄像头 |
-| 默认传感器 | GC2053 1920×1080@25fps | SC3336 2304×1296@20fps |
-| LCD / GPU / DPU | ap_main 启用 | ap_main 未配置（defconfig 保留 LCD/GPU 驱动选项） |
-| AT 命令 | 启用（port 5） | 启用（port 5，WiFi/MISC AT） |
-| ASR | 自动启动 | 自动启动 |
-| UVC | defconfig 启用 | defconfig 关闭（ap_main 仅配 MIPI） |
-| CS2 P2P | 启用 | 未启用（仅保留 CS2 buffer 配置） |
-| 低功耗保活 | doorbell_lp 支持 | 已启用（无屏 IPC 版本） |
+本文只介绍当前工程中已经接入、可以通过硬件动作、串口日志或调试命令观察和验证的功能。
 
-## 2 主要功能
+## 2. 主要功能
 
-| 模块 | 说明 |
-| --- | --- |
-| 摄像头 | MIPI CSI（默认 SC3336，2304×1296@20fps，NV12，Flexa） |
-| 编解码 | H.264 硬编码，JPEG 解码 |
-| 网络 | LAN UDP/TCP 图传（doorbell 业务栈） |
-| 蓝牙 | BLE Boarding 配网 |
-| 语音 | ADK + AEC v3 + G.711/G.722，板载 Mic/Speaker，UVC UAC |
-| ASR | KWS + TFLite-Micro + NPU（SRAM 模式，`CONFIG_ASR_SERVICE_USE_SRAM`） |
-| AT | 默认端口 5，支持 `CONFIG_WIFI_AT_ENABLE`、`CONFIG_MISC_AT_ENABLE` |
-| 低功耗保活 | 多媒体空闲后停止 AP 侧业务，CP 侧保持 TCP keepalive，RTC 周期唤醒检测服务端响应 |
+- **CP/AP 状态机**：CP 管理产品状态和 AP job，AP 执行二维码扫描、Wi-Fi 连接或运动检测任务；
+- **周期唤醒**：CP 使用 AON RTC 定时触发运动检测，默认周期为 1 秒；
+- **AP 电源控制**：CP 按任务启动 AP，并在 AP 释放资源后关闭 AP；
+- **SP-only 采集**：运动检测任务只打开 MIPI ISP SP 通道；
+- **GPU 灰度转换**：VG Lite 将 `640×360 NV12` 转换并缩放为 `320×180 L8`；
+- **运动检测**：使用 `motion_detect_compare_gray()` 比较当前帧和上一帧；
+- **灰度帧保留**：CP 保存最后一帧灰度图，供下一次 AP 启动后继续比较；
+- **AE 参数保留**：AP 关闭摄像头前保存曝光参数，下次启动时用于 Sensor 曝光预热；
+- **安全下电握手**：AP 上报 `LAST_GRAY_READY` 和 `POWERDOWN_READY` 后，CP 才关闭 AP；
+- **二维码扫描**：使用 ZBar 扫描 `640×360 NV12` 图像，可通过串口观察识别结果；
+- **Wi-Fi 调试配置**：CP 使用 EasyFlash 保存测试凭据，通过跨核 IPC 下发给 AP；
+- **AT 子系统**：默认端口为 5，启用 Wi-Fi/MISC AT 命令。
 
-### 2.1 默认板级硬件配置
+## 3. 工作流程
 
-引脚定义见 ap/ap_main.c（与 doorbell 共用同一套 MIPI 引脚）：
+### 3.1 CP/AP 周期检测流程
 
-| 信号 | GPIO | 说明 |
-| --- | --- | --- |
-| MIPI I2C SCL | GPIO_69 | bus id = 1 |
-| MIPI I2C SDA | GPIO_70 | |
-| MIPI Sensor Reset | GPIO_71 | |
-| MIPI Sensor XCLK | GPIO_59 | |
-
-**Camera（MIPI CSI）**
-
-- 传感器：SC3336（`CONFIG_CSI_SC3336`）
-- 最大分辨率：2304×1296@20fps
-- ISP 主通道：2304×1296，NV12，Flexa 开启
-- 无 display / gpu 板级初始化
-
-### 2.2 视频数据流
-
-```
-SC3336 (MIPI CSI, 2304×1296 NV12 Flexa)
-    │
-    └──► H.264 Encoder (Flexa bond) ──► Wi-Fi 图传
-```
-
-无 LCD 分支。高分辨率采集后直接 H.264 编码输出，图传分辨率与 ISP MP 板级配置一致（2304×1296）。
-
-### 2.3 网络传输
-
-端口与协议同 doorbell（CTRL 7100 / VIDEO 7150 TCP，7180 UDP / AUDIO 7140 TCP，7170 UDP）。
-演示时使用 BekenIot APK 配网，配网后自动开启 H.264 图传（2304×1296）。
-
-### 2.4 AT 命令
-
-defconfig 启用 AT 子系统，默认端口 5（`CONFIG_DEFAULT_AT_PORT=5`）。
-可用于产测阶段的 Wi-Fi 连接、设备信息查询等自动化测试。
-
-## 3 编译
-
-### 3.1 依赖
-
-AVDK SDK（`avdk_sdk`），通过 `SDK_DIR` 指定。
-
-### 3.2 编译命令
-
-```bash
-cd projects/ipc
-SDK_DIR=/abs/path/to/avdk_sdk ./dbuild.sh make bk7259 PROJECT=ipc
+```text
+CP AON RTC 周期到期
+        │
+        ▼
+CP 设置 MOTION_CHECK job 并启动 AP
+        │
+        ▼
+AP 打开 MIPI ISP SP 通道
+        │
+        ▼
+640×360 NV12
+        │
+        ▼
+VG Lite 转换/缩放
+        │
+        ▼
+320×180 L8 灰度图
+        │
+        ▼
+motion_detect_compare_gray()
+        │
+        ├── 未检测到运动：保存当前灰度帧和 AE 参数
+        │
+        └── 检测到运动：持续检测，连续 30 帧无运动后结束
+        │
+        ▼
+AP 停止 Camera/GPU，回报 LAST_GRAY_READY、POWERDOWN_READY
+        │
+        ▼
+CP 关闭 AP，并等待下一次 RTC 周期
 ```
 
-本地编译：
+RTC 保持固定周期运行。如果定时器到期时 AP 仍在工作，CP 会跳过本次重复唤醒，不会同时启动第二个检测任务。
 
-```bash
-make bk7259 SDK_DIR=/abs/path/to/avdk_sdk PROJECT=ipc
-```
+### 3.2 灰度帧与运动检测
 
-### 3.3 编译产物
+- ISP SP 输入：`640×360 NV12`；
+- 检测图像：`320×180 L8`；
+- CP 灰度缓冲区：57600 字节；
+- 默认差异阈值：64；
+- 默认运动计数阈值：128；
+- 首次没有历史帧时，两次采样间隔：1000 ms；
+- 检测到运动后，连续 30 帧无运动才结束本次任务。
 
-```
-projects/ipc/build/bk7259/ipc/package/all-app.bin
-```
+第一次运行没有历史灰度帧时，AP 会在当前启动周期内采集两帧建立基线。后续运行直接使用 CP 保存的上一帧进行第一次比较。
 
-## 4 烧录与演示
+### 3.3 二维码扫描
 
-### 4.1 硬件准备
+未配置 Wi-Fi 信息时，CP 启动 AP 执行二维码扫描任务。二维码输入来自 ISP SP 通道的 `640×360 NV12` 图像，ZBar 使用其灰度数据进行扫描。
 
-- BK7259 开发板
-- MIPI CSI 摄像头（默认 SC3336，2304 万像素）
-- 板载 Speaker / Mic
-- 无需 LCD
+识别到二维码后，串口日志会输出二维码数量、角点、长度和内容，可用于验证摄像头与二维码解码链路。
 
-### 4.2 演示流程
+### 3.4 Wi-Fi 调试连接
 
-与 doorbell 相同，使用 BekenIot APK：
+测试 Wi-Fi 配置保存在 CP EasyFlash 的 `aov_device_info` 记录中。重启后，CP 启动 AP 并通过跨核 IPC 下发凭据，AP 发起 STA 连接，并在获取 IPv4 地址或连接失败后向 CP 上报结果。
 
-1. 下载 APK → 注册登录 → 添加 `可视门铃` 设备
-2. BLE 配网（2.4G Wi-Fi）
-3. 配网成功后自动开启 H.264 图传
-4. 通过 APK 控制音频开关（无 LCD 按钮）
-5. 关闭图传/音频等多媒体业务并等待空闲检测后，设备进入 CP 保活低功耗状态；服务端唤醒或保活异常时恢复 AP 业务
+当前调试记录中的密码以明文保存，请勿写入正式产品凭据。
 
-### 4.3 适用场景
+## 4. 调试能力
 
-- 室内/室外 IPC 摄像头（无本地屏）
-- 需要 AT 命令产测的批量设备
-- 高分辨率 Sensor（2304×1296）图传验证
-- 关键词唤醒（ASR）+ 远程对讲
-
-## 5 工程目录
-
-```
-projects/ipc
-├── ap/
-│   ├── ap_main.c                 # 仅 camera 板级配置
-│   ├── audio_param/audio_para.c
-│   └── config/bk7259_ap/defconfig
-├── cp/
-│   ├── cp_main.c
-│   ├── db_ipc_msg/                # AP/CP 保活命令通道
-│   ├── db_pack/                   # CP keepalive TCP 包封装
-│   ├── keepalive/                 # CP 侧低功耗保活
-│   ├── powerctrl/                 # AP 上下电和低压睡眠控制
-│   └── config/bk7259/defconfig
-├── partitions/bk7259/
-├── CMakeLists.txt
-├── Makefile
-├── dbuild.sh / dbuild.ps1
-└── .ci
-```
-
-### 5.1 关键 defconfig 差异（相对 doorbell）
-
-| 配置项 | ipc | doorbell |
-| --- | --- | --- |
-| `CONFIG_CSI_SC3336` | y | n |
-| `CONFIG_CSI_GC2053` | n | y |
-| `CONFIG_APP_GPU` | n | y |
-| `CONFIG_CS2_P2P_SERVER` | n | y |
-| `CONFIG_ASR_SERVICE_USE_SRAM` | y | n |
-| `CONFIG_AT` / `CONFIG_WIFI_AT_ENABLE` | y | y |
-| `CONFIG_NTWK_CLIENT_SERVICE_ENABLE` | y | y（doorbell_lp） |
-| `CONFIG_PM_ONLY_CP_ENABLE` | y（CP） | y（doorbell_lp CP） |
-| `CONFIG_MDS_SNAPSHOT` | y | y |
-
-公共组件路径：`../../components/`。
-
-## 6 AOV CP/AP 状态机框架
-
-当前工程已加入第一阶段状态机框架：
-
-- CP 持有产品主状态、AON RTC 1 秒检测定时器和 AP 上下电投票；
-- AP 按 CP 预置 job 执行二维码配网、移动检测或工作图传；
-- CP 管理 `240×240 Y8` 上一帧灰度缓冲；
-- AP 必须回报 `LAST_GRAY_READY` 和 `POWERDOWN_READY` 后，CP 才允许 AP 下电；
-- 已有网络配置时 AP 不进入二维码配网：AP 联网成功后直接从 ISP SP 通道抓取 240×240 NV12 的 Y 平面，并调用 SDK `motion_detect_compare_gray()` 进入移动检测；
-- 真实二维码识别、事件录像和人形检测通过 backend ops 后续接入。
-
-CP CLI：
+### 4.1 状态机检查
 
 ```text
 aov_sm status
 aov_sm gray_info
 aov_sm inject <event_id> [result]
+```
+
+- `status`：显示 CP 状态、AP 电源投票、当前 job 和序列号；
+- `gray_info`：显示已保存灰度帧的尺寸、帧号和 CRC；
+- `inject`：向 CP 状态机注入测试事件，仅用于状态机 smoke 测试。
+
+### 4.2 Wi-Fi 配置
+
+```text
 aov_wifi set <ssid> <password|->
 aov_wifi show
 aov_wifi clear
 ```
 
-`aov_sm inject` 仅用于状态机 smoke 测试，不能替代真实 WiFi、Camera、AI 或 Recorder 验证。
+- `set`：写入测试 SSID 和密码，使用 `-` 表示开放网络；
+- `show`：显示 SSID、密码长度和有效状态，不输出密码；
+- `clear`：清除测试 Wi-Fi 配置；
+- 配置修改后需要重启设备才能应用。
 
-`aov_wifi` 是调试命令：配置写入 CP EasyFlash 的 `aov_device_info`，`show` 不显示密码。重启后 CP 检测到有效配置会启动 AP，并通过跨核 IPC 下发凭据；WiFi STA 连接必须由 AP 发起，AP 获取 IP 或连接失败后再回报 CP 推进状态机。当前密码为明文调试存储，量产版本必须加密。
+## 5. 硬件配置
 
-状态机详细设计见工作区 `docs/ipc_device_state_machine_design.md`。
+### 5.1 摄像头
 
-## 7 常见问题
+摄像头板级配置位于 `ap/ap_main.c`：
 
-**Q: 能否接 LCD？**
+- MIPI I2C SCL：GPIO_69，I2C bus id 1；
+- MIPI I2C SDA：GPIO_70；
+- Sensor Reset：GPIO_71；
+- Sensor XCLK：GPIO_59；
+- Sensor 最大尺寸：2304×1296@20fps；
+- ISP MP：2304×1296 NV12，Flexa 开启；
+- AOV ISP SP：运行时配置为 640×360 NV12。
 
-A: defconfig 保留了 LCD 驱动选项，但 `ap_main.c` 未配置 display/gpu。如需带屏，建议直接使用 `doorbell` 工程或自行在 ap_main 中添加 display 配置。
+defconfig 同时编译 `CONFIG_CSI_SC3336` 和 `CONFIG_CSI_GC2053` Sensor 驱动；`ap_main.c` 当前板级尺寸按 SC3336 2304×1296@20fps 配置。
 
-**Q: 如何更换传感器？**
+### 5.2 GPU 与显示
 
-A: 修改 `ap/ap_main.c` 中的分辨率/引脚参数，并在 defconfig 中切换 `CONFIG_CSI_*` 传感器选项。
+本工程不启用 LCD、MIPI DSI 和 DPU 显示链路，但启用 `CONFIG_VG_LITE_GPU` 和 `CONFIG_APP_GPU`。GPU 用于 AOV 灰度图转换和缩放，不用于显示。
 
-**Q: 图传分辨率是多少？**
+### 5.3 可选外设
 
-A: 与采集一致，为 2304×1296。`app_h264e_turn_on()` 直接读取 ISP MP 通道尺寸；MIPI 路径下 APK `DBCMD_SET_CAMERA_TURN_ON` 中的 width/height 不会改编码分辨率。
+- 串口：用于观察 AP/CP 日志和执行调试命令；
+- LCD：不需要。
+
+## 6. 编译工程
+
+先安装 Armino SMP 编译环境，并准备与方案代码版本一致的 `bk_avdk_smp` SDK。
+
+本地编译：
+
+```bash
+cd ~/armino/bk_solution_ipc/projects/aov
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
+```
+
+重新完整编译：
+
+```bash
+make clean SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
+```
+
+Docker 编译：
+
+```bash
+cd ~/armino/bk_solution_ipc/projects/aov
+export SDK_DIR=~/armino/bk_avdk_smp
+./dbuild.sh make bk7259 PROJECT=aov
+```
+
+编译成功后的烧录文件为：
+
+```text
+build/bk7259/aov/package/all-app.bin
+```
+
+烧录方法及编译环境安装请参考仓库根目录的[中文说明](../../README_CN.md)。
+
+## 7. 使用与验证
+
+### 7.1 使用前准备
+
+1. 连接 BK7259 开发板和 MIPI CSI 摄像头；
+2. 连接用于观察 AP/CP 日志和执行调试命令的串口；
+3. 编译并烧录 `all-app.bin`；
+4. 无需连接 LCD。
+
+### 7.2 Wi-Fi 与运动检测验证
+
+写入测试 Wi-Fi：
+
+```text
+aov_wifi set <ssid> <password|->
+aov_wifi show
+```
+
+重启设备后可依次观察：
+
+1. CP 从 EasyFlash 恢复 Wi-Fi 配置；
+2. CP 启动 AP 并下发 Wi-Fi 凭据；
+3. AP 发起 STA 连接并获取 IPv4 地址；
+4. AP 进入灰度运动检测；
+5. AP 保存灰度帧和 AE 参数并停止 Camera/GPU；
+6. CP 收到就绪报告后关闭 AP；
+7. RTC 周期到期后再次启动 AP 检测。
+
+清除测试配置：
+
+```text
+aov_wifi clear
+```
+
+### 7.3 二维码扫描验证
+
+清除 Wi-Fi 调试配置并重启后，AP 进入二维码扫描状态。将二维码置于摄像头视野内，可通过 `aov_ap_qr` 日志观察扫描耗时、二维码角点和识别内容。
+
+### 7.4 状态与灰度帧检查
+
+```text
+aov_sm status
+aov_sm gray_info
+```
+
+`status` 用于确认 CP 状态、AP 电源投票和当前 job；`gray_info` 用于确认最后一帧灰度图是否有效，并查看尺寸、帧号和 CRC。
+
+## 8. 工程目录
+
+```text
+projects/aov
+├── common/
+│   ├── aov_state_protocol.h      # CP/AP 状态、job、报告和共享数据
+│   └── aov_debug.h
+├── ap/
+│   ├── ap_main.c                 # AP 初始化和 backend 注册
+│   ├── state_machine/
+│   │   ├── aov_ap_state_machine.c
+│   │   ├── aov_ap_motion.c       # SP 采集、GPU 灰度转换、运动检测
+│   │   ├── aov_ap_qr_provision.c # ZBar 二维码扫描
+│   │   └── aov_ap_wifi.c         # Wi-Fi 连接和结果上报
+│   └── config/bk7259_ap/defconfig
+├── cp/
+│   ├── cp_main.c
+│   ├── state_machine/
+│   │   ├── aov_cp_state_machine.c
+│   │   ├── aov_cp_device.c       # 设备配置及 CLI
+│   │   └── aov_cp_device_store.c # EasyFlash 持久化
+│   ├── db_ipc_msg/               # CP/AP 消息通道
+│   ├── powerctrl/                # AP 上下电控制
+│   └── config/bk7259/defconfig
+├── partitions/bk7259/
+├── CMakeLists.txt
+├── Makefile
+└── dbuild.sh / dbuild.ps1
+```
+
+公共组件位于 `../../components/`。
+
+## 9. 常见问题
+
+**Q：为什么没有 LCD，却启用了 GPU？**
+
+A：LCD、DSI 和 DPU 显示链路默认关闭；GPU 用于将 640×360 NV12 图像转换并缩放为 320×180 L8 灰度图，供运动检测使用。
+
+**Q：为什么 AP 下电前需要两种报告？**
+
+A：`LAST_GRAY_READY` 表示最后一帧灰度图已经写入 CP 共享缓冲区；`POWERDOWN_READY` 表示 AP 已停止 Camera/GPU 等资源。CP 同时满足条件后才关闭 AP，避免灰度数据尚未保存或硬件仍在使用时直接掉电。
+
+**Q：如何查看上一帧是否保存成功？**
+
+A：执行 `aov_sm gray_info`，检查 `valid`、尺寸、帧号和 CRC。

@@ -1,215 +1,270 @@
-# IPC Project (BK7259 SMP Solution)
+# BK7259 AOV Low-Power Camera Example
 
-* [中文](./README_CN.md)
+- [中文](./README_CN.md)
 
 > **Development status: Work in progress (WIP).**
-> Interfaces, state transitions, low-power behavior, and test coverage are still evolving.
-> This project is not ready for production release.
+> This project is intended to validate BK7259 CP/AP coordination, periodic wake-up, and low-power motion detection. Its interfaces and test coverage are still being improved, and it is not currently recommended for direct use in mass production.
 
-## 1 Overview
+## 1. Project Overview
 
-This project is the **IPC network camera firmware** in the doorbell solution, based on BK7259 SMP.
-It reuses the `smart_lock` doorbell stack (BLE provisioning, TCP/UDP streaming, full-duplex audio, ASR),
-but **does not bring up the LCD/GPU display pipeline by default** — targeting headless IPC / network camera products.
-It now also enables AP-powerdown low-power keepalive by reusing the `doorbell_lp` keepalive path.
+`aov` is an AOV (Always-On Video) low-power camera example project based on the BK7259 AP/CP dual-core architecture. The CP remains resident and maintains the product state, AON RTC timer, and AP power vote. When an image needs to be captured, the CP starts the AP. After the AP completes camera capture and motion detection, it releases the multimedia resources, and the CP then powers down the AP.
 
-### 1.1 vs doorbell
+The default detection interval is currently 1 second. The detection task captures a `640×360 NV12` image from the MIPI CSI camera's ISP SP channel, converts it to a `320×180 L8` grayscale image using the VG Lite GPU, and then calls the SDK's `motion_detect_compare_gray()` function to perform inter-frame motion detection.
 
-| Item | doorbell | ipc (this project) |
-| --- | --- | --- |
-| Use case | video doorbell with LCD | headless IPC camera |
-| Default sensor | GC2053 1920×1080@25fps | SC3336 2304×1296@20fps |
-| LCD / GPU / DPU | enabled in ap_main | not configured in ap_main (LCD/GPU drivers remain in defconfig) |
-| AT commands | port 5 | port 5, WiFi/MISC AT |
-| ASR | auto-start | auto-start |
-| UVC | defconfig enabled | disabled in defconfig (ap_main configures MIPI only) |
-| CS2 P2P | enabled | not enabled (CS2 buffer config retained) |
-| Low-power keepalive | supported by doorbell_lp | enabled for headless IPC |
+This document describes only features that are currently integrated and can be observed and verified through hardware actions, serial logs, or debug commands.
 
-## 2 Features
+## 2. Main Features
 
-| Module | Description |
-| --- | --- |
-| Camera | MIPI CSI (default SC3336, 2304×1296@20fps, NV12, Flexa) |
-| Codec | H.264 HW encoder, JPEG decoder |
-| Network | LAN UDP/TCP streaming (doorbell stack) |
-| Bluetooth | BLE Boarding provisioning |
-| Audio | ADK + AEC v3 + G.711/G.722, on-board Mic/Speaker, UVC UAC |
-| ASR | KWS + TFLite-Micro + NPU (SRAM mode, `CONFIG_ASR_SERVICE_USE_SRAM`) |
-| AT | port 5, `CONFIG_WIFI_AT_ENABLE` / `CONFIG_MISC_AT_ENABLE` |
-| Low-power keepalive | AP powers down after multimedia idle; CP keeps TCP keepalive and uses RTC wakeups to monitor server responses |
+- **CP/AP state machine**: The CP manages product states and AP jobs, while the AP performs QR-code scanning, Wi-Fi connection, or motion-detection tasks;
+- **Periodic wake-up**: The CP uses an AON RTC timer to trigger motion detection, with a default interval of 1 second;
+- **AP power control**: The CP starts the AP as required by the task and powers it down after the AP releases its resources;
+- **SP-only capture**: The motion-detection task opens only the MIPI ISP SP channel;
+- **GPU grayscale conversion**: VG Lite converts and scales `640×360 NV12` to `320×180 L8`;
+- **Motion detection**: `motion_detect_compare_gray()` compares the current frame with the previous frame;
+- **Grayscale frame retention**: The CP retains the last grayscale frame for comparison after the next AP startup;
+- **AE parameter retention**: Before shutting down the camera, the AP saves the exposure parameters for Sensor exposure warm-up on the next startup;
+- **Safe power-down handshake**: The CP powers down the AP only after the AP reports `LAST_GRAY_READY` and `POWERDOWN_READY`;
+- **QR-code scanning**: ZBar scans `640×360 NV12` images, and recognition results can be observed through the serial port;
+- **Wi-Fi debug configuration**: The CP stores test credentials in EasyFlash and sends them to the AP through inter-core IPC;
+- **AT subsystem**: The default port is 5, with Wi-Fi/MISC AT commands enabled.
 
-### 2.1 Default board config
+## 3. Workflow
 
-Pin definitions in `ap/ap_main.c` (same MIPI pins as doorbell):
+### 3.1 CP/AP Periodic Detection Flow
 
-| Signal | GPIO | Notes |
-| --- | --- | --- |
-| MIPI I2C SCL | GPIO_69 | bus id = 1 |
-| MIPI I2C SDA | GPIO_70 | |
-| MIPI Sensor Reset | GPIO_71 | |
-| MIPI Sensor XCLK | GPIO_59 | |
-
-**Camera (MIPI CSI)**
-
-- Sensor: SC3336 (`CONFIG_CSI_SC3336`)
-- Max resolution: 2304×1296@20fps
-- ISP main channel: 2304×1296, NV12, Flexa enabled
-- No display / gpu board init
-
-### 2.2 Video pipeline
-
-```
-SC3336 (MIPI CSI, 2304×1296 NV12 Flexa)
-    │
-    └──► H.264 Encoder (Flexa bond) ──► Wi-Fi stream
-```
-
-No LCD branch. H.264 encode/stream follows ISP MP board config (2304×1296).
-
-### 2.3 Network
-
-Same ports as doorbell: CTRL 7100 / VIDEO 7150 TCP, 7180 UDP / AUDIO 7140 TCP, 7170 UDP.
-Demo uses BekenIot APK: after provisioning, H.264 stream starts automatically (2304×1296).
-
-### 2.4 AT commands
-
-AT subsystem enabled in defconfig, default port 5 (`CONFIG_DEFAULT_AT_PORT=5`).
-Used for production test automation (Wi-Fi connect, device info query, etc.).
-
-## 3 Build
-
-### 3.1 Dependency
-
-AVDK SDK (`avdk_sdk`), specified via `SDK_DIR`.
-
-### 3.2 Build command
-
-```bash
-cd projects/ipc
-SDK_DIR=/abs/path/to/avdk_sdk ./dbuild.sh make bk7259 PROJECT=ipc
+```text
+CP AON RTC interval expires
+        │
+        ▼
+CP sets the MOTION_CHECK job and starts the AP
+        │
+        ▼
+AP opens the MIPI ISP SP channel
+        │
+        ▼
+640×360 NV12
+        │
+        ▼
+VG Lite conversion/scaling
+        │
+        ▼
+320×180 L8 grayscale image
+        │
+        ▼
+motion_detect_compare_gray()
+        │
+        ├── No motion detected: save the current grayscale frame and AE parameters
+        │
+        └── Motion detected: continue detection and finish after 30 consecutive frames without motion
+        │
+        ▼
+AP stops Camera/GPU and reports LAST_GRAY_READY and POWERDOWN_READY
+        │
+        ▼
+CP powers down the AP and waits for the next RTC interval
 ```
 
-Local build:
+The RTC continues to run at a fixed interval. If the AP is still operating when the timer expires, the CP skips that duplicate wake-up and does not start a second detection task concurrently.
 
-```bash
-make bk7259 SDK_DIR=/abs/path/to/avdk_sdk PROJECT=ipc
-```
+### 3.2 Grayscale Frames and Motion Detection
 
-### 3.3 Output
+- ISP SP input: `640×360 NV12`;
+- Detection image: `320×180 L8`;
+- CP grayscale buffer: 57600 bytes;
+- Default difference threshold: 64;
+- Default motion-count threshold: 128;
+- Interval between two samples when no historical frame is available: 1000 ms;
+- After motion is detected, the current task ends only after 30 consecutive frames without motion.
 
-```
-projects/ipc/build/bk7259/ipc/package/all-app.bin
-```
+When no historical grayscale frame is available on the first run, the AP captures two frames during the current startup cycle to establish a baseline. On subsequent runs, the previous frame retained by the CP is used directly for the first comparison.
 
-## 4 Flash and Demo
+### 3.3 QR-Code Scanning
 
-### 4.1 Hardware
+When Wi-Fi information has not been configured, the CP starts the AP to perform a QR-code scanning task. The QR-code input is a `640×360 NV12` image from the ISP SP channel, and ZBar scans its grayscale data.
 
-- BK7259 development board
-- MIPI CSI camera (default SC3336, 2304×1296)
-- On-board speaker / mic
-- No LCD required
+After a QR code is recognized, the serial log prints the number of QR codes, corner coordinates, length, and content. This can be used to verify the camera and QR-code decoding path.
 
-### 4.2 Demo flow
+### 3.4 Wi-Fi Debug Connection
 
-Same as doorbell, using BekenIot APK:
+The test Wi-Fi configuration is stored in the CP EasyFlash `aov_device_info` record. After a restart, the CP starts the AP and sends the credentials through inter-core IPC. The AP initiates a STA connection and reports the result to the CP after obtaining an IPv4 address or failing to connect.
 
-1. Install APK → sign up / log in → add `Video Doorbell` device
-2. BLE provisioning (2.4G Wi-Fi)
-3. H.264 stream starts automatically after provisioning
-4. Toggle audio from APK (no LCD button)
-5. Turn off streaming/audio and wait for the idle check; the device enters CP keepalive low-power state and wakes AP on server wakeup or keepalive failure
+The password in the current debug record is stored in plaintext. Do not use production credentials.
 
-### 4.3 Use cases
+## 4. Debugging Capabilities
 
-- Indoor/outdoor IPC camera (no local display)
-- Batch production test with AT commands
-- High-resolution sensor (2304×1296) streaming validation
-- Keyword wake-up (ASR) + remote talk
-
-## 5 Layout
-
-```
-projects/ipc
-├── ap/
-│   ├── ap_main.c                 # camera board config only
-│   ├── audio_param/audio_para.c
-│   └── config/bk7259_ap/defconfig
-├── cp/
-│   ├── cp_main.c
-│   ├── db_ipc_msg/                # AP/CP keepalive command channel
-│   ├── db_pack/                   # CP keepalive TCP packet framing
-│   ├── keepalive/                 # CP-side low-power keepalive
-│   ├── powerctrl/                 # AP power control and low-voltage sleep
-│   └── config/bk7259/defconfig
-├── partitions/bk7259/
-├── CMakeLists.txt
-├── Makefile
-├── dbuild.sh / dbuild.ps1
-└── .ci
-```
-
-### 5.1 Key defconfig differences vs doorbell
-
-| Config | ipc | doorbell |
-| --- | --- | --- |
-| `CONFIG_CSI_SC3336` | y | n |
-| `CONFIG_CSI_GC2053` | n | y |
-| `CONFIG_APP_GPU` | n | y |
-| `CONFIG_CS2_P2P_SERVER` | n | y |
-| `CONFIG_ASR_SERVICE_USE_SRAM` | y | n |
-| `CONFIG_AT` / `CONFIG_WIFI_AT_ENABLE` | y | y |
-| `CONFIG_NTWK_CLIENT_SERVICE_ENABLE` | y | y (doorbell_lp) |
-| `CONFIG_PM_ONLY_CP_ENABLE` | y (CP) | y (doorbell_lp CP) |
-| `CONFIG_MDS_SNAPSHOT` | y | y |
-
-Shared components: `../../components/`.
-
-## 6 AOV CP/AP State-Machine Framework
-
-The first framework slice provides:
-
-- CP-owned product state, one-second AON RTC detection timer, and AP power voting;
-- AP job execution for QR provisioning, motion-check, and live-stream profiles;
-- a CP-owned `240x240 Y8` previous-gray buffer;
-- AP shutdown gating on `LAST_GRAY_READY` and `POWERDOWN_READY`;
-- when credentials exist, AP skips QR provisioning, connects WiFi, captures the
-  240x240 NV12 Y plane from ISP SP, and runs the SDK gray-frame motion detector;
-- backend ops for later QR, recorder, and human-detection integration.
-
-CP CLI:
+### 4.1 State-Machine Inspection
 
 ```text
 aov_sm status
 aov_sm gray_info
 aov_sm inject <event_id> [result]
+```
+
+- `status`: Displays the CP state, AP power vote, current job, and sequence number;
+- `gray_info`: Displays the dimensions, frame number, and CRC of the retained grayscale frame;
+- `inject`: Injects a test event into the CP state machine and is intended only for state-machine smoke testing.
+
+### 4.2 Wi-Fi Configuration
+
+```text
 aov_wifi set <ssid> <password|->
 aov_wifi show
 aov_wifi clear
 ```
 
-The injection command is a state-machine smoke-test aid; it is not a substitute
-for real WiFi, camera, AI, or recorder validation.
+- `set`: Writes the test SSID and password; use `-` for an open network;
+- `show`: Displays the SSID, password length, and validity status without printing the password;
+- `clear`: Clears the test Wi-Fi configuration;
+- The device must be restarted before configuration changes take effect.
 
-`aov_wifi` is debug-only. It stores credentials in the CP EasyFlash
-`aov_device_info` record and never prints the password. On reboot, CP boots AP
-and sends the credentials over inter-core IPC. AP must initiate the WiFi STA
-connection and report success or failure to CP. The current debug record stores
-the password in plaintext; production firmware must encrypt it.
+## 5. Hardware Configuration
 
-See `docs/ipc_device_state_machine_design.md` in the workspace for the design.
+### 5.1 Camera
 
-## 7 FAQ
+The camera board-level configuration is located in `ap/ap_main.c`:
 
-**Q: Can I add an LCD?**
+- MIPI I2C SCL: GPIO_69, I2C bus id 1;
+- MIPI I2C SDA: GPIO_70;
+- Sensor Reset: GPIO_71;
+- Sensor XCLK: GPIO_59;
+- Maximum Sensor dimensions: 2304×1296@20fps;
+- ISP MP: 2304×1296 NV12, with Flexa enabled;
+- AOV ISP SP: Configured at runtime as 640×360 NV12.
 
-A: defconfig retains LCD driver options, but `ap_main.c` has no display/gpu config. Use the `doorbell` project or add display init in ap_main.
+The defconfig builds both the `CONFIG_CSI_SC3336` and `CONFIG_CSI_GC2053` Sensor drivers. The current board-level dimensions in `ap_main.c` are configured for SC3336 at 2304×1296@20fps.
 
-**Q: How to change sensor?**
+### 5.2 GPU and Display
 
-A: Edit resolution/pin params in `ap/ap_main.c` and switch `CONFIG_CSI_*` in defconfig.
+This project does not enable the LCD, MIPI DSI, or DPU display path, but it does enable `CONFIG_VG_LITE_GPU` and `CONFIG_APP_GPU`. The GPU is used to convert and scale AOV grayscale images, not for display.
 
-**Q: What is the stream resolution?**
+### 5.3 Optional Peripherals
 
-A: Same as capture: 2304×1296. `app_h264e_turn_on()` reads ISP MP channel size; APK `DBCMD_SET_CAMERA_TURN_ON` width/height are not applied on the MIPI path.
+- Serial port: Used to observe AP/CP logs and execute debug commands;
+- LCD: Not required.
+
+## 6. Building the Project
+
+First install the Armino SMP build environment and prepare a `bk_avdk_smp` SDK version that matches the solution code.
+
+Local build:
+
+```bash
+cd ~/armino/bk_solution_ipc/projects/aov
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
+```
+
+Full rebuild:
+
+```bash
+make clean SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
+```
+
+Docker build:
+
+```bash
+cd ~/armino/bk_solution_ipc/projects/aov
+export SDK_DIR=~/armino/bk_avdk_smp
+./dbuild.sh make bk7259 PROJECT=aov
+```
+
+After a successful build, the flashing image is:
+
+```text
+build/bk7259/aov/package/all-app.bin
+```
+
+For flashing instructions and build-environment installation, refer to the [Chinese instructions](../../README_CN.md) in the repository root.
+
+## 7. Usage and Verification
+
+### 7.1 Preparation
+
+1. Connect the BK7259 development board and MIPI CSI camera;
+2. Connect the serial port used to observe AP/CP logs and execute debug commands;
+3. Build and flash `all-app.bin`;
+4. No LCD connection is required.
+
+### 7.2 Wi-Fi and Motion-Detection Verification
+
+Write the test Wi-Fi configuration:
+
+```text
+aov_wifi set <ssid> <password|->
+aov_wifi show
+```
+
+After restarting the device, observe the following sequence:
+
+1. The CP restores the Wi-Fi configuration from EasyFlash;
+2. The CP starts the AP and sends the Wi-Fi credentials;
+3. The AP initiates a STA connection and obtains an IPv4 address;
+4. The AP begins grayscale motion detection;
+5. The AP saves the grayscale frame and AE parameters, then stops Camera/GPU;
+6. The CP powers down the AP after receiving the readiness reports;
+7. The AP is started again for detection when the RTC interval expires.
+
+Clear the test configuration:
+
+```text
+aov_wifi clear
+```
+
+### 7.3 QR-Code Scanning Verification
+
+After clearing the Wi-Fi debug configuration and restarting, the AP enters the QR-code scanning state. Place a QR code within the camera's field of view and use the `aov_ap_qr` log to observe the scan time, QR-code corner coordinates, and recognized content.
+
+### 7.4 State and Grayscale-Frame Inspection
+
+```text
+aov_sm status
+aov_sm gray_info
+```
+
+Use `status` to confirm the CP state, AP power vote, and current job. Use `gray_info` to confirm whether the last grayscale frame is valid and to view its dimensions, frame number, and CRC.
+
+## 8. Project Directory
+
+```text
+projects/aov
+├── common/
+│   ├── aov_state_protocol.h      # CP/AP states, jobs, reports, and shared data
+│   └── aov_debug.h
+├── ap/
+│   ├── ap_main.c                 # AP initialization and backend registration
+│   ├── state_machine/
+│   │   ├── aov_ap_state_machine.c
+│   │   ├── aov_ap_motion.c       # SP capture, GPU grayscale conversion, and motion detection
+│   │   ├── aov_ap_qr_provision.c # ZBar QR-code scanning
+│   │   └── aov_ap_wifi.c         # Wi-Fi connection and result reporting
+│   └── config/bk7259_ap/defconfig
+├── cp/
+│   ├── cp_main.c
+│   ├── state_machine/
+│   │   ├── aov_cp_state_machine.c
+│   │   ├── aov_cp_device.c       # Device configuration and CLI
+│   │   └── aov_cp_device_store.c # EasyFlash persistence
+│   ├── db_ipc_msg/               # CP/AP messaging channel
+│   ├── powerctrl/                # AP power control
+│   └── config/bk7259/defconfig
+├── partitions/bk7259/
+├── CMakeLists.txt
+├── Makefile
+└── dbuild.sh / dbuild.ps1
+```
+
+Shared components are located in `../../components/`.
+
+## 9. FAQ
+
+**Q: Why is the GPU enabled when there is no LCD?**
+
+A: The LCD, DSI, and DPU display paths are disabled by default. The GPU converts and scales the 640×360 NV12 image to a 320×180 L8 grayscale image for motion detection.
+
+**Q: Why are two reports required before powering down the AP?**
+
+A: `LAST_GRAY_READY` indicates that the last grayscale frame has been written to the CP shared buffer. `POWERDOWN_READY` indicates that the AP has stopped resources such as Camera/GPU. The CP powers down the AP only after both conditions are met, preventing power loss before the grayscale data has been saved or while hardware is still in use.
+
+**Q: How can I check whether the previous frame was saved successfully?**
+
+A: Run `aov_sm gray_info` and check `valid`, the dimensions, frame number, and CRC.

@@ -1,155 +1,135 @@
-# ISP / H264E 联调工程
+# BK7259 ISP/H264E 3DNR 联调示例工程
 
-* [English](./README.md)
+- [English](./README.md)
 
-## 1 概述
+## 1. 工程简介
 
-本工程（`isp_h264_tuning`）是面向 **PC 端图像质量联调** 的独立工程，通过 Wi-Fi 提供统一的预览服务，支持 ISP 原始帧抓图和 H264E 编码码流两种模式。
+`isp_h264_tuning_3dnr` 是面向 BK7259 图像质量和 H.264 编码联调的示例工程。设备通过 Wi-Fi 向 PC 提供统一预览服务，支持 ISP 图像帧抓取和 H.264 ES 码流输出，并在 H264E 路径中加入基于前后帧融合的软件时域 3DNR。
 
-**典型用途**：
+与 `isp_h264_tuning` 的 Flexa 直连编码链路不同，本工程先从 ISP MP Flexa ring 组装完整 NV12 帧，执行时域降噪，再交给帧模式 H.264 编码器。该链路可通过串口日志、3DNR 参数命令和 PC 端预览结果观察。
 
-- ISP 图像质量调参（AE/AWB/降噪等），PC 端实时预览 NV12 帧
-- H264E 编码参数调优（码率、QP 等），PC 端实时预览 H.264 ES 码流
-- 验证 Flexa 零拷贝 ISP→H264E 编码链路
+本工程不包含门铃、云台、设备云或产品配网业务，BLE 和 USB 默认关闭。
 
-### 1.1 网络架构
+## 2. 主要功能
 
-PC 与开发板通过 Wi-Fi 通信，共用一套 `network_transfer` 实例：
+- **统一预览服务**：上电自动启动 CTRL、VIDEO 和 SDP 服务；
+- **ISP 抓帧**：通过 PC 获取 NV12 等 ISP 图像帧，用于图像质量分析；
+- **H264E 码流**：通过 PC 获取 H.264 ES 码流，用于码率、QP 和 GOP 联调；
+- **软件时域 3DNR**：在完整帧编码前融合当前帧与历史帧；
+- **自动 alpha**：根据 ISP ISO 和 H.264 `intra_cu8_num` 自动选择融合权重；
+- **手动 alpha**：支持固定设置 0～255 的当前帧权重；
+- **决策参数调整**：支持查看和修改自动模式的决策树叶子参数；
+- **模块互斥**：同一时刻只运行 H264E 或 ISP 模块；
+- **JSON-RPC 控制**：通过 TCP 控制通道启停模块并设置编码/抓帧参数；
+- **Wi-Fi STA**：通过串口命令连接指定无线路由器；
+- **多 Sensor 驱动**：编译 GC2053、GC20C3、CV2005、SC3336 和 SC3336P 驱动，运行时探测实际 Sensor。
 
-| 通道 | 端口 | 协议 | 用途 |
-| --- | --- | --- | --- |
-| CTRL | TCP 7100 | JSON-RPC 2.0 | 参数查询/设置、启停控制 |
-| VIDEO | TCP 7150 | 二进制流 | H264 ES 或 ISP NV12 帧 |
+## 3. 工作流程
 
-PC 通过 JSON-RPC 的 `method` 字段选择 H264E 或 ISP 模块；同一时刻只有一个模块处于 active 状态。
-
-### 1.2 软件组件
-
-| 组件 | 源文件 | 职责 |
-| --- | --- | --- |
-| `media_preview_server` | `ap/media_preview_server.c` | 统一网络服务、RPC 分发、模块切换 |
-| `h264e_stream_project` | `ap/h264e_stream_project.c` | H264 编码会话、`h264EScream.*` RPC |
-| `isp_frame_project` | `ap/isp_frame_project.c` | ISP 抓帧会话、`ispFrame.*` RPC |
-
-## 2 默认参数
-
-| 项 | 默认值 | 说明 |
-| --- | --- | --- |
-| 分辨率 | 2304×1296 | 可通过 CLI / RPC 切换 |
-| 帧率 | 20 fps | |
-| H264E 码率 | 1200 kbps | `setRateControl` 可改 |
-| 传感器 | GC2053 / CV2005 / SC3336 | defconfig 均已启用 |
-| Wi-Fi STA | 串口 CLI 连接 | `wifi_sta connect <ssid> <password>` |
-| BLE / USB | 关闭 | 纯 Wi-Fi 联调工程 |
-
-支持分辨率：**2304×1296**、**1920×1080**、**1280×720**（CLI 支持 `1080p` / `720p` 简写）。
-
-### 2.1 默认板级硬件配置
-
-MIPI 引脚（与 doorbell 相同，见 `h264e_stream_project.c` / `isp_frame_project.c`）：
-
-| 信号 | GPIO |
-| --- | --- |
-| I2C SCL / SDA | GPIO_69 / GPIO_70 |
-| Sensor Reset / XCLK | GPIO_71 / GPIO_59 |
-
-### 2.2 H264E vs ISP 链路差异
-
-| 对比项 | H264E 模式 | ISP 模式 |
-| --- | --- | --- |
-| ISP 工作模式 | Flexa（零拷贝） | Frame（非 Flexa） |
-| 下游 | H264E encoder（Flexa bond） | 直接输出 NV12 帧 |
-| RPC 前缀 | `h264EScream.*` / `h264e.*` | `ispFrame.*` / `isp.*` |
-| VIDEO 通道数据 | H.264 ES 码流 | NV12 原始帧 |
-| 典型用途 | 编码质量/码率调参 | ISP 图像质量调参 |
-
-## 3 编译
-
-```bash
-cd projects/isp_h264_tuning
-SDK_DIR=/abs/path/to/avdk_sdk ./dbuild.sh make bk7259 PROJECT=isp_h264_tuning
-```
-
-产物：
-
-```
-projects/isp_h264_tuning/build/bk7259/isp_h264_tuning/package/all-app.bin
-```
-
-## 4 启动与 PC 连接
-
-### 4.1 上电自动流程
-
-1. `bk_init()` → `media_service_init()` → `devices_mgmt_init()`
-2. 注册 CLI（h264e / isp / media_preview）
-3. 自动连接 STA WiFi（参数见 `ap_main.c`）
-4. 自动启动 media_preview_server（2304×1296，20fps）
-
-### 4.2 串口日志
-
-```
-media preview example ready.
-  Unified server : default 2304x1296 @ 20fps
-  PC selects H264E or ISP by JSON-RPC method
-  CTRL:  TCP 7100 JSON-RPC (H264E or ISP methods)
-  VIDEO: TCP 7150 H264 ES or ISP frames
-  STA IP: x.x.x.x ...
-```
-
-### 4.3 PC 连接步骤
-
-1. 确保 PC 与开发板在同一 Wi-Fi 网络
-2. 从串口日志获取板端 IP
-3. PC 工具连接 `board_ip:7100`（CTRL）与 `board_ip:7150`（VIDEO）
-4. 通过 JSON-RPC 选择模块并控制启停
-
-## 5 工程目录
+### 3.1 启动与网络连接
 
 ```text
-projects/isp_h264_tuning/
-├── ap/
-│   ├── ap_main.c                 # Wi-Fi CLI + 预览服务自启动
-│   ├── media_preview_server.c    # 统一 RPC 分发
-│   ├── h264e_stream_project.c    # H264E 模块
-│   ├── isp_frame_project.c       # ISP 抓帧模块
-│   └── config/bk7259_ap/defconfig
-├── cp/
-│   ├── cp_main.c
-│   └── config/bk7259/defconfig
-├── partitions/bk7259/
-├── CMakeLists.txt
-├── Makefile
-└── dbuild.sh
+上电
+  │
+  ▼
+bk_init → media_service_init → devices_mgmt_init
+  │
+  ▼
+注册 H264E / ISP / media_preview / Wi-Fi 命令
+  │
+  ▼
+自动启动 media_preview_server
+默认 1920×1080@20fps
+  │
+  ▼
+串口连接 Wi-Fi并获取设备 IP
+  │
+  ▼
+PC 连接 CTRL 7100 和 VIDEO 7150
+  │
+  ▼
+media.start 选择 h264 或 isp
 ```
 
-## 6 CLI 命令
+工程不会自动连接 Wi-Fi。需要执行：
 
 ```text
-# Wi-Fi
-wifi_sta connect MyRouter mypassword
-
-# 统一预览服务
-ap_cmd media_preview start 2304x1296 20
-ap_cmd media_preview start 1080p 25          # 简写分辨率
-ap_cmd media_preview stop
-
-# 单独模块（不经过统一 server 时使用）
-ap_cmd h264e_stream server start 2304x1296 20
-ap_cmd h264e_stream server stop
-ap_cmd isp_frame server start 2304x1296 20
-ap_cmd isp_frame server stop
+wifi_sta connect <ssid> <password>
 ```
 
-## 7 JSON-RPC 参考
+### 3.2 H264E 3DNR 编码链路
 
-### 7.1 通用控制
+```text
+MIPI CSI
+  │
+  ▼
+ISP MP Flexa NV12 ring
+  │
+  ▼
+16-line 中断与 worker 组装完整 NV12 帧
+  │
+  ▼
+当前帧与历史帧执行时域 3DNR blend
+  │
+  ▼
+帧模式 H.264 编码
+  │
+  ▼
+TCP 7150 输出 H.264 ES
+```
+
+3DNR 只作用于 H264E 链路。ISP 抓帧模式使用非 Flexa MP channel read，不执行时域融合。
+
+自动模式默认开启，初始 alpha 为 100。alpha 表示当前帧权重：值越小，历史帧占比越高，降噪更强，但运动拖影也可能更明显。
+
+### 3.3 ISP 抓帧链路
+
+```text
+MIPI CSI
+  │
+  ▼
+ISP MP 非 Flexa 模式
+  │
+  ▼
+app_isp_camera_channel_read()
+  │
+  ▼
+TCP 7150 输出 ISP 图像帧
+```
+
+ISP 模式用于观察 NV12 或会话配置指定的图像数据，不经过 H.264 编码和 3DNR。
+
+### 3.4 模块切换
+
+PC 必须先调用 `media.start` 并在 `params.server` 中指定模块：
 
 ```json
-{"jsonrpc":"2.0","method":"media.start","params":{},"id":1}
-{"jsonrpc":"2.0","method":"media.stop","params":{},"id":2}
+{"jsonrpc":"2.0","method":"media.start","params":{"server":"h264"},"id":1}
 ```
 
-### 7.2 H264E 模式
+```json
+{"jsonrpc":"2.0","method":"media.start","params":{"server":"isp"},"id":2}
+```
+
+停止当前模块：
+
+```json
+{"jsonrpc":"2.0","method":"media.stop","params":{"server":"h264"},"id":3}
+```
+
+未先启动 server 就发送模块业务方法时，控制通道返回 JSON-RPC error `-32003`。
+
+## 4. PC 控制与调参
+
+### 4.1 网络通道
+
+- CTRL：TCP 7100，JSON-RPC 2.0 控制和参数通道；
+- VIDEO：TCP 7150，输出 H.264 ES 或 ISP 图像帧；
+- SDP：UDP 52110，用于发现名为 `beken-media-tools` 的服务。
+
+SDP 中可能包含音频端口信息，但本工程不提供音频业务。
+
+### 4.2 H264E 常用方法
 
 查询码率控制：
 
@@ -157,59 +137,195 @@ ap_cmd isp_frame server stop
 {"jsonrpc":"2.0","method":"h264EScream.getRateControl","params":{},"id":1}
 ```
 
-设置码率与 QP：
+设置码率和 QP：
 
 ```json
 {"jsonrpc":"2.0","method":"h264EScream.setRateControl","params":{"rateCtrl":{"bitrate":1200000,"qpMinI":18,"qpMaxI":40,"qpMinP":22,"qpMaxP":44}},"id":2}
 ```
 
-其他支持的 method 前缀：`h264e.*`、`doorbell.encoder.*`、`encode_preview.*`、`start_encode`、`stop_encode`、`force_idr`、`get_rate_ctrl`、`set_rate_ctrl`。
+常用方法还包括：
 
-### 7.3 ISP 模式
+- `h264EScream.turnOn` / `h264EScream.turnOff`；
+- `h264EScream.getConfig` / `h264EScream.set_config`；
+- `force_idr`；
+- `start_encode` / `stop_encode`；
+- `h264e.*` 和 `encode_preview.*` 别名。
 
-```json
-{"jsonrpc":"2.0","method":"ispFrame.start","params":{},"id":1}
-{"jsonrpc":"2.0","method":"ispFrame.stop","params":{},"id":2}
-{"jsonrpc":"2.0","method":"ispFrame.getConfig","params":{},"id":3}
-{"jsonrpc":"2.0","method":"ispFrame.setConfig","params":{},"id":4}
-{"jsonrpc":"2.0","method":"ispFrame.captureFrame","params":{},"id":5}
+### 4.3 ISP 常用方法
+
+- `ispFrame.start` / `ispFrame.stop`；
+- `ispFrame.getConfig` / `ispFrame.setConfig`；
+- `ispFrame.preview`；
+- `ispFrame.captureFrame` / `ispFrame.captureFrames`；
+- `isp.*` 和 `isp_capture.*` 别名。
+
+### 4.4 3DNR 参数
+
+```text
+isp_frame alpha get
+isp_frame alpha set <0-255>
+isp_frame alpha mode auto|manual
+isp_frame alpha tbl get
+isp_frame alpha tbl set <a-o> <0-255> [<a-o> <0-255> ...]
 ```
 
-其他支持的 method 前缀：`isp.*`、`isp_capture.*`、`doorbell.isp.*`。
+- `alpha get`：查看当前 alpha 和模式；
+- `alpha set`：设置固定 alpha，并切换到手动模式；
+- `alpha mode auto`：根据 ISO 和运动量自动选择 alpha；
+- `alpha tbl get`：显示自动决策树参数；
+- `alpha tbl set`：修改一个或多个决策树叶子参数。
 
-### 7.4 模块切换规则
+运行 H264E 码流时，可通过 `dnr_alpha`、`iso` 和 `intra` 日志观察自动决策结果。
 
-- PC 发送 H264E 类 method → 自动激活 H264E 模块，停止 ISP 模块
-- PC 发送 ISP 类 method → 自动激活 ISP 模块，停止 H264E 模块
-- 发送 stop method（如 `stop_encode`、`ispFrame.stop`）→ 释放当前模块
-- 若 method 与当前 active 模块不匹配，返回 JSON-RPC error `-32003`
+## 5. 硬件与默认参数
 
-## 8 关键 defconfig
+### 5.1 摄像头
 
-| 配置项 | 说明 |
-| --- | --- |
-| `CONFIG_H264E_STREAM_SESSION` | H264E 编码会话 |
-| `CONFIG_ISP_FRAME_SESSION` | ISP 抓帧会话 |
-| `CONFIG_NTWK_CTRL_CHAN_JSON` | JSON-RPC 控制通道 |
-| `CONFIG_ENCODER_H264_CLK_240M` | H264E 时钟 240MHz |
-| `CONFIG_CJSON_USE` | cJSON 解析 |
-| `# CONFIG_BLUETOOTH_AP` | BLE 关闭 |
-| `# CONFIG_USB` | USB 关闭 |
+- MIPI I2C SCL：GPIO_64，I2C bus id 1；
+- MIPI I2C SDA：GPIO_65；
+- Sensor Reset：GPIO_60；
+- Sensor XCLK：GPIO_59；
+- 默认分辨率：1920×1080；
+- 默认帧率：20 fps；
+- H264E 输入：MP NV12，Flexa 开启；
+- ISP 抓帧输入：MP channel read，Flexa 关闭。
 
-## 9 常见问题
+### 5.2 编码参数
 
-**Q: Wi-Fi 连接失败？**
+- 默认目标码率：1200 kbps；
+- H.264 时钟：240 MHz；
+- 默认预览分辨率：1920×1080@20fps；
+- CLI 可选择：`720p` 或 `1080p`；
+- 工程代码支持的分辨率集合还包括 2304×1296，但 CLI 不接受 `2304x1296` 字符串。
 
-A: 串口执行 `wifi_sta connect <ssid> <password>`，确认 SSID/密码正确且 PC 与板端在同一网络。
+### 5.3 显示与外设
 
-**Q: PC 连上 7100 但 7150 无数据？**
+defconfig 保留 Display、DSI、LCD 和 GPU 驱动配置，但本工程没有初始化本地显示预览链路。BLE、USB 和 JPEG 解码默认关闭。
 
-A: 需先通过 JSON-RPC 发送 start method（如 `h264EScream.turnOn` 或 `ispFrame.start`）启动对应模块的 media pipeline。
+## 6. 编译工程
 
-**Q: 如何切换分辨率？**
+先安装 Armino SMP 编译环境，并准备与方案代码版本一致的 `bk_avdk_smp` SDK。
 
-A: CLI 启动时指定（如 `media_preview start 1080p 25`），或在 stop 后重新 start。运行中不支持动态切换。
+本地编译：
 
-**Q: 与 doorbell 工程的关系？**
+```bash
+cd ~/armino/bk_solution_ipc/projects/isp_h264_tuning_3dnr
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=isp_h264_tuning_3dnr
+```
 
-A: 本工程是独立的联调工具，不包含 doorbell 业务（BLE 配网、APK 协议等）。共用 SDK 中的 `h264e_stream_session` 和 `isp_frame_session` 组件。
+重新完整编译：
+
+```bash
+make clean SDK_DIR=~/armino/bk_avdk_smp PROJECT=isp_h264_tuning_3dnr
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=isp_h264_tuning_3dnr
+```
+
+Docker 编译：
+
+```bash
+cd ~/armino/bk_solution_ipc/projects/isp_h264_tuning_3dnr
+export SDK_DIR=~/armino/bk_avdk_smp
+./dbuild.sh make bk7259 PROJECT=isp_h264_tuning_3dnr
+```
+
+编译成功后的烧录文件为：
+
+```text
+build/bk7259/isp_h264_tuning_3dnr/package/all-app.bin
+```
+
+烧录方法及编译环境安装请参考仓库根目录的[中文说明](../../README_CN.md)。
+
+## 7. 使用与验证
+
+### 7.1 使用前准备
+
+1. 连接 BK7259 开发板和 MIPI CSI 摄像头；
+2. 编译并烧录 `all-app.bin`；
+3. 打开串口日志；
+4. 执行 `wifi_sta connect <ssid> <password>`；
+5. 从网络日志或路由器获取设备 IP；
+6. 确保 PC 与设备处于同一网络。
+
+启动成功后可以观察：
+
+```text
+media preview example ready.
+Unified server : default 1920x1080 @ 20fps
+```
+
+### 7.2 统一预览服务
+
+```text
+media_preview start [720p|1080p] [fps]
+media_preview stop
+```
+
+服务上电时已经按 1920×1080@20fps 自动启动。需要修改分辨率或帧率时，应先停止再重新启动。
+
+### 7.3 独立模块验证
+
+```text
+h264e_stream server start [720p|1080p] [fps]
+h264e_stream encode start
+h264e_stream encode stop
+h264e_stream server stop
+
+isp_frame server start [720p|1080p] [fps]
+isp_frame server stop
+```
+
+统一预览服务和独立模块使用相同网络端口，不应同时启动。
+
+### 7.4 3DNR 验证
+
+1. PC 通过 `media.start` 选择 `h264`；
+2. 启动 H.264 编码和 VIDEO 码流；
+3. 执行 `isp_frame alpha mode auto`；
+4. 观察 `dnr_alpha / iso / intra` 日志和运动画面；
+5. 使用 `isp_frame alpha set <0-255>` 对比不同融合强度。
+
+## 8. 工程目录
+
+```text
+projects/isp_h264_tuning_3dnr
+├── ap/
+│   ├── ap_main.c
+│   ├── media_preview_server.c    # 统一网络服务与 RPC 分发
+│   ├── h264e_stream_project.c    # H264E 帧模式编码
+│   ├── isp_frame_project.c       # ISP 抓帧和 3DNR 参数命令
+│   ├── isp_flexa_frame.c         # Flexa 组帧与时域 3DNR
+│   ├── dma.c                     # 组帧链路 DMA 支持
+│   └── config/bk7259_ap/
+├── cp/
+│   ├── cp_main.c
+│   └── config/bk7259/
+├── partitions/bk7259/
+├── CMakeLists.txt
+├── Makefile
+└── dbuild.sh / dbuild.ps1
+```
+
+公共组件位于 `../../components/`。
+
+## 9. 常见问题
+
+**Q：为什么上电后没有 IP 地址？**
+
+A：本工程不会自动连接 Wi-Fi，需要先执行 `wifi_sta connect <ssid> <password>`。
+
+**Q：CTRL 7100 已连接，但 VIDEO 7150 没有数据？**
+
+A：先通过 `media.start` 选择 `h264` 或 `isp`，再调用对应模块的启动方法。
+
+**Q：为什么设置 3DNR alpha 后 ISP 抓帧画面没有变化？**
+
+A：3DNR 只位于 H264E 组帧编码链路，ISP 抓帧模式不执行时域融合。
+
+**Q：如何切换预览分辨率？**
+
+A：停止服务后执行 `media_preview start 720p [fps]` 或 `media_preview start 1080p [fps]`。当前 CLI 不支持直接输入 `2304x1296`。
+
+**Q：本工程与 `isp_h264_tuning` 的主要区别是什么？**
+
+A：本工程默认使用 1920×1080@20fps 和 GPIO_64/65/60/59，并在 H264E 前增加 Flexa 组帧、软件时域 3DNR 和帧模式编码；`isp_h264_tuning` 使用 Flexa bond 直接编码。
