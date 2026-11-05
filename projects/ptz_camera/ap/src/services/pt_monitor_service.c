@@ -17,6 +17,7 @@
 #include "prompt_tone.h"
 #include "pt_motor.h"
 #include "pt_person_follow.h"
+#include "pt_settings.h"
 #include "pt_state_machine.h"
 
 #define TAG "pt_monitor"
@@ -756,7 +757,9 @@ bk_err_t pt_monitor_service_init(void)
 
     os_memset(&s_monitor_service, 0, sizeof(s_monitor_service));
     s_monitor_service.initialized = true;
-    LOGI("init\r\n");
+    /* Alarm-sound link switch is restored from the persisted config, default off */
+    s_alarm_sound_enabled = pt_settings_get_u8(PT_SLOT_ALARM_SOUND) != 0;
+    LOGI("init, alarm sound=%u\r\n", s_alarm_sound_enabled ? 1u : 0u);
     return BK_OK;
 }
 
@@ -819,6 +822,7 @@ bk_err_t pt_monitor_service_set_alarm_sound_enabled(bool enabled)
     }
 
     s_alarm_sound_enabled = enabled;
+    (void)pt_settings_set_u8(PT_SLOT_ALARM_SOUND, enabled ? 1 : 0);
     LOGI("alarm sound -> %s\r\n", enabled ? "enabled" : "disabled");
     if (!enabled) {
         (void)prompt_tone_stop();

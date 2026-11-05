@@ -12,6 +12,7 @@
 #include "audio_stream_hub.h"
 #include "bk_video_recorder_ctlr.h"
 #include "h264_stream_hub.h"
+#include "pt_settings.h"
 #include "pt_sd_storage_service.h"
 #include "pt_state_machine.h"
 #include "pt_state_types.h"
@@ -26,7 +27,7 @@
 #define PT_RECORD_SEGMENT_MS           (600U * 1000U)
 #define PT_RECORD_RTC_RETRY_MS         10000U
 #define PT_RECORD_MIN_VALID_UTC        1704067200LL
-/* 距零点不足该值时不再新开段，避免产生跨天的极短片段。 */
+/* Do not open a new segment when less than this value remains until midnight, avoiding extremely short segments that cross days. */
 #define PT_RECORD_MIN_SEG_MS           2000U
 #define PT_RECORD_DAY_MS               (86400ULL * 1000ULL)
 
@@ -45,11 +46,11 @@ typedef struct {
     uint64_t motion_start_aon_ms;
     uint64_t record_start_aon_ms;
     uint64_t utc_start;
-    /* 严格不跨天：本段所属本地日的 aon 区间 [day_start, day_end)。 */
+    /* Strictly no day crossing: the aon window [day_start, day_end) of the local day this segment belongs to. */
     uint32_t utc_day;
     uint64_t day_start_aon_ms;
     uint64_t day_end_aon_ms;
-    /* 实际写入的首/末帧（用于回填索引 utc 与内容时长）。 */
+    /* First/last frame actually written (used to back-fill the index utc and the content duration). */
     bool first_frame_written;
     uint64_t first_frame_aon_ms;
     uint64_t last_frame_aon_ms;
@@ -144,7 +145,7 @@ static void pt_record_start_rtc_timer_locked(void)
     }
 }
 
-/* 距本段所属本地日结束（下一个零点）的毫秒数，基于段启动时抓取的 RTC。 */
+/* Milliseconds until the end of the local day this segment belongs to (the next midnight), based on the RTC sampled at segment start. */
 static uint32_t pt_record_ms_to_midnight_locked(void)
 {
     uint64_t in_day_ms = (s_record.utc_start % 86400ULL) * 1000ULL;
@@ -155,7 +156,7 @@ static uint32_t pt_record_ms_to_midnight_locked(void)
     return (uint32_t)(PT_RECORD_DAY_MS - in_day_ms);
 }
 
-/* 段定时器同时承担零点切段：取常规段长与距零点时间的较小者。 */
+/* The segment timer also handles the midnight split: take the smaller of the regular segment length and the time to midnight. */
 static uint32_t pt_record_segment_delay_locked(void)
 {
     uint32_t to_midnight = pt_record_ms_to_midnight_locked();
@@ -200,9 +201,10 @@ static int pt_record_get_frame_cb(void *user_data,
     ret = h264_stream_hub_reader_acquire(
         s_record.reader, &s_record.acquired, 50U);
     if (ret == H264_STREAM_HUB_ERR_OVERRUN) {
-        /* 慢消费者可能挤占 Hub 容量，使本 Reader 出现序号空洞。这不代表
-         * 录制源失效：重新对齐到最近 IDR 并在同一段内继续，而不是终止
-         * 并丢弃整段录像（最坏只丢失空洞期间的若干帧）。 */
+        /* A slow consumer may exhaust the Hub capacity and leave sequence holes for this
+         * Reader. This does not mean the recording source has failed: realign to the
+         * latest IDR and continue within the same segment instead of terminating and
+         * discarding the whole recording (at worst only a few frames in the hole are lost). */
         static uint64_t last_log_ms;
         uint64_t now_ms = bk_aon_rtc_get_ms();
 
@@ -218,15 +220,17 @@ static int pt_record_get_frame_cb(void *user_data,
     }
 
     aon_ms = s_record.acquired.aon_timestamp_ms;
-    /* 严格不跨天：本段所属本地日区间之外的帧一律丢弃。事件 pre-roll 在
-     * 零点附近 seek 到零点前 IDR 时也在此滤掉，等零点后首个 IDR，最坏只
-     * 留 ≤1 GOP 空档。丢弃前必须 release，否则 Hub 槽位泄漏。 */
+    /* Strictly no day crossing: any frame outside the local day window of this segment
+     * is dropped. Event pre-roll that seeks to an IDR before midnight when close to the
+     * boundary is filtered out here as well, waiting for the first IDR after midnight,
+     * leaving a gap of at most one GOP. The frame must be released before dropping,
+     * otherwise Hub slots leak. */
     if (aon_ms < s_record.day_start_aon_ms ||
         aon_ms >= s_record.day_end_aon_ms) {
         h264_stream_hub_reader_release(s_record.reader, &s_record.acquired);
         return -1;
     }
-    /* 每段必须从 IDR 开始写入。 */
+    /* Every segment must start writing from an IDR. */
     if (!s_record.first_frame_written && !s_record.acquired.is_idr) {
         h264_stream_hub_reader_release(s_record.reader, &s_record.acquired);
         return -1;
@@ -236,7 +240,7 @@ static int pt_record_get_frame_cb(void *user_data,
     frame_data->length = s_record.acquired.length;
     frame_data->frame_buffer = &s_record.acquired;
     frame_data->is_key_frame = s_record.acquired.is_idr ? 1U : 0U;
-    /* 音轨对齐到实际写入的首帧，pre-roll 场景下自动跟随前移。 */
+    /* The audio track is aligned to the first frame actually written; with pre-roll it automatically shifts forward accordingly. */
     if (!s_record.first_frame_written) {
         s_record.first_frame_written = true;
         s_record.first_frame_aon_ms = aon_ms;
@@ -348,9 +352,10 @@ static void pt_record_close_readers_locked(void)
 }
 
 /*
- * 索引口径：utc 回填到实际写入首帧的墙钟秒（事件 pre-roll 会前移），
- * duration 取首帧到末帧的内容时长；没有写入任何帧时退回段启动时间与
- * 实际耗时。
+ * Index convention: utc is back-filled with the wall-clock second of the first
+ * frame actually written (event pre-roll moves it earlier), and duration is the
+ * content duration from the first frame to the last frame; if no frame was written
+ * at all, fall back to the segment start time and the actual elapsed time.
  */
 static void pt_record_index_span_locked(uint64_t *utc_index,
                                         uint32_t *duration_ms)
@@ -411,7 +416,7 @@ static bk_err_t pt_record_stop_locked(bool finalize)
     return ret;
 }
 
-/* 由段启动时的 RTC 与 aon 推算本段所属本地日的 aon 区间。 */
+/* Derive the aon window of the local day this segment belongs to from the RTC and aon values sampled at segment start. */
 static void pt_record_setup_day_window_locked(void)
 {
     uint64_t in_day_ms = (s_record.utc_start % 86400ULL) * 1000ULL;
@@ -420,7 +425,7 @@ static void pt_record_setup_day_window_locked(void)
 
     s_record.utc_day = (uint32_t)(s_record.utc_start / 86400ULL);
     s_record.day_start_aon_ms = (day_start > 0) ? (uint64_t)day_start : 0ULL;
-    /* 日界用未钳制的 day_start 推算，开机不足一天时也不会把下一天帧算进来。 */
+    /* The day boundary is derived from the unclamped day_start, so frames of the next day are never counted in even when uptime is less than one day. */
     s_record.day_end_aon_ms =
         (uint64_t)(day_start + (int64_t)PT_RECORD_DAY_MS);
 }
@@ -439,8 +444,8 @@ static bk_err_t pt_record_start_locked(void)
     if (ret != BK_OK) {
         return ret;
     }
-    /* 先采样 aon 再读 RTC：推算出的日界只会偏早，绝不会把零点之后的帧
-     * 算进前一天。 */
+    /* Sample aon before reading the RTC: the derived day boundary can only be earlier,
+     * and frames after midnight are never counted into the previous day. */
     s_record.record_start_aon_ms = bk_aon_rtc_get_ms();
     ret = pt_sd_storage_make_record_path(
         file_mode,
@@ -450,8 +455,9 @@ static bk_err_t pt_record_start_locked(void)
     if (ret != BK_OK) {
         return ret;
     }
-    /* 距零点不足 2s 不新开段：推迟到过零点后再起，避免产生跨天的极短
-     * 片段（也会让文件名落在旧日期目录里）。 */
+    /* Do not open a new segment when less than 2s remains until midnight: defer the start
+     * until after midnight to avoid extremely short segments crossing days (which would
+     * also place the file name in the previous date directory). */
     to_midnight_ms = pt_record_ms_to_midnight_locked();
     if (to_midnight_ms < PT_RECORD_MIN_SEG_MS) {
         LOGI("defer segment start: %ums to midnight\n",
@@ -478,7 +484,7 @@ static bk_err_t pt_record_start_locked(void)
         seek_time = s_record.motion_start_aon_ms > PT_RECORD_PRE_ROLL_MS ?
                         s_record.motion_start_aon_ms -
                             PT_RECORD_PRE_ROLL_MS : 0U;
-        /* pre-roll 钳到本日零点，绝不回读前一天内容。 */
+        /* Clamp pre-roll to this day's midnight so content from the previous day is never read back. */
         if (seek_time < s_record.day_start_aon_ms) {
             seek_time = s_record.day_start_aon_ms;
         }
@@ -541,7 +547,10 @@ bk_err_t pt_record_service_init(void)
         return BK_OK;
     }
     os_memset(&s_record, 0, sizeof(s_record));
-    s_record.mode = IPC_RECORD_MODE_EVENT;
+    /* Record mode is restored from the persisted config; first boot defaults to event */
+    s_record.mode = pt_settings_get_u8(PT_SLOT_RECORD_MODE)
+                        ? IPC_RECORD_MODE_CONTINUOUS
+                        : IPC_RECORD_MODE_EVENT;
     ret = rtos_init_mutex(&s_record.lock);
     if (ret != BK_OK) {
         return ret;
@@ -672,8 +681,9 @@ bk_err_t pt_record_service_reevaluate(void)
          s_record.motion_active);
     restart = s_record.recording &&
               (s_record.segment_due || s_record.mode_changed);
-    /* 校时兜底：本地日已前进时立即切段，保证严格不跨天。只向前切，
-     * 回拨不触发，避免反复重启。 */
+    /* Time-sync fallback: split the segment immediately once the local day has advanced,
+     * guaranteeing strict no day crossing. Only forward movement triggers it; a clock
+     * rollback does not, avoiding repeated restarts. */
     if (s_record.recording) {
         struct timeval tv = {0};
 
@@ -743,6 +753,10 @@ ipc_device_ctrl_status_t pt_record_service_set_mode(
     }
     *final_mode = s_record.mode;
     (void)rtos_unlock_mutex(&s_record.lock);
+    /* Persist only on an actual change; pt_settings_set_u8 does not mark the
+     * slot dirty when the value is unchanged */
+    (void)pt_settings_set_u8(PT_SLOT_RECORD_MODE,
+                             (mode == IPC_RECORD_MODE_CONTINUOUS) ? 1 : 0);
     pt_record_post_reevaluate();
     return status;
 }

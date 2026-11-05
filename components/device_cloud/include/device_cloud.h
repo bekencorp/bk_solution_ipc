@@ -16,6 +16,12 @@ bk_err_t device_cloud_deinit(void);
 bk_err_t device_cloud_register_event_cb(device_cloud_event_cb_t cb,
                                         void *user_data);
 
+/* Register the capability fragment callback: the fragment is appended to the
+ * lanPreviewReady reply when state=ready. May be called before
+ * device_cloud_init(); it only stores the pointer. */
+bk_err_t device_cloud_register_capabilities_cb(
+    device_cloud_capabilities_cb_t cb);
+
 bk_err_t device_cloud_set_provision_config(
     const device_cloud_provision_config_t *config);
 

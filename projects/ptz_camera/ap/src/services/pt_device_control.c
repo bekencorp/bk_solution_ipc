@@ -4,12 +4,14 @@
 #include <os/os.h>
 
 #include "ipc_device_control.h"
+#include "pt_capabilities.h"
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
 #include "pt_motor.h"
 #include "pt_person_follow.h"
 #include "pt_playback_service.h"
 #include "pt_record_service.h"
+#include "pt_settings.h"
 
 #define TAG "pt_ctrl"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -414,9 +416,10 @@ static ipc_device_ctrl_status_t pt_device_control_set_follow(bool enabled,
         return IPC_DEVICE_CTRL_ALREADY;
     }
 
-    /* 关闭时立即停住正在执行的跟随脉冲并清零采样状态；
-     * 打开后从下一帧重新累积样本。 */
+    /* Stop the in-flight follow pulse immediately when disabled and clear the sampling
+     * state; once re-enabled, samples accumulate again from the next frame. */
     pt_person_follow_set_enabled(enabled);
+    (void)pt_settings_set_u8(PT_SLOT_FOLLOW_ENABLE, enabled ? 1 : 0);
     if (final_enabled != NULL) {
         *final_enabled = pt_person_follow_get_enabled();
     }
@@ -428,8 +431,8 @@ static ipc_device_ctrl_status_t pt_device_control_set_follow(bool enabled,
 
 static void pt_device_control_disconnected(void)
 {
-    /* 断连时自动停止回放：先置 abort 打断发送，再由
-     * 回放线程自行收尾，避免在事件线程内长时间阻塞。 */
+    /* Stop playback automatically on disconnect: raise abort first to interrupt
+     * sending, then let the playback thread clean up, so the event thread never blocks. */
     pt_playback_service_stop();
     if (!s_control.initialized ||
         rtos_lock_mutex(&s_control.lock) != BK_OK) {
@@ -501,6 +504,12 @@ bk_err_t pt_device_control_init(void)
         (void)rtos_deinit_mutex(&s_control.lock);
         return ret;
     }
+    /* Capability table registration failure is only logged and does not block startup;
+     * if the callback is unregistered, lanPreviewReady sends only the original fields. */
+    (void)pt_capabilities_register();
+    /* Follow switch is restored from the persisted config (default off); the other
+     * switches are restored by their own services during init */
+    pt_person_follow_set_enabled(pt_settings_get_u8(PT_SLOT_FOLLOW_ENABLE) != 0);
     LOGI("device control ready; SMART=off alarm=off speed=fixed\r\n");
     return BK_OK;
 }

@@ -17,6 +17,7 @@
 #include "pt_monitor_service.h"
 #include "pt_qr_provision_service.h"
 #include "pt_record_service.h"
+#include "pt_settings.h"
 #include "pt_state_types.h"
 #include "doorbell_devices.h"
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
@@ -831,6 +832,10 @@ bk_err_t pt_state_machine_init(void)
         LOGE("init queue failed: %d\r\n", ret);
         return ret;
     }
+
+    /* Load the config before cloud and hardware init, so both can already read
+     * the user settings when they start up */
+    (void)pt_settings_init();
 
     ret = device_cloud_init();
     if (ret != BK_OK) {

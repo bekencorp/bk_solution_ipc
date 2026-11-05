@@ -41,6 +41,7 @@ device_cloud_identity_ctx_t *g_cloud_identity = NULL;
 bool g_cloud_profile_cleared = false;
 static device_cloud_provision_ctx_t *s_provision = NULL;
 static device_cloud_temp_mqtt_ctx_t *s_temp_mqtt = NULL;
+static device_cloud_capabilities_cb_t s_capabilities_cb = NULL;
 
 static bk_err_t device_cloud_start_p2p_service(void);
 static bk_err_t device_cloud_start_provision(void);
@@ -860,8 +861,9 @@ static bk_err_t device_cloud_publish_bound(void)
 static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_id, const char *transport, bk_err_t result)
 {
     char topic[DEVICE_CLOUD_MQTT_TOPIC_SIZE];
-    char payload[DEVICE_CLOUD_MQTT_PAYLOAD_SIZE];
+    char *payload;
     char lan_ip_seg[NETIF_IP4_STR_LEN + 16] = { 0 };
+    const char *cap_seg = "";
     uint64_t timestamp = bk_aon_rtc_get_ms();
     bool is_p2p;
     int len;
@@ -892,10 +894,29 @@ static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_i
         return ret;
     }
 
+    /* lanPreviewReady also carries the capability bitmap and options, which do
+     * not fit in 384 B, so it uses a dedicated larger buffer */
+    payload = (char *)bk_frame_buffer_malloc(MEM_SLAB_HEAP_UNCODED,
+                                             DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE);
+    if (payload == NULL) {
+        LOGE("alloc preview ready payload failed\r\n");
+        return BK_ERR_NO_MEM;
+    }
+
+    /* Only state=ready carries the capability fields; the error reply keeps its
+     * original format */
+    if (result == BK_OK && s_capabilities_cb != NULL) {
+        const char *seg = s_capabilities_cb();
+
+        if (seg != NULL && seg[0] == ',') {
+            cap_seg = seg;
+        }
+    }
+
     if (is_p2p && result == BK_OK) {
         len = os_snprintf(
             payload,
-            sizeof(payload),
+            DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE,
             "{\"method\":\"%s\",\"params\":{\"msgId\":\"media-ready\",\"preview_session_id\":\"%s\",\"transport\":\"p2p\",\"did\":\"%s\",\"state\":\"ready\",\"timestamp\":%llu}}",
             DEVICE_CLOUD_MEDIA_PREVIEW_READY_METHOD,
             preview_session_id,
@@ -904,7 +925,7 @@ static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_i
     } else if (is_p2p) {
         len = os_snprintf(
             payload,
-            sizeof(payload),
+            DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE,
             "{\"method\":\"%s\",\"params\":{\"msgId\":\"media-ready\",\"preview_session_id\":\"%s\",\"transport\":\"p2p\",\"did\":\"%s\",\"state\":\"error\",\"error_code\":%d,\"timestamp\":%llu}}",
             DEVICE_CLOUD_MEDIA_PREVIEW_READY_METHOD,
             preview_session_id,
@@ -914,7 +935,7 @@ static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_i
     } else if (result == BK_OK) {
         len = os_snprintf(
             payload,
-            sizeof(payload),
+            DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE,
             "{\"method\":\"%s\",\"params\":{\"msgId\":\"media-ready\",\"preview_session_id\":\"%s\",\"transport\":\"%s\",\"state\":\"ready\"%s,\"broadcast_port\":%u,\"timestamp\":%llu}}",
             DEVICE_CLOUD_MEDIA_PREVIEW_READY_METHOD,
             preview_session_id,
@@ -925,7 +946,7 @@ static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_i
     } else {
         len = os_snprintf(
             payload,
-            sizeof(payload),
+            DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE,
             "{\"method\":\"%s\",\"params\":{\"msgId\":\"media-ready\",\"preview_session_id\":\"%s\",\"transport\":\"%s\",\"state\":\"error\",\"error_code\":%d,\"timestamp\":%llu}}",
             DEVICE_CLOUD_MEDIA_PREVIEW_READY_METHOD,
             preview_session_id,
@@ -933,17 +954,39 @@ static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_i
             result,
             (unsigned long long)timestamp);
     }
-    if (len < 0 || (size_t)len >= sizeof(payload)) {
+    if (len < 0 || (size_t)len >= DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE) {
         LOGE("build preview ready payload failed\r\n");
+        bk_frame_buffer_free(payload);
         return BK_ERR_PARAM;
     }
 
-    LOGI("publish preview ready session=%s transport=%s result=%d\r\n", preview_session_id, transport, result);
+    /* Insert the capability fragment before the trailing "}}"; if it does not
+     * fit, drop the fragment and keep the original reply */
+    if (cap_seg[0] != '\0') {
+        uint32_t base_len = (uint32_t)len;
+        uint32_t avail = DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE - (base_len - 2);
+        int add = os_snprintf(payload + base_len - 2, avail, "%s}}", cap_seg);
+
+        if (add < 0 || (size_t)add >= avail) {
+            LOGW("capabilities dropped: preview ready payload overflow\r\n");
+            payload[base_len - 2] = '}';
+            payload[base_len - 1] = '}';
+            payload[base_len] = '\0';
+            cap_seg = "";
+        } else {
+            len = (int)(base_len - 2 + (uint32_t)add);
+        }
+    }
+
+    LOGI("publish preview ready session=%s transport=%s result=%d cap=%s\r\n",
+         preview_session_id, transport, result, cap_seg[0] ? "yes" : "no");
     ret = core_mqtt_client_publish(topic, payload, (size_t)len);
     if (ret != 0) {
         LOGE("publish preview ready failed: %d\r\n", ret);
+        bk_frame_buffer_free(payload);
         return BK_FAIL;
     }
+    bk_frame_buffer_free(payload);
     return BK_OK;
 }
 
@@ -1808,6 +1851,14 @@ bk_err_t device_cloud_register_event_cb(device_cloud_event_cb_t cb,
 {
     s_device_cloud.event_cb = cb;
     s_device_cloud.event_user_data = user_data;
+    return BK_OK;
+}
+
+bk_err_t device_cloud_register_capabilities_cb(
+    device_cloud_capabilities_cb_t cb)
+{
+    /* May be called before device_cloud_init(); it only stores the pointer */
+    s_capabilities_cb = cb;
     return BK_OK;
 }
 

@@ -18,6 +18,9 @@ extern "C" {
 #define DEVICE_CLOUD_HTTP_URL_SIZE            256
 #define DEVICE_CLOUD_UPLOAD_BODY_SIZE         128
 #define DEVICE_CLOUD_MQTT_PAYLOAD_SIZE        384
+/* lanPreviewReady carries an extra capability bitmap and options, so it has its
+ * own larger buffer; the other MQTT events keep DEVICE_CLOUD_MQTT_PAYLOAD_SIZE */
+#define DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE 1024
 #define DEVICE_CLOUD_PROVISION_PAYLOAD_SIZE   512
 #define DEVICE_CLOUD_PRODUCT_ID               "ipc"
 #define DEVICE_CLOUD_MOTION_METHOD            "ipc.alarm.motionDetected"
@@ -129,8 +132,9 @@ typedef struct {
 extern device_cloud_ctx_t s_device_cloud;
 extern device_cloud_mqtt_ctx_t g_cloud_mqtt;
 extern device_cloud_identity_ctx_t *g_cloud_identity;
-/* 长按复位清空注册信息后置位，用于阻断云端流程把已清除的配置重新写回 flash，
- * 新一次配网写入 Wi-Fi 配置时自动复位 */
+/* Set once a long-press reset has cleared the registration data, to stop cloud
+ * flows from writing the cleared config back to flash. It is cleared
+ * automatically when a new provisioning writes the Wi-Fi config */
 extern bool g_cloud_profile_cleared;
 
 void device_cloud_emit_event(device_cloud_event_t event, bk_err_t result);

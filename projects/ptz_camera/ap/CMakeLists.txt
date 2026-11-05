@@ -11,6 +11,8 @@ set(srcs
     ap_cli.c
     src/services/pt_state_machine.c
     src/services/pt_device_control.c
+    src/services/pt_capabilities.c
+    src/services/pt_settings.c
     src/services/pt_hardware_service.c
     src/services/pt_light_service.c
     src/services/pt_monitor_service.c
@@ -41,6 +43,7 @@ set(priv_req
     bk_peripheral
     bk_cli
     device_cloud
+    easy_flash
     prompt_tone
     bk_vfs
     bk_video_recorder

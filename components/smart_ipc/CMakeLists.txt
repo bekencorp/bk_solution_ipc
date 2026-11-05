@@ -14,6 +14,7 @@ elseif (CONFIG_INTEGRATION_DOORBELL)
 		src/doorbell_devices.c
 		src/doorbell_cmd.c
 		src/doorbell_jsonrpc.c
+		src/doorbell_capabilities.c
 		src/doorbell_rpc_core.c
 		src/doorbell_rpc_preview.c
 		src/doorbell_rpc_media.c

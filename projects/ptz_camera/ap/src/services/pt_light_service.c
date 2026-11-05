@@ -15,6 +15,7 @@
 #include <os/os.h>
 
 #include "app_camera.h"
+#include "pt_settings.h"
 
 #define TAG "pt_light"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -430,6 +431,9 @@ bk_err_t pt_light_service_init(void)
     os_memset(&s_light, 0, sizeof(s_light));
     s_light.ircut_night = -1;
     s_light.applied_mode = PT_LIGHT_MODE_UNKNOWN;
+    /* Smart white-light switch is restored from the persisted config, default off;
+     * the runtime state still starts from day mode */
+    s_smart_enabled = pt_settings_get_u8(PT_SLOT_SMART_LIGHT) != 0;
 
     ret = rtos_init_mutex(&s_light.lock);
     if (ret != BK_OK) {
@@ -617,6 +621,7 @@ bk_err_t pt_light_service_set_smart_enabled(bool enabled)
     mode = s_light.applied_mode;
     motion_active = s_light.motion_active;
     (void)rtos_unlock_mutex(&s_light.lock);
+    (void)pt_settings_set_u8(PT_SLOT_SMART_LIGHT, enabled ? 1 : 0);
 
     LOGI("SMART -> %s\r\n", enabled ? "enabled" : "disabled");
     if (!enabled && mode == PT_LIGHT_MODE_SMART_WHITE) {
