@@ -133,6 +133,7 @@ extern void *encoder_buffer_request(uint32_t buffer_len, void *args);
 #define PTZ_FRAME_KICK_STALL_FRAMES 10
 
 static bk_h264_encode_ctlr_handle_t s_frame_enc = NULL;
+static volatile uint8_t s_frame_enc_ready = 0;
 static uint8_t s_dnr_line_started = 0;
 static uint32_t s_frame_width = 0;
 static uint32_t s_frame_height = 0;
@@ -181,7 +182,7 @@ static void pt_3dnr_encode_kick(uint8_t *frame, uint32_t length,
 	(void)sequence;
 	(void)user_data;
 
-	if (s_frame_enc == NULL) {
+	if (s_frame_enc == NULL || !s_frame_enc_ready) {
 		pt_frame_dnr_line_release();
 		return;
 	}
@@ -477,8 +478,7 @@ int pt_camera_frame_codec_bond_start(void)
 	uint32_t debug_interval = 2000;
 	bk_h264_encode_ioctl(s_frame_enc, BK_H264_ENCODE_IOCTL_DEBUG_START, &debug_interval);
 
-	/* Only now can the assembler's motion gate and I-frame guard see the
-	 * encoder they are meant to track. */
+	s_frame_enc_ready = 1;
 	pt_frame_dnr_line_encoder_set(s_frame_enc);
 
 #if CONFIG_VIDEO_OSD
@@ -508,6 +508,9 @@ int pt_camera_frame_codec_bond_stop(void)
 	/* OSD and its NTP retry hold s_frame_enc; they must go before the encoder. */
 	doorbell_video_osd_stop();
 #endif
+
+	/* Stop accepting kicks before the encoder (and its semaphores) goes away. */
+	s_frame_enc_ready = 0;
 
 	/* Disarm the ISRs before the encoder goes away: the line ISR dereferences
 	 * the encoder handle for the I-frame guard. */
