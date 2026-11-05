@@ -19,7 +19,6 @@ set(srcs
     src/services/pt_record_service.c
     src/services/pt_playback_service.c
     src/modules/pt_motor.c
-    src/modules/pt_person_detect.cc
     src/modules/pt_person_follow.c
 )
 

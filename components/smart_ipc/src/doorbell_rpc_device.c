@@ -20,7 +20,7 @@ static const ipc_device_control_ops_t *db_rpc_ops(void)
     return ipc_device_control_get_ops();
 }
 
-/* ---- boolean switches: human detection / smart light / alarm sound ---- */
+/* ---- boolean switches: smart light / alarm sound ---- */
 
 typedef ipc_device_ctrl_status_t (*db_rpc_get_bool_fn)(bool *enabled);
 typedef ipc_device_ctrl_status_t (*db_rpc_set_bool_fn)(bool enabled, bool *final_enabled);
@@ -76,18 +76,6 @@ static bk_err_t db_rpc_set_bool(cJSON *params, cJSON *id, db_rpc_set_bool_fn fn)
     return db_rpc_send_bool(id, status, final_enabled);
 }
 
-bk_err_t doorbell_rpc_sensor_get_human_detection(cJSON *params, cJSON *id)
-{
-    const ipc_device_control_ops_t *ops = db_rpc_ops();
-    return db_rpc_get_bool(params, id, ops ? ops->get_human_detection : NULL);
-}
-
-bk_err_t doorbell_rpc_sensor_set_human_detection(cJSON *params, cJSON *id)
-{
-    const ipc_device_control_ops_t *ops = db_rpc_ops();
-    return db_rpc_set_bool(params, id, ops ? ops->set_human_detection : NULL);
-}
-
 bk_err_t doorbell_rpc_sensor_get_smart_light(cJSON *params, cJSON *id)
 {
     const ipc_device_control_ops_t *ops = db_rpc_ops();
@@ -110,23 +98,6 @@ bk_err_t doorbell_rpc_sensor_set_alarm_sound(cJSON *params, cJSON *id)
 {
     const ipc_device_control_ops_t *ops = db_rpc_ops();
     return db_rpc_set_bool(params, id, ops ? ops->set_alarm_sound : NULL);
-}
-
-/* ---- 3dnr (doorbell.image.*) ----
- * Session-level pipeline selection: only the RAM flag is written, the new
- * pipeline is built at the next camera turn-on (a live preview keeps the one it
- * was started with). RAM-only, resets to disabled on reboot. */
-
-bk_err_t doorbell_rpc_image_get_3dnr(cJSON *params, cJSON *id)
-{
-    const ipc_device_control_ops_t *ops = db_rpc_ops();
-    return db_rpc_get_bool(params, id, ops ? ops->get_3dnr : NULL);
-}
-
-bk_err_t doorbell_rpc_image_set_3dnr(cJSON *params, cJSON *id)
-{
-    const ipc_device_control_ops_t *ops = db_rpc_ops();
-    return db_rpc_set_bool(params, id, ops ? ops->set_3dnr : NULL);
 }
 
 /* ---- ptz ---- */
@@ -201,4 +172,17 @@ bk_err_t doorbell_rpc_ptz_home(cJSON *params, cJSON *id)
         status = ops->ptz_home();
     }
     return doorbell_rpc_send_ctrl_status(id, status, NULL);
+}
+
+/* doorbell.ptz.getFollow / setFollow : master switch for auto-follow */
+bk_err_t doorbell_rpc_ptz_get_follow(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = db_rpc_ops();
+    return db_rpc_get_bool(params, id, ops ? ops->get_follow : NULL);
+}
+
+bk_err_t doorbell_rpc_ptz_set_follow(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = db_rpc_ops();
+    return db_rpc_set_bool(params, id, ops ? ops->set_follow : NULL);
 }

@@ -53,6 +53,7 @@
 #include "mds_img_manager.h"
 #include "pt_frame_dnr_line.h"
 #include "pt_3dnr_bringup.h"
+#include "device_cloud.h"
 #if CONFIG_VIDEO_OSD
 #include <driver/aon_rtc.h>
 #include "video_osd.h"
@@ -78,8 +79,9 @@
  *
  * The flag is read once per camera turn-on and latched for the whole session
  * (see doorbell_devices.c s_session_3dnr), so changing it during a live
- * preview takes effect at the next session. Like the other APK settings
- * (human detection, smart light) it is not persisted across reboot.
+ * preview takes effect at the next session. Its value comes from the
+ * registration config persisted in env (see pt_3dnr_load_from_env), which is
+ * reloaded before every camera session.
  */
 static bool s_3dnr_mode_enabled = false;
 
@@ -93,6 +95,18 @@ void pt_3dnr_mode_set(bool enabled)
     s_3dnr_mode_enabled = enabled;
     LOGI("3DNR mode %s (effective at next camera session)\r\n",
          enabled ? "enabled" : "disabled");
+}
+
+void pt_3dnr_load_from_env(void)
+{
+    int enabled = 0;
+
+    if (device_cloud_get_video_3dnr(&enabled) != BK_OK) {
+        LOGW("no persisted 3dnr setting, fallback to stock\r\n");
+        enabled = 0;
+    }
+
+    pt_3dnr_mode_set(enabled != 0);
 }
 
 /*

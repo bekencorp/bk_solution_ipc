@@ -3,8 +3,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "pt_person_detect.h"
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -13,10 +11,13 @@ extern "C" {
  * (manual takes priority, existing semantics kept) */
 void pt_person_follow_set_manual_override(bool enabled);
 
-/* Mode B (person follow): driven by NPU detection result, box[0] center */
-void pt_person_follow_update(const pt_person_detect_result_t *result);
+/* Global auto-follow switch. RAM-only, defaults to false. Disabling
+ * stops the motor and clears the sampling state so no further follow
+ * pulse is issued. */
+void pt_person_follow_set_enabled(bool enabled);
+bool pt_person_follow_get_enabled(void);
 
-/* Mode A (motion follow): driven by the frame-diff centroid.
+/* Motion follow: driven by the frame-diff centroid.
  * Coordinates are Q7 (0..512, screen center 256), x rightward,
  * y downward; valid=false means no valid motion target this frame. */
 void pt_person_follow_update_motion(uint32_t centroid_x_q7,

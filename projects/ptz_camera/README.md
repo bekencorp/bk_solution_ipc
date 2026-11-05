@@ -4,7 +4,7 @@
 
 ## 1. Overview
 
-`ptz_camera` is an example project for a BK7259 pan-tilt network camera. It integrates a MIPI camera, dual-axis stepper motors, BLE/QR-code provisioning, device-cloud connectivity, motion detection, person detection and tracking, automatic day/night switching, IR/white-light control, remote device control, and an optional runtime-selectable 3DNR (temporal noise reduction) video path.
+`ptz_camera` is an example project for a BK7259 pan-tilt network camera. It integrates a MIPI camera, dual-axis stepper motors, BLE/QR-code provisioning, device-cloud connectivity, motion detection and tracking, automatic day/night switching, IR/white-light control, remote device control, and an optional runtime-selectable 3DNR (temporal noise reduction) video path.
 
 The project uses the BK7259 AP/CP dual-core architecture. The AP runs the camera, AI, PTZ, and network services, while the CP provides basic control services. The default configuration uses Always-on mode and does not enter the AP-powerdown keepalive flow.
 
@@ -20,9 +20,7 @@ This document covers only features that are currently integrated and observable 
 - **Working camera profile**: uses `1920×1080 NV12 Flexa` on ISP MP and `320×180 NV12` on ISP SP;
 - **3DNR (optional)**: line-interrupt temporal denoising on the MP video path, selected per camera session through the client App or the UART CLI (default off);
 - **Motion detection**: compares SP grayscale frames, encodes a `320×180 JPEG` when motion is detected, and uploads it to the device cloud;
-- **Person detection**: runs TFLite Micro person detection on `320×180` grayscale input;
-- **Automatic tracking**: drives the pan/tilt motors according to the detected person bounding box;
-- **OSD bounding boxes**: maps person-detection boxes to 1920×1080 video coordinates;
+- **Automatic tracking**: drives the pan/tilt motors according to the motion centroid;
 - **Manual PTZ control**: supports up, down, left, right, stop, and home;
 - **Automatic day/night switching**: switches between daytime color and nighttime IR modes according to ISP luminance;
 - **Smart illumination**: switches to white light when motion is detected at night and returns to IR mode after motion clears;
@@ -125,9 +123,9 @@ After recognizing a valid QR code, the serial log reports `QR provision config p
 After entering `WORKING`, the camera enables both channels:
 
 - MP: 1920×1080 NV12 with Flexa enabled;
-- SP: 320×180 NV12 for motion and person detection.
+- SP: 320×180 NV12 for motion detection.
 
-When person detection is disabled, the monitor task performs grayscale frame-difference motion detection:
+The monitor task performs grayscale frame-difference motion detection:
 
 1. Read the Y plane from an SP frame.
 2. Call `motion_detect_compare_gray()`.
@@ -136,19 +134,18 @@ When person detection is disabled, the monitor task performs grayscale frame-dif
 5. Clear the alarm state after no further motion is detected for eight seconds.
 6. Play the alarm tone after a successful upload when alarm sound is enabled.
 
-When person detection is enabled, the monitor task runs person detection and automatic tracking instead, and pauses ordinary frame-difference motion alarms.
+The same comparison also produces the motion centroid used by automatic tracking.
 
-### 3.3 Person Detection and Automatic Tracking
+### 3.3 Automatic Motion Tracking
 
-Person-detection results contain bounding boxes, confidence scores, and frame IDs. Automatic tracking uses the center of the first detected box to control the PTZ:
+Automatic tracking uses the frame-difference centroid, expressed in Q7 coordinates (0–512, center 256), to drive the PTZ:
 
-- Targets with confidence below 0.60 are not tracked;
-- The motors stop when the target enters the center stop area;
-- Horizontal, vertical, or diagonal motion is selected when the target moves away from the center;
-- Position smoothing and jump confirmation reduce motor jitter;
-- The minimum interval between control commands is 200 ms.
+- The motors stop while the target stays inside the center dead zone;
+- Horizontal, vertical, or diagonal motion is selected when the target leaves the dead zone;
+- A five-sample window, trend consistency check, and median filtering reduce motor jitter;
+- The minimum interval between motor pulses is 600 ms.
 
-Manual PTZ commands pause automatic tracking. If person detection remains enabled, automatic tracking resumes ten seconds after manual control ends.
+The follow switch (`doorbell.ptz.setFollow`) defaults to off. Manual PTZ commands pause automatic tracking; tracking resumes ten seconds after manual control ends.
 
 ### 3.4 Day/Night Mode and Illumination
 
@@ -167,7 +164,7 @@ The MP video path has an optional 3DNR (temporal noise reduction) pipeline. It i
 | Layer | Switch | Effect |
 | --- | --- | --- |
 | Compile time | `CONFIG_PTZ_CAMERA_3DNR_SUPPORT` (default `y`) | Links the 3DNR framework in `ap/src/3dnr/` |
-| Session level | RAM mode flag, set from the client (`doorbell.image.set3dnr`) or the CLI (`pt_dnr mode on/off`) | Selects the pipeline for the whole camera session; read once at camera turn-on |
+| Session level | RAM mode flag, set from the CLI (`pt_dnr mode on/off`) | Selects the pipeline for the whole camera session; read once at camera turn-on |
 | Intra-pipeline | `pt_dnr auto\|on\|off` | Enables or disables blending inside the running 3DNR pipeline |
 
 The mode flag defaults to **off** (stock path), is RAM-only, and resets on reboot. Set it before the camera session starts; changing it while video is running takes effect at the next session.
@@ -194,8 +191,7 @@ In AUTO mode the blend weight comes from a 15-leaf decision tree indexed by ISO 
 Additional behavior of the 3DNR pipeline:
 
 - The ISP MI interrupt priority is raised from 6 to 5 while 3DNR runs and restored on stop;
-- The I-frame guard abandons the frame being assembled while an I-frame encodes, avoiding tearing; it is always active;
-- When 3DNR is on, NPU person-detection memory is allocated from PSRAM1 instead of PSRAM0, avoiding bus contention with the line pipeline.
+- The I-frame guard abandons the frame being assembled while an I-frame encodes, avoiding tearing; it is always active.
 
 UART CLI for verification:
 
@@ -216,17 +212,17 @@ The three drop counters in `pt_dnr status` have different meanings: `drop_busy` 
 
 The project receives client commands through the `smart_ipc` device-control interface and supports:
 
-- Querying and enabling/disabling person detection;
 - Querying and enabling/disabling smart illumination;
 - Querying and enabling/disabling alarm sound;
 - Querying and enabling/disabling 3DNR (see Section 3.5);
+- Querying and enabling/disabling automatic motion tracking;
 - Moving the PTZ up, down, left, or right;
 - Stopping the PTZ;
 - Returning the PTZ to the default center position.
 
 The motor speed is currently fixed by the firmware. The `speed` field in a client command is logged but does not change the actual stepping speed. Directional movement stops when it reaches a software limit or the requested duration expires.
 
-3DNR is queried and set through the JSON-RPC methods `doorbell.image.get3dnr` / `doorbell.image.set3dnr`. The setting is RAM-only (resets on reboot) and takes effect at the next camera session.
+3DNR is controlled from the CLI with `pt_dnr mode on|off`. The setting is RAM-only (resets on reboot) and takes effect at the next camera session. There is currently no JSON-RPC method for it.
 
 ## 5. Hardware Configuration
 
@@ -330,7 +326,7 @@ Useful log tags include:
 - `pt_hw`: motor self-test, camera, and reset key;
 - `device_cloud`, `db-bd`: BLE provisioning data and device-cloud flow;
 - `pt_qr`: QR-code scanning and configuration parsing;
-- `pt_monitor`: motion detection, JPEG upload, and person detection;
+- `pt_monitor`: motion detection and JPEG upload;
 - `pt_motor`: motor initialization and speed mode;
 - `pt_light`: luminance, day/night mode, IR-CUT, and illumination state;
 - `pt_ctrl`: client device-control commands;
@@ -346,7 +342,6 @@ projects/ptz_camera
 │   ├── include/
 │   │   ├── pt_state_types.h
 │   │   ├── pt_motor.h
-│   │   ├── pt_person_detect.h
 │   │   └── ...
 │   ├── src/
 │   │   ├── 3dnr/
@@ -362,7 +357,6 @@ projects/ptz_camera
 │   │   │   └── pt_device_control.c
 │   │   └── modules/
 │   │       ├── pt_motor.c
-│   │       ├── pt_person_detect.cc
 │   │       └── pt_person_follow.c
 │   └── config/bk7259_ap/
 ├── cp/
@@ -380,10 +374,6 @@ projects/ptz_camera
 Shared components are located in `../../components/`.
 
 ## 9. FAQ
-
-**Q: Why does the device stop uploading ordinary motion-detection images after person detection is enabled?**
-
-A: The monitor task switches between two modes. When person detection is enabled, it runs person detection and automatic tracking. When disabled, it runs frame-difference motion detection, JPEG alarm upload, and alarm sound.
 
 **Q: Why does automatic tracking not resume immediately after manual PTZ control?**
 

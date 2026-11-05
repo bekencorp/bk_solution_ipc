@@ -31,9 +31,6 @@ typedef enum {
 } ipc_record_mode_t;
 
 typedef struct {
-    ipc_device_ctrl_status_t (*get_human_detection)(bool *enabled);
-    ipc_device_ctrl_status_t (*set_human_detection)(bool enabled,
-                                                     bool *final_enabled);
     ipc_device_ctrl_status_t (*get_smart_light)(bool *enabled);
     ipc_device_ctrl_status_t (*set_smart_light)(bool enabled,
                                                  bool *final_enabled);
@@ -42,20 +39,22 @@ typedef struct {
                                          uint16_t duration_ms);
     ipc_device_ctrl_status_t (*ptz_stop)(void);
     ipc_device_ctrl_status_t (*ptz_home)(void);
+    /* Master switch for auto-follow. Disabling it stops the motor immediately
+     * and clears the follow state. */
+    ipc_device_ctrl_status_t (*get_follow)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_follow)(bool enabled, bool *final_enabled);
     ipc_device_ctrl_status_t (*get_alarm_sound)(bool *enabled);
     ipc_device_ctrl_status_t (*set_alarm_sound)(bool enabled,
                                                  bool *final_enabled);
-    /* Session-level 3DNR pipeline selection. set_3dnr only updates the RAM
-     * flag; the new pipeline is built at the next camera turn-on. */
-    ipc_device_ctrl_status_t (*get_3dnr)(bool *enabled);
-    ipc_device_ctrl_status_t (*set_3dnr)(bool enabled, bool *final_enabled);
-    /* 录像模式（doorbell.record.getMode / setMode 走这里）。 */
+    /* Record mode (handled by doorbell.record.getMode / setMode). */
     ipc_device_ctrl_status_t (*get_record_mode)(ipc_record_mode_t *mode);
     ipc_device_ctrl_status_t (*set_record_mode)(ipc_record_mode_t mode,
                                                 ipc_record_mode_t *final_mode);
     void (*cmd_disconnected)(void);
-    /* 回放：每条命令一个入口。params/id 为 JSON-RPC 请求中的 cJSON 句柄
-     * （见 doorbell_jsonrpc.h），应答与事件上报（含变长列表）由实现方负责。 */
+    /* Playback: one entry per command. params/id are the cJSON handles of the
+     * JSON-RPC request (see doorbell_jsonrpc.h); the implementation is
+     * responsible for responses and event notifications (including
+     * variable-length lists). */
     void (*playback_query_days)(void *params, void *id);
     void (*playback_query_range)(void *params, void *id);
     void (*playback_start)(void *params, void *id);
@@ -64,7 +63,8 @@ typedef struct {
     void (*playback_resume)(void *params, void *id);
     void (*playback_stop)(void *params, void *id);
     void (*playback_get_status)(void *params, void *id);
-    /* 回放会话是否活跃（供 doorbell.preview.start 做直播互斥判定）。 */
+    /* Whether a playback session is active (used by doorbell.preview.start for
+     * live-stream mutual exclusion). */
     bool (*playback_active)(void);
 } ipc_device_control_ops_t;
 

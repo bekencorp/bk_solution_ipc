@@ -8,9 +8,6 @@
 #include "pt_monitor_service.h"
 #include "pt_motor.h"
 #include "pt_person_follow.h"
-#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
-#include "pt_3dnr_bringup.h"
-#endif
 #include "pt_playback_service.h"
 #include "pt_record_service.h"
 
@@ -59,36 +56,22 @@ static void pt_device_control_start_resume_locked(void);
 
 static void pt_device_control_resume_timer(void *larg, void *rarg)
 {
-    bool person_enabled = false;
-
     (void)larg;
     (void)rarg;
     if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
         return;
     }
     s_control.resume_pending = false;
-    if (!s_control.manual_ptz_active &&
-        pt_monitor_service_get_person_enabled(&person_enabled) == BK_OK &&
-        person_enabled) {
+    if (!s_control.manual_ptz_active) {
         pt_person_follow_set_manual_override(false);
         LOGI("manual PTZ cooldown expired, automatic follow resumed\r\n");
-    } else if (!s_control.manual_ptz_active) {
-        pt_person_follow_set_manual_override(false);
     }
     (void)rtos_unlock_mutex(&s_control.lock);
 }
 
 static void pt_device_control_start_resume_locked(void)
 {
-    bool person_enabled = false;
     bk_err_t ret;
-
-    if (pt_monitor_service_get_person_enabled(&person_enabled) != BK_OK ||
-        !person_enabled) {
-        s_control.resume_pending = false;
-        pt_person_follow_set_manual_override(false);
-        return;
-    }
 
     if (s_control.resume_timer_initialized) {
         ret = rtos_oneshot_reload_timer_ex(
@@ -152,38 +135,6 @@ static void pt_device_control_motor_idle(void *user_data)
     (void)rtos_unlock_mutex(&s_control.lock);
 }
 
-bk_err_t pt_device_control_set_person_enabled(bool enabled)
-{
-    bk_err_t ret = pt_monitor_service_set_person_enabled(enabled);
-
-    if (ret != BK_OK || !s_control.initialized) {
-        return ret;
-    }
-
-    if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
-        return BK_FAIL;
-    }
-    if (!enabled) {
-        if (s_control.resume_timer_initialized &&
-            rtos_is_oneshot_timer_running(&s_control.resume_timer)) {
-            (void)rtos_stop_oneshot_timer(&s_control.resume_timer);
-        }
-        s_control.resume_pending = false;
-        if (!s_control.manual_ptz_active) {
-            pt_person_follow_set_manual_override(false);
-        }
-    } else if (!s_control.manual_ptz_active && !s_control.resume_pending) {
-        pt_person_follow_set_manual_override(false);
-    }
-    (void)rtos_unlock_mutex(&s_control.lock);
-    return BK_OK;
-}
-
-bk_err_t pt_device_control_get_person_enabled(bool *enabled)
-{
-    return pt_monitor_service_get_person_enabled(enabled);
-}
-
 bk_err_t pt_device_control_set_smart_enabled(bool enabled)
 {
     return pt_light_service_set_smart_enabled(enabled);
@@ -202,39 +153,6 @@ bk_err_t pt_device_control_set_alarm_sound_enabled(bool enabled)
 bk_err_t pt_device_control_get_alarm_sound_enabled(bool *enabled)
 {
     return pt_monitor_service_get_alarm_sound_enabled(enabled);
-}
-
-static ipc_device_ctrl_status_t pt_device_control_get_person(bool *enabled)
-{
-    bk_err_t ret = pt_device_control_get_person_enabled(enabled);
-
-    LOGI("APP get human detection: ret=%d enabled=%u\r\n",
-         ret, enabled != NULL ? (unsigned int)*enabled : 0);
-    return pt_device_control_status(ret);
-}
-
-static ipc_device_ctrl_status_t pt_device_control_set_person(
-    bool enabled, bool *final_enabled)
-{
-    bool current = false;
-    bk_err_t ret;
-
-    if (pt_device_control_get_person_enabled(&current) == BK_OK &&
-        current == enabled) {
-        *final_enabled = current;
-        LOGI("APP set human detection: already %u\r\n",
-             (unsigned int)current);
-        return IPC_DEVICE_CTRL_ALREADY;
-    }
-
-    ret = pt_device_control_set_person_enabled(enabled);
-    if (ret == BK_OK) {
-        ret = pt_device_control_get_person_enabled(final_enabled);
-    }
-    LOGI("APP set human detection: request=%u ret=%d final=%u\r\n",
-         (unsigned int)enabled, ret,
-         final_enabled != NULL ? (unsigned int)*final_enabled : 0);
-    return pt_device_control_status(ret);
 }
 
 static ipc_device_ctrl_status_t pt_device_control_get_smart(bool *enabled)
@@ -473,40 +391,39 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_stop(void)
     return pt_device_control_status(ret);
 }
 
-static ipc_device_ctrl_status_t pt_device_control_get_3dnr(bool *enabled)
+static ipc_device_ctrl_status_t pt_device_control_get_follow(bool *enabled)
 {
-#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
     if (enabled == NULL) {
         return IPC_DEVICE_CTRL_INVALID_PARAM;
     }
-    *enabled = pt_3dnr_mode_enabled();
+    *enabled = pt_person_follow_get_enabled();
+    LOGI("APP get follow: enabled=%u\r\n", *enabled ? 1u : 0u);
     return IPC_DEVICE_CTRL_OK;
-#else
-    (void)enabled;
-    return IPC_DEVICE_CTRL_UNSUPPORTED;
-#endif
 }
 
-static ipc_device_ctrl_status_t pt_device_control_set_3dnr(bool enabled,
-                                                           bool *final_enabled)
+static ipc_device_ctrl_status_t pt_device_control_set_follow(bool enabled,
+                                                             bool *final_enabled)
 {
-#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
-    /* Session-level setting: only the RAM flag is touched here, so a running
-     * preview keeps the pipeline it was started with and the new pipeline is
-     * built at the next camera turn-on. Like the other APK settings this is
-     * RAM-only and resets to disabled on reboot. */
-    pt_3dnr_mode_set(enabled);
-    if (final_enabled != NULL) {
-        *final_enabled = pt_3dnr_mode_enabled();
+    bool current = pt_person_follow_get_enabled();
+
+    if (current == enabled) {
+        if (final_enabled != NULL) {
+            *final_enabled = current;
+        }
+        LOGI("APP set follow: already %u\r\n", current ? 1u : 0u);
+        return IPC_DEVICE_CTRL_ALREADY;
     }
-    LOGI("APP SET 3DNR: enabled=%d (effective at next camera session)\r\n",
-         pt_3dnr_mode_enabled() ? 1 : 0);
+
+    /* 关闭时立即停住正在执行的跟随脉冲并清零采样状态；
+     * 打开后从下一帧重新累积样本。 */
+    pt_person_follow_set_enabled(enabled);
+    if (final_enabled != NULL) {
+        *final_enabled = pt_person_follow_get_enabled();
+    }
+    LOGI("APP set follow: request=%u final=%u\r\n",
+         enabled ? 1u : 0u,
+         final_enabled != NULL ? (unsigned int)*final_enabled : 0u);
     return IPC_DEVICE_CTRL_OK;
-#else
-    (void)enabled;
-    (void)final_enabled;
-    return IPC_DEVICE_CTRL_UNSUPPORTED;
-#endif
 }
 
 static void pt_device_control_disconnected(void)
@@ -533,17 +450,15 @@ static void pt_device_control_disconnected(void)
 }
 
 static const ipc_device_control_ops_t s_ipc_control_ops = {
-    .get_human_detection = pt_device_control_get_person,
-    .set_human_detection = pt_device_control_set_person,
     .get_smart_light = pt_device_control_get_smart,
     .set_smart_light = pt_device_control_set_smart,
     .ptz_move = pt_device_control_ptz_move,
     .ptz_stop = pt_device_control_ptz_stop,
     .ptz_home = pt_device_control_ptz_home,
+    .get_follow = pt_device_control_get_follow,
+    .set_follow = pt_device_control_set_follow,
     .get_alarm_sound = pt_device_control_get_alarm_sound,
     .set_alarm_sound = pt_device_control_set_alarm_sound,
-    .get_3dnr = pt_device_control_get_3dnr,
-    .set_3dnr = pt_device_control_set_3dnr,
     .get_record_mode = pt_record_service_get_mode,
     .set_record_mode = pt_record_service_set_mode,
     .cmd_disconnected = pt_device_control_disconnected,
@@ -584,6 +499,6 @@ bk_err_t pt_device_control_init(void)
         (void)rtos_deinit_mutex(&s_control.lock);
         return ret;
     }
-    LOGI("device control ready; human=off SMART=off alarm=off speed=fixed\r\n");
+    LOGI("device control ready; SMART=off alarm=off speed=fixed\r\n");
     return BK_OK;
 }

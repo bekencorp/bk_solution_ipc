@@ -8,6 +8,7 @@
 #include <components/bk_platform.h>
 #include <components/app_time_intf.h>
 #include <components/log.h>
+#include <components/netif.h>
 #include <components/webclient.h>
 #include "cJSON.h"
 #include <driver/aon_rtc.h>
@@ -860,6 +861,7 @@ static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_i
 {
     char topic[DEVICE_CLOUD_MQTT_TOPIC_SIZE];
     char payload[DEVICE_CLOUD_MQTT_PAYLOAD_SIZE];
+    char lan_ip_seg[NETIF_IP4_STR_LEN + 16] = { 0 };
     uint64_t timestamp = bk_aon_rtc_get_ms();
     bool is_p2p;
     int len;
@@ -870,6 +872,20 @@ static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_i
         return BK_ERR_PARAM;
     }
     is_p2p = os_strcmp(transport, "p2p") == 0;
+
+    /* Read the local IP in real time for LAN preview so the App can filter SDP
+     * source addresses; omit the field when unavailable so the App falls back
+     * to its legacy behavior */
+    if (!is_p2p && result == BK_OK) {
+        netif_ip4_config_t ip4 = { 0 };
+        extern uint32_t uap_ip_is_start(void);
+        netif_if_t ifx = uap_ip_is_start() ? NETIF_IF_AP : NETIF_IF_STA;
+
+        if (bk_netif_get_ip4_config(ifx, &ip4) == BK_OK &&
+            ip4.ip[0] != '\0' && os_strcmp(ip4.ip, "0.0.0.0") != 0) {
+            os_snprintf(lan_ip_seg, sizeof(lan_ip_seg), ",\"lan_ip\":\"%s\"", ip4.ip);
+        }
+    }
 
     ret = device_cloud_build_topic(topic, sizeof(topic), "event");
     if (ret != BK_OK) {
@@ -899,10 +915,11 @@ static bk_err_t device_cloud_publish_preview_ready(const char *preview_session_i
         len = os_snprintf(
             payload,
             sizeof(payload),
-            "{\"method\":\"%s\",\"params\":{\"msgId\":\"media-ready\",\"preview_session_id\":\"%s\",\"transport\":\"%s\",\"state\":\"ready\",\"broadcast_port\":%u,\"timestamp\":%llu}}",
+            "{\"method\":\"%s\",\"params\":{\"msgId\":\"media-ready\",\"preview_session_id\":\"%s\",\"transport\":\"%s\",\"state\":\"ready\"%s,\"broadcast_port\":%u,\"timestamp\":%llu}}",
             DEVICE_CLOUD_MEDIA_PREVIEW_READY_METHOD,
             preview_session_id,
             transport,
+            lan_ip_seg,
             (unsigned int)DEVICE_CLOUD_LAN_BROADCAST_PORT,
             (unsigned long long)timestamp);
     } else {
@@ -1385,6 +1402,21 @@ static bk_err_t device_cloud_save_binding_result(cJSON *params)
         device_cloud_save_string(g_cloud_identity->p2p_key, sizeof(g_cloud_identity->p2p_key), p2p_key) != BK_OK ||
         device_cloud_save_string(g_cloud_identity->p2p_init_string, sizeof(g_cloud_identity->p2p_init_string), p2p_init_string) != BK_OK) {
         return BK_FAIL;
+    }
+
+    /* Video pipeline is delivered once at registration and persisted permanently */
+    {
+        int video_3dnr = device_cloud_get_json_int(params, "3dnr", 0);
+
+        if (video_3dnr != 0 && video_3dnr != 1) {
+            LOGW("bindingResult invalid 3dnr=%d, fallback to 0\r\n", video_3dnr);
+            video_3dnr = 0;
+        }
+        if (device_cloud_save_video_3dnr(video_3dnr) != BK_OK) {
+            LOGE("save 3dnr=%d failed\r\n", video_3dnr);
+        } else {
+            LOGI("bindingResult video pipeline 3dnr=%d\r\n", video_3dnr);
+        }
     }
 
     LOGI("bindingResult ready device_id=%d uid=%s iot=%s msg=%s p2p_did=%s\r\n",

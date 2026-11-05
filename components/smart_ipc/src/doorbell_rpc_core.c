@@ -42,39 +42,6 @@ bk_err_t doorbell_rpc_service_set_type(cJSON *params, cJSON *id)
     return doorbell_rpc_send_result_null(id);
 }
 
-/* doorbell.session.setKeepAlive : params.intervalMs; 0 stops the keepalive. */
-bk_err_t doorbell_rpc_session_set_keepalive(cJSON *params, cJSON *id)
-{
-    cJSON *interval = params ? cJSON_GetObjectItem(params, "intervalMs") : NULL;
-    int ret = BK_OK;
-
-    if (interval == NULL || !cJSON_IsNumber(interval) || interval->valueint < 0)
-    {
-        return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Invalid intervalMs", NULL);
-    }
-
-    if (interval->valueint > 0)
-    {
-        /* init is a no-op when the server context already exists. */
-        doorbell_cmd_server_init();
-        ret = doorbell_keep_alive_start_timer((uint32_t)interval->valueint);
-        LOGD("session.setKeepAlive: %d ms\n", interval->valueint);
-    }
-    else
-    {
-        doorbell_keep_alive_stop_timer();
-        doorbell_cmd_server_deinit();
-        LOGD("session.setKeepAlive: stop\n");
-    }
-
-    if (ret != BK_OK)
-    {
-        LOGE("setKeepAlive failed: %d\n", ret);
-        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "keepalive failed", NULL);
-    }
-    return doorbell_rpc_send_result_null(id);
-}
-
 /* doorbell.misc.ping : liveness probe. */
 bk_err_t doorbell_rpc_misc_ping(cJSON *params, cJSON *id)
 {

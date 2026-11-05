@@ -27,6 +27,7 @@
 #define DEVICE_CLOUD_ENV_P2P_API_LICENSE   "dc_p2p_api_license"
 #define DEVICE_CLOUD_ENV_P2P_KEY           "dc_p2p_key"
 #define DEVICE_CLOUD_ENV_P2P_INIT_STRING   "dc_p2p_init_string"
+#define DEVICE_CLOUD_ENV_VIDEO_3DNR        "dc_3dnr"
 
 static bk_err_t device_cloud_save_env_string(const char *key,
                                              const char *value,
@@ -129,6 +130,16 @@ static bk_err_t device_cloud_load_env_int(const char *key, int *value)
 
     *value = result;
     return BK_OK;
+}
+
+bk_err_t device_cloud_save_video_3dnr(int enabled)
+{
+    return device_cloud_save_env_int(DEVICE_CLOUD_ENV_VIDEO_3DNR, enabled ? 1 : 0);
+}
+
+bk_err_t device_cloud_get_video_3dnr(int *enabled)
+{
+    return device_cloud_load_env_int(DEVICE_CLOUD_ENV_VIDEO_3DNR, enabled);
 }
 
 static bk_err_t device_cloud_delete_env_key(const char *key)
@@ -245,11 +256,13 @@ bk_err_t device_cloud_clear_saved_profile(void)
         DEVICE_CLOUD_ENV_P2P_API_LICENSE,
         DEVICE_CLOUD_ENV_P2P_KEY,
         DEVICE_CLOUD_ENV_P2P_INIT_STRING,
+        DEVICE_CLOUD_ENV_VIDEO_3DNR,
     };
     bk_err_t result = BK_OK;
 
-    /* 先置位清除标志并抹掉内存副本，阻断云端流程的并发/后续落盘，
-     * 避免刚删掉的注册信息在重启前被 device_cloud_save_profile_to_flash() 重新写回 */
+    /* Set the cleared flag and wipe the in-RAM copies first, so concurrent or
+     * later cloud flows cannot persist them, otherwise the just-deleted profile
+     * could be written back by device_cloud_save_profile_to_flash() before reboot */
     g_cloud_profile_cleared = true;
     os_memset(&s_device_cloud.wifi, 0, sizeof(s_device_cloud.wifi));
     os_memset(&g_cloud_mqtt, 0, sizeof(g_cloud_mqtt));

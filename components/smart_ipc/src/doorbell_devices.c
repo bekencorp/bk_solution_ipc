@@ -1142,8 +1142,8 @@ int doorbell_video_transfer_turn_on(void)
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
     /*
      * Apply a pending 3DNR pipeline-selection change before the first
-     * transfer reader opens: the flag may have been toggled (APK
-     * doorbell.image.set3dnr or CLI "pt_dnr mode on|off") while the
+     * transfer reader opens: the flag may have been toggled (CLI
+     * "pt_dnr mode on|off") while the
      * boot-time pipeline kept running, and without this the new selection
      * would only apply after a manual "pt_dnr restart" or a reboot. This
      * is a safe point: the transfer is still off, so no transfer reader

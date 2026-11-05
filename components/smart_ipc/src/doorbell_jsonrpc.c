@@ -23,7 +23,6 @@ static const db_rpc_entry_t s_rpc_table[] =
 {
     /* core */
     { "doorbell.service.setType",             doorbell_rpc_service_set_type },
-    { "doorbell.session.setKeepAlive",        doorbell_rpc_session_set_keepalive },
     { "doorbell.misc.ping",                   doorbell_rpc_misc_ping },
     { "doorbell.record.getMode",              doorbell_rpc_record_get_mode },
     { "doorbell.record.setMode",              doorbell_rpc_record_set_mode },
@@ -31,27 +30,10 @@ static const db_rpc_entry_t s_rpc_table[] =
     { "doorbell.preview.start",               doorbell_rpc_preview_start },
     { "doorbell.preview.stop",                doorbell_rpc_preview_stop },
     { "doorbell.preview.getStatus",           doorbell_rpc_preview_get_status },
-    /* media: device list / camera / audio / lcd / image */
-    { "doorbell.device.getSupportedCameras",  doorbell_rpc_device_get_supported_cameras },
-    { "doorbell.device.getSupportedLcds",     doorbell_rpc_device_get_supported_lcds },
-    { "doorbell.device.getSupportedMics",     doorbell_rpc_device_get_supported_mics },
-    { "doorbell.device.getSupportedSpeakers", doorbell_rpc_device_get_supported_speakers },
-    { "doorbell.camera.turnOn",               doorbell_rpc_camera_turn_on },
-    { "doorbell.camera.turnOff",              doorbell_rpc_camera_turn_off },
-    { "doorbell.camera.getStatus",            doorbell_rpc_camera_get_status },
+    /* media: audio */
     { "doorbell.audio.turnOn",                doorbell_rpc_audio_turn_on },
     { "doorbell.audio.turnOff",               doorbell_rpc_audio_turn_off },
-    { "doorbell.audio.getStatus",             doorbell_rpc_audio_get_status },
-    { "doorbell.audio.setAcoustics",          doorbell_rpc_audio_set_acoustics },
-    { "doorbell.lcd.turnOn",                  doorbell_rpc_lcd_turn_on },
-    { "doorbell.lcd.turnOff",                 doorbell_rpc_lcd_turn_off },
-    { "doorbell.lcd.getStatus",               doorbell_rpc_lcd_get_status },
-    { "doorbell.image.capture",               doorbell_rpc_image_capture },
-    { "doorbell.image.get3dnr",               doorbell_rpc_image_get_3dnr },
-    { "doorbell.image.set3dnr",               doorbell_rpc_image_set_3dnr },
     /* sensor / ptz */
-    { "doorbell.sensor.getHumanDetection",    doorbell_rpc_sensor_get_human_detection },
-    { "doorbell.sensor.setHumanDetection",    doorbell_rpc_sensor_set_human_detection },
     { "doorbell.sensor.getSmartLight",        doorbell_rpc_sensor_get_smart_light },
     { "doorbell.sensor.setSmartLight",        doorbell_rpc_sensor_set_smart_light },
     { "doorbell.sensor.getAlarmSound",        doorbell_rpc_sensor_get_alarm_sound },
@@ -59,6 +41,8 @@ static const db_rpc_entry_t s_rpc_table[] =
     { "doorbell.ptz.move",                    doorbell_rpc_ptz_move },
     { "doorbell.ptz.stop",                    doorbell_rpc_ptz_stop },
     { "doorbell.ptz.home",                    doorbell_rpc_ptz_home },
+    { "doorbell.ptz.getFollow",               doorbell_rpc_ptz_get_follow },
+    { "doorbell.ptz.setFollow",               doorbell_rpc_ptz_set_follow },
     /* playback */
     { "doorbell.playback.queryDays",          doorbell_rpc_playback_query_days },
     { "doorbell.playback.queryRange",         doorbell_rpc_playback_query_range },

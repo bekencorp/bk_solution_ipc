@@ -19,6 +19,9 @@
 #include "pt_record_service.h"
 #include "pt_state_types.h"
 #include "doorbell_devices.h"
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+#include "pt_3dnr_bringup.h"
+#endif
 
 #define TAG "pt_state"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -313,6 +316,11 @@ static void pt_state_machine_light_transition_cb(bool begin, void *user_data)
 
 static void pt_state_machine_enter_working(void)
 {
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    /* Select the pipeline from the configuration persisted at registration
+     * before enabling ISP, avoiding building the wrong pipeline first */
+    pt_3dnr_load_from_env();
+#endif
     pt_state_machine_stop_qr_provision();
     if (pt_state_machine_turn_off_camera() != BK_OK) {
         pt_state_machine_set_state(PT_STATE_ERROR);

@@ -8,8 +8,6 @@ extern "C" {
 #endif
 
 bk_err_t pt_device_control_init(void);
-bk_err_t pt_device_control_set_person_enabled(bool enabled);
-bk_err_t pt_device_control_get_person_enabled(bool *enabled);
 bk_err_t pt_device_control_set_smart_enabled(bool enabled);
 bk_err_t pt_device_control_get_smart_enabled(bool *enabled);
 bk_err_t pt_device_control_set_alarm_sound_enabled(bool enabled);
