@@ -184,16 +184,21 @@ static const char *ptz_frame_dnr_mode_name(pt_frame_dnr_mode_t mode)
 static void ptz_frame_dnr_print_status(void)
 {
 	pt_frame_dnr_stats_t stats = {0};
+	uint32_t eval_iso = 0;
+	uint32_t eval_intra = 0;
+	uint32_t eval_alpha = 0;
+	char eval_leaf = '-';
 
 	pt_frame_dnr_stats_get(&stats);
-	LOGI("NDR mode=%s want=%u active=%u alpha=%u iso_thres=%u intra_thres=%u iguard=%u\r\n",
+	pt_frame_dnr_last_eval_get(&eval_iso, &eval_intra, &eval_leaf, &eval_alpha);
+	LOGI("NDR mode=%s want=%u active=%u alpha=%u iguard=%u\r\n",
 	     ptz_frame_dnr_mode_name(pt_frame_dnr_mode_get()),
 	     pt_frame_dnr_is_requested(),
 	     pt_frame_dnr_is_active(),
 	     pt_frame_dnr_alpha_get(),
-	     pt_frame_dnr_iso_thres_get(),
-	     pt_frame_dnr_intra_thres_get(),
 	     pt_frame_dnr_iframe_guard_get());
+	LOGI("NDR eval: iso=%u intra=%u leaf=%c alpha=%u trace=%u\r\n",
+	     eval_iso, eval_intra, eval_leaf, eval_alpha, pt_frame_dnr_trace_get());
 	LOGI("NDR published=%u drop busy=%u isp_err=%u iframe=%u\r\n",
 	     stats.published, stats.drop_busy, stats.drop_isp_err, stats.drop_iframe);
 }
@@ -231,18 +236,38 @@ static void cli_ptz_dnr_cmd(char *pcWriteBuffer, int xWriteBufferLen,
 		   ptz_frame_parse_u32(argv[2], &value) &&
 		   value >= 1U && value <= PT_FRAME_DNR_ALPHA_MAX) {
 		pt_frame_dnr_alpha_set(value);
-	} else if (argc == 3 && os_strcmp(argv[1], "iso") == 0 &&
-		   ptz_frame_parse_u32(argv[2], &value) && value <= 5000U) {
-		pt_frame_dnr_iso_thres_set(value);
-	} else if (argc == 3 && os_strcmp(argv[1], "intra") == 0 &&
-		   ptz_frame_parse_u32(argv[2], &value)) {
-		pt_frame_dnr_intra_thres_set(value);
 	} else if (argc == 3 && os_strcmp(argv[1], "iguard") == 0 &&
 		   (os_strcmp(argv[2], "on") == 0 || os_strcmp(argv[2], "off") == 0)) {
 		pt_frame_dnr_iframe_guard_set(os_strcmp(argv[2], "on") == 0);
+	} else if (argc == 3 && os_strcmp(argv[1], "trace") == 0 &&
+		   (os_strcmp(argv[2], "on") == 0 || os_strcmp(argv[2], "off") == 0)) {
+		pt_frame_dnr_trace_set(os_strcmp(argv[2], "on") == 0);
+	} else if (argc == 3 && os_strcmp(argv[1], "tbl") == 0 &&
+		   os_strcmp(argv[2], "get") == 0) {
+		pt_frame_dnr_alpha_param_dump();
+		return;
+	} else if (argc >= 5 && os_strcmp(argv[1], "tbl") == 0 &&
+		   os_strcmp(argv[2], "set") == 0 && ((argc - 3) % 2 == 0)) {
+		/* pt_dnr tbl set <a-o> <1-255> [<a-o> <1-255> ...] */
+		for (int i = 3; i + 1 < argc; i += 2) {
+			uint32_t leaf_value;
+
+			if (argv[i][0] == '\0' || argv[i][1] != '\0' ||
+			    !ptz_frame_parse_u32(argv[i + 1], &leaf_value) ||
+			    leaf_value < 1U || leaf_value > PT_FRAME_DNR_ALPHA_MAX ||
+			    pt_frame_dnr_alpha_param_set(argv[i][0], leaf_value) != BK_OK) {
+				LOGI("invalid leaf spec '%s %s' (use <a-o> <1-255>)\r\n",
+				     argv[i], argv[i + 1]);
+				return;
+			}
+			LOGI("set leaf %c=%u\r\n", argv[i][0], leaf_value);
+		}
+		pt_frame_dnr_alpha_param_dump();
+		return;
 	} else if (!(argc == 2 && os_strcmp(argv[1], "status") == 0)) {
 		LOGI("usage: pt_dnr <auto|on|off|status|alpha 1..255|"
-		     "iso 0..5000|intra value|iguard on|off>\r\n");
+		     "iguard on|off|tbl get|tbl set <a-o> <1..255> ...|"
+		     "trace on|off>\r\n");
 		return;
 	}
 
@@ -250,7 +275,7 @@ static void cli_ptz_dnr_cmd(char *pcWriteBuffer, int xWriteBufferLen,
 }
 
 static const struct cli_command s_ptz_camera_frame_commands[] = {
-	{"pt_dnr", "pt_dnr <auto|on|off|status|alpha|iso|intra|iguard>", cli_ptz_dnr_cmd},
+	{"pt_dnr", "pt_dnr <auto|on|off|status|alpha|iguard|tbl|trace>", cli_ptz_dnr_cmd},
 };
 
 int ptz_camera_frame_cli_init(void)

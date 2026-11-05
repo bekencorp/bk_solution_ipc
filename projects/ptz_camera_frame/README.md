@@ -18,7 +18,7 @@ Only five source files are local to this project:
 | File | Purpose |
 | --- | --- |
 | `ap/ap_main.c` | `ptz_camera`'s file plus one `pt_dnr` CLI registration; the board/ISP configuration is deliberately byte-identical |
-| `ap/src/pt_frame_dnr_line.c` | Line-interrupt assembler: ring segment fetch, MVE blend, double buffer, frame-end publish, gate supervisor |
+| `ap/src/pt_frame_dnr_line.c` | Line-interrupt assembler: ring segment fetch, MVE blend, double buffer, frame-end publish, per-frame auto-alpha eval |
 | `ap/src/pt_dma_copy.c` | Bare HPDMA ch0 copy, used to prefetch history inside the line ISR |
 | `ap/src/ptz_frame_bringup.c` | Frame-mode H264 encoder lifecycle, the `pt_dnr` CLI, and the OSD hand-over |
 | `cp/vnd_cal.h` | Forwarding header (see §4) |
@@ -87,12 +87,20 @@ tables.
 On top of `ptz_camera`'s `pt_state` / `pt_cloud` / `pt_isp_luma`:
 
 ```text
-pt_dnr status              # gate state plus published/dropped counters
-pt_dnr auto | on | off     # AUTO gates on ISO and scene motion
-pt_dnr alpha <1..255>      # current-frame weight; lower denoises harder and ghosts more
-pt_dnr iso <0..5000>       # ISO above which AUTO enables the blend
-pt_dnr intra <value>       # motion (intra_cu8_num) above which AUTO disables it
+pt_dnr status              # mode, last AUTO eval plus published/dropped counters
+pt_dnr auto | on | off     # AUTO = always blend with tree alpha; on/off force it
+pt_dnr alpha <1..255>      # manual current-frame weight; switches to manual-on
+pt_dnr tbl get             # dump the AUTO alpha decision tree (leaves a..o)
+pt_dnr tbl set <a-o> <1..255> [...]  # tune tree leaves at runtime
+pt_dnr trace on | off      # per-frame log of the AUTO alpha decision
 ```
+
+In AUTO the blend runs on every frame, like `isp_h264_tuning_3dnr`; its weight
+comes from a 15-leaf decision tree indexed by ISO (noise) and the previous
+encoded frame's intra 8x8 CU count (motion): higher ISO denoises harder,
+higher motion denoises less so moving areas do not smear. `pt_dnr alpha`
+bypasses the tree by switching to manual-on; `pt_dnr off` copies frames
+through unblended.
 
 The three drop counters in `pt_dnr status` mean different things and should not
 be read interchangeably: `drop_busy` means the encoder or the network cannot

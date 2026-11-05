@@ -46,8 +46,8 @@ menu "PTZ Camera Frame Configuration"
             wrap deadline and tear. Abandoning the frame costs one frame per GOP
             and keeps the output clean.
 
-            Only applies while NDR blending is active; the gated-off bypass is
-            pure DMA and is never dropped.
+            Only applies while NDR blending is active (AUTO and manual-on); the
+            manual-off bypass is pure DMA and is never dropped.
 
     endif
 

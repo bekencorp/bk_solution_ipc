@@ -60,8 +60,6 @@
 #define PT_DNR_FRAME_BUF_CNT    2
 #define PT_DNR_WORKER_STACK     3072
 #define PT_DNR_WORKER_POLL_MS   100
-#define PT_DNR_SUPERVISOR_STACK 2048
-#define PT_DNR_SUPERVISOR_MS    200
 
 #define PT_DNR_BLEND_UNITY      256U
 
@@ -100,7 +98,6 @@ typedef struct {
 	volatile uint8_t frame_corrupt;
 	volatile uint8_t corrupt_reason;
 	volatile uint8_t worker_run;
-	volatile uint8_t supervisor_run;
 	volatile uint32_t ready_sequence;
 	uint32_t published;
 	uint32_t drop_busy;
@@ -108,9 +105,9 @@ typedef struct {
 	uint32_t drop_iframe;
 
 	/*
-	 * want_on is written by the supervisor thread; blend_on/blend_alpha are
-	 * latched from it in the frame-end ISR so a frame is either fully blended
-	 * or fully copied through - never half and half.
+	 * want_on is written by the per-frame policy eval on the worker thread;
+	 * blend_on/blend_alpha are latched from it in the frame-end ISR so a frame
+	 * is either fully blended or fully copied through - never half and half.
 	 */
 	volatile uint8_t want_on;
 	volatile uint8_t blend_on;
@@ -129,25 +126,59 @@ typedef struct {
 
 	beken_semaphore_t frame_sem;
 	beken_semaphore_t worker_sem;
-	beken_semaphore_t supervisor_sem;
 	beken_thread_t worker;
-	beken_thread_t supervisor;
 } pt_frame_dnr_ctx_t;
 
 static pt_frame_dnr_ctx_t s_dnr_ctx;
 
-/* Fixed-point IIR weight of the current frame, [1,255]. 100/256 ~= 0.39. */
+/*
+ * Fixed-point IIR weight of the current frame, [1,255]. MANUAL mode sets it
+ * directly; AUTO overwrites it every frame from the decision tree below.
+ */
 static uint32_t s_dnr_alpha = 100;
-/* Above this ISO the image is noisy enough to warrant temporal NDR. */
-static uint32_t s_iso_thres = 400;
-/* Above this many intra 8x8 CUs the scene is moving too much: keep NDR off. */
-static uint32_t s_intra_cu8_thres = 2000;
 static pt_frame_dnr_mode_t s_dnr_mode = PT_FRAME_DNR_MODE_AUTO;
+
+/*
+ * AUTO-mode alpha decision tree, synced from isp_h264_tuning_3dnr
+ * (BK7259SW-3884). Two inputs: ISO (noise proxy, from the AE exposure info)
+ * and intra_cu8_num (motion proxy, the previous encoded frame's intra 8x8 CU
+ * count). Higher ISO picks stronger denoising (lower alpha), higher motion
+ * picks weaker so the history never smears a moving object. The leaf alphas
+ * are runtime-tunable via the CLI; the ISO / intra thresholds are compile-time
+ * constants.
+ *
+ *   a-d: ISO >= HIGH (2400), by descending motion
+ *   e-h: ISO >= MID  (1600)
+ *   i-l: ISO >= LOW  (300)
+ *   m-o: ISO <  LOW
+ */
+#define PT_DNR_ALPHA_PARAM_CNT 15U
+
+#define PT_DNR_ISO_HIGH 2400U
+#define PT_DNR_ISO_MID  1600U
+#define PT_DNR_ISO_LOW   300U
+
+static uint32_t s_dnr_alpha_param[PT_DNR_ALPHA_PARAM_CNT] = {
+	140U, 110U, 80U, 50U,    /* a b c d */
+	190U, 190U, 110U, 80U,   /* e f g h */
+	230U, 200U, 160U, 110U,  /* i j k l */
+	230U, 200U, 140U,        /* m n o   */
+};
+
+/* Most recent AUTO evaluation, published for status / trace. */
+static volatile uint32_t s_eval_iso;
+static volatile uint32_t s_eval_intra;
+static volatile uint32_t s_eval_alpha;
+static volatile char s_eval_leaf = '-';
+static volatile uint8_t s_trace_on;
 
 void pt_frame_dnr_alpha_set(uint32_t alpha)
 {
 	alpha = (alpha == 0U) ? 1U : (alpha > PT_FRAME_DNR_ALPHA_MAX ? PT_FRAME_DNR_ALPHA_MAX : alpha);
 	__atomic_store_n(&s_dnr_alpha, alpha, __ATOMIC_RELEASE);
+	/* AUTO overwrites the alpha every frame from the decision tree, so a
+	 * manual value only sticks in manual-on mode. */
+	pt_frame_dnr_mode_set(PT_FRAME_DNR_MODE_MANUAL_ON);
 }
 
 uint32_t pt_frame_dnr_alpha_get(void)
@@ -155,25 +186,125 @@ uint32_t pt_frame_dnr_alpha_get(void)
 	return __atomic_load_n(&s_dnr_alpha, __ATOMIC_ACQUIRE);
 }
 
-void pt_frame_dnr_iso_thres_set(uint32_t thres)
+static int pt_dnr_alpha_param_index(char name)
 {
-	thres = thres > 5000U ? 5000U : thres;
-	__atomic_store_n(&s_iso_thres, thres, __ATOMIC_RELEASE);
+	if (name >= 'A' && name <= 'O') {
+		name = (char)(name - 'A' + 'a');
+	}
+	if (name < 'a' || name > 'o') {
+		return -1;
+	}
+	return (int)(name - 'a');
 }
 
-uint32_t pt_frame_dnr_iso_thres_get(void)
+bk_err_t pt_frame_dnr_alpha_param_get(char name, uint32_t *value)
 {
-	return __atomic_load_n(&s_iso_thres, __ATOMIC_ACQUIRE);
+	int idx = pt_dnr_alpha_param_index(name);
+
+	if (idx < 0 || value == NULL) {
+		return BK_ERR_PARAM;
+	}
+	*value = s_dnr_alpha_param[idx];
+	return BK_OK;
 }
 
-void pt_frame_dnr_intra_thres_set(uint32_t thres)
+bk_err_t pt_frame_dnr_alpha_param_set(char name, uint32_t value)
 {
-	__atomic_store_n(&s_intra_cu8_thres, thres, __ATOMIC_RELEASE);
+	int idx = pt_dnr_alpha_param_index(name);
+
+	if (idx < 0) {
+		return BK_ERR_PARAM;
+	}
+	value = (value == 0U) ? 1U : (value > PT_FRAME_DNR_ALPHA_MAX ? PT_FRAME_DNR_ALPHA_MAX : value);
+	s_dnr_alpha_param[idx] = value;
+	return BK_OK;
 }
 
-uint32_t pt_frame_dnr_intra_thres_get(void)
+void pt_frame_dnr_alpha_param_dump(void)
 {
-	return __atomic_load_n(&s_intra_cu8_thres, __ATOMIC_ACQUIRE);
+	const uint32_t *p = s_dnr_alpha_param;
+
+	LOGI("dnr alpha tbl: a=%u b=%u c=%u d=%u e=%u f=%u g=%u h=%u\r\n",
+	     p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+	LOGI("               i=%u j=%u k=%u l=%u m=%u n=%u o=%u\r\n",
+	     p[8], p[9], p[10], p[11], p[12], p[13], p[14]);
+}
+
+void pt_frame_dnr_trace_set(uint8_t on)
+{
+	s_trace_on = on ? 1U : 0U;
+}
+
+uint8_t pt_frame_dnr_trace_get(void)
+{
+	return s_trace_on;
+}
+
+void pt_frame_dnr_last_eval_get(uint32_t *iso, uint32_t *intra, char *leaf, uint32_t *alpha)
+{
+	if (iso != NULL) {
+		*iso = s_eval_iso;
+	}
+	if (intra != NULL) {
+		*intra = s_eval_intra;
+	}
+	if (leaf != NULL) {
+		*leaf = s_eval_leaf;
+	}
+	if (alpha != NULL) {
+		*alpha = s_eval_alpha;
+	}
+}
+
+/*
+ * Returns the decision-tree leaf index for (iso, intra): leaf 'a' + index.
+ * Threshold values are synced from the reference project.
+ */
+static int pt_dnr_alpha_decide_index(uint32_t iso, uint32_t intra)
+{
+	if (iso >= PT_DNR_ISO_HIGH) {
+		if (intra >= 800U) {
+			return 0; /* a */
+		}
+		if (intra >= 600U) {
+			return 1; /* b */
+		}
+		if (intra >= 400U) {
+			return 2; /* c */
+		}
+		return 3;     /* d */
+	}
+	if (iso >= PT_DNR_ISO_MID) {
+		if (intra >= 600U) {
+			return 4; /* e */
+		}
+		if (intra >= 400U) {
+			return 5; /* f */
+		}
+		if (intra >= 250U) {
+			return 6; /* g */
+		}
+		return 7;     /* h */
+	}
+	if (iso >= PT_DNR_ISO_LOW) {
+		if (intra >= 400U) {
+			return 8; /* i */
+		}
+		if (intra >= 250U) {
+			return 9; /* j */
+		}
+		if (intra >= 150U) {
+			return 10; /* k */
+		}
+		return 11;    /* l */
+	}
+	if (intra >= 200U) {
+		return 12; /* m */
+	}
+	if (intra >= 100U) {
+		return 13; /* n */
+	}
+	return 14;    /* o */
 }
 
 #if CONFIG_PT_DNR_LINE_DROP_ON_IFRAME
@@ -208,10 +339,10 @@ void pt_frame_dnr_mode_set(pt_frame_dnr_mode_t mode)
 	__atomic_store_n(&s_dnr_mode, mode, __ATOMIC_RELEASE);
 
 	/*
-	 * Apply a manual mode here instead of waiting up to PT_DNR_SUPERVISOR_MS
-	 * for the supervisor to notice, so that a status read issued right after
-	 * the CLI command does not report the previous gate state. Racing the
-	 * supervisor is harmless: for a manual mode it writes the same value.
+	 * Apply a manual mode here instead of waiting for the next published
+	 * frame's auto eval, so that a status read issued right after the CLI
+	 * command does not report the previous gate state. Racing the worker is
+	 * harmless: for a manual mode it writes the same value.
 	 */
 	if (mode == PT_FRAME_DNR_MODE_MANUAL_ON) {
 		s_dnr_ctx.want_on = 1;
@@ -551,6 +682,59 @@ static void pt_frame_dnr_end_isr(uint32_t sequence, uint32_t line, uint8_t chnl,
 	}
 }
 
+/*
+ * Per-frame alpha decision, on the assembler worker: the ISO and intra-CU
+ * queries are far too heavy for the line ISR. AUTO blends every frame, like
+ * the reference project, and the tree owns the strength. Results take effect
+ * from the frame after next: the frame-end ISR latches want_on and the alpha
+ * so every frame blends at one consistent strength.
+ */
+static void pt_dnr_auto_eval(pt_frame_dnr_ctx_t *ctx)
+{
+	pt_frame_dnr_mode_t mode = pt_frame_dnr_mode_get();
+	uint8_t want = 0;
+
+	if (mode == PT_FRAME_DNR_MODE_MANUAL_ON) {
+		want = 1;
+	} else if (mode == PT_FRAME_DNR_MODE_MANUAL_OFF) {
+		want = 0;
+	} else {
+		uint32_t iso = pt_dnr_query_iso(ctx);
+		uint32_t intra = pt_dnr_query_intra_cu8(ctx);
+		uint32_t alpha;
+		char leaf = '-';
+
+		want = 1U;
+
+		/*
+		 * Skip the tree until the encoder has produced statistics
+		 * (intra == 0, e.g. right after attach) and keep the previous
+		 * alpha, like the reference project.
+		 */
+		if (intra != 0U) {
+			int idx = pt_dnr_alpha_decide_index(iso, intra);
+
+			leaf = (char)('a' + idx);
+			alpha = s_dnr_alpha_param[idx];
+			__atomic_store_n(&s_dnr_alpha, alpha, __ATOMIC_RELEASE);
+		} else {
+			alpha = pt_frame_dnr_alpha_get();
+		}
+
+		s_eval_iso = iso;
+		s_eval_intra = intra;
+		s_eval_leaf = leaf;
+		s_eval_alpha = alpha;
+
+		if (s_trace_on) {
+			LOGI("auto eval: iso=%u intra=%u leaf=%c alpha=%u want=%u\r\n",
+			     iso, intra, leaf, alpha, want);
+		}
+	}
+
+	ctx->want_on = want;
+}
+
 static void pt_frame_dnr_worker(beken_thread_arg_t arg)
 {
 	pt_frame_dnr_ctx_t *ctx = (pt_frame_dnr_ctx_t *)arg;
@@ -565,6 +749,8 @@ static void pt_frame_dnr_worker(beken_thread_arg_t arg)
 			break;
 		}
 
+		pt_dnr_auto_eval(ctx);
+
 		if (ctx->ready_cb != NULL) {
 			ctx->ready_cb(ctx->frame[ctx->ready_index], ctx->frame_size,
 				      ctx->ready_sequence, ctx->user_data);
@@ -575,41 +761,6 @@ static void pt_frame_dnr_worker(beken_thread_arg_t arg)
 
 	ctx->worker = NULL;
 	rtos_set_semaphore(&ctx->worker_sem);
-	rtos_delete_thread(NULL);
-}
-
-/*
- * The ISO and intra-CU queries are far too heavy for the line ISR, so the gate
- * decision is made here at a low rate and merely latched by the ISR.
- */
-static void pt_frame_dnr_supervisor(beken_thread_arg_t arg)
-{
-	pt_frame_dnr_ctx_t *ctx = (pt_frame_dnr_ctx_t *)arg;
-
-	rtos_set_semaphore(&ctx->supervisor_sem);
-
-	while (ctx->supervisor_run) {
-		pt_frame_dnr_mode_t mode = pt_frame_dnr_mode_get();
-		uint8_t want;
-
-		if (mode == PT_FRAME_DNR_MODE_MANUAL_ON) {
-			want = 1;
-		} else if (mode == PT_FRAME_DNR_MODE_MANUAL_OFF) {
-			want = 0;
-		} else {
-			uint32_t iso = pt_dnr_query_iso(ctx);
-			uint32_t intra = pt_dnr_query_intra_cu8(ctx);
-
-			want = (iso > pt_frame_dnr_iso_thres_get() &&
-				intra <= pt_frame_dnr_intra_thres_get()) ? 1 : 0;
-		}
-		ctx->want_on = want;
-
-		rtos_delay_milliseconds(PT_DNR_SUPERVISOR_MS);
-	}
-
-	ctx->supervisor = NULL;
-	rtos_set_semaphore(&ctx->supervisor_sem);
 	rtos_delete_thread(NULL);
 }
 
@@ -712,11 +863,6 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 		LOGE("init worker sem failed: %d\r\n", ret);
 		goto fail_frame_sem;
 	}
-	ret = rtos_init_semaphore(&ctx->supervisor_sem, 1);
-	if (ret != BK_OK) {
-		LOGE("init supervisor sem failed: %d\r\n", ret);
-		goto fail_worker_sem;
-	}
 
 	/*
 	 * One 16-line Y slot plus one 8-line UV slot, staged in HSRAM so the blend
@@ -727,7 +873,7 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 	if (ctx->dma_buffer == NULL) {
 		LOGE("alloc dma staging buffer failed\r\n");
 		ret = BK_ERR_NO_MEM;
-		goto fail_supervisor_sem;
+		goto fail_worker_sem;
 	}
 	ctx->dma_buffer_aligned = (uint8_t *)(((uint32_t)(uintptr_t)ctx->dma_buffer + 31) & ~31U);
 
@@ -747,18 +893,6 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 		goto fail_dma_copy;
 	}
 	rtos_get_semaphore(&ctx->worker_sem, BEKEN_WAIT_FOREVER);
-
-	ctx->supervisor_run = 1;
-	ret = rtos_create_hsram_thread(&ctx->supervisor, BEKEN_DEFAULT_WORKER_PRIORITY,
-				       "pt_dnr_gate",
-				       (beken_thread_function_t)pt_frame_dnr_supervisor,
-				       PT_DNR_SUPERVISOR_STACK, ctx);
-	if (ret != BK_OK) {
-		LOGE("create supervisor thread failed: %d\r\n", ret);
-		ctx->supervisor_run = 0;
-		goto fail_worker;
-	}
-	rtos_get_semaphore(&ctx->supervisor_sem, BEKEN_WAIT_FOREVER);
 
 	/*
 	 * Take the MP channel away from the stock camera reader. In flexa mode the
@@ -807,9 +941,6 @@ fail_channel:
 		(void)pt_frame_dnr_channel_control(ctx, BK_CAM_IOCTL_CHANNEL_RELEASE);
 		ctx->channel_acquired = 0;
 	}
-	ctx->supervisor_run = 0;
-	rtos_get_semaphore(&ctx->supervisor_sem, BEKEN_WAIT_FOREVER);
-fail_worker:
 	ctx->worker_run = 0;
 	rtos_set_semaphore(&ctx->frame_sem);
 	rtos_get_semaphore(&ctx->worker_sem, BEKEN_WAIT_FOREVER);
@@ -819,8 +950,6 @@ fail_dma_buffer:
 	hsram_free(ctx->dma_buffer);
 	ctx->dma_buffer = NULL;
 	ctx->dma_buffer_aligned = NULL;
-fail_supervisor_sem:
-	rtos_deinit_semaphore(&ctx->supervisor_sem);
 fail_worker_sem:
 	rtos_deinit_semaphore(&ctx->worker_sem);
 fail_frame_sem:
@@ -847,9 +976,6 @@ bk_err_t pt_frame_dnr_line_stop(void)
 		ctx->channel_acquired = 0;
 	}
 
-	ctx->supervisor_run = 0;
-	rtos_get_semaphore(&ctx->supervisor_sem, BEKEN_WAIT_FOREVER);
-
 	ctx->worker_run = 0;
 	rtos_set_semaphore(&ctx->frame_sem);
 	rtos_get_semaphore(&ctx->worker_sem, BEKEN_WAIT_FOREVER);
@@ -858,7 +984,6 @@ bk_err_t pt_frame_dnr_line_stop(void)
 	 * source and destination are handed back to the heaps. */
 	pt_dma_copy_close();
 
-	rtos_deinit_semaphore(&ctx->supervisor_sem);
 	rtos_deinit_semaphore(&ctx->worker_sem);
 	rtos_deinit_semaphore(&ctx->frame_sem);
 

@@ -26,9 +26,9 @@ extern "C" {
 #define PT_FRAME_DNR_ALPHA_MAX 255U
 
 typedef enum {
-	PT_FRAME_DNR_MODE_AUTO = 0,
-	PT_FRAME_DNR_MODE_MANUAL_OFF,
-	PT_FRAME_DNR_MODE_MANUAL_ON,
+	PT_FRAME_DNR_MODE_AUTO = 0,   /**< Blend every frame; alpha from the decision tree. */
+	PT_FRAME_DNR_MODE_MANUAL_OFF, /**< Bypass: segments are copied through unblended. */
+	PT_FRAME_DNR_MODE_MANUAL_ON,  /**< Blend every frame with the manual alpha. */
 } pt_frame_dnr_mode_t;
 
 typedef struct {
@@ -94,23 +94,49 @@ uint8_t *pt_frame_dnr_line_buffer(uint8_t index);
 /** @brief Assembled frame size in bytes (NV12, width * height * 3 / 2). */
 uint32_t pt_frame_dnr_line_size(void);
 
-/** @brief Set the temporal blend weight of the current frame, alpha in [1,255]. */
+/**
+ * @brief Set the temporal blend weight of the current frame, alpha in [1,255].
+ *
+ * Switches to MANUAL_ON: in AUTO the decision tree overwrites the alpha every
+ * frame, so a manual value only sticks in manual mode.
+ */
 void pt_frame_dnr_alpha_set(uint32_t alpha);
 
 /** @brief Return the temporal blend weight. */
 uint32_t pt_frame_dnr_alpha_get(void);
 
-/** @brief Set the ISO threshold above which NDR is allowed to turn on. */
-void pt_frame_dnr_iso_thres_set(uint32_t thres);
+/**
+ * @brief Set one AUTO decision-tree leaf alpha ('a'..'o'), clamped to [1,255].
+ *
+ * In AUTO the blend runs on every frame and the tree picks its weight from
+ * ISO (noise) and the previous encoded frame's intra 8x8 CU count (motion):
+ * higher ISO selects stronger denoising, higher motion selects weaker.
+ *
+ * @return BK_OK on success, BK_ERR_PARAM if name is out of range.
+ */
+bk_err_t pt_frame_dnr_alpha_param_set(char name, uint32_t value);
 
-/** @brief Return the ISO enable threshold. */
-uint32_t pt_frame_dnr_iso_thres_get(void);
+/**
+ * @brief Get one AUTO decision-tree leaf alpha ('a'..'o').
+ * @return BK_OK on success, BK_ERR_PARAM if name is out of range.
+ */
+bk_err_t pt_frame_dnr_alpha_param_get(char name, uint32_t *value);
 
-/** @brief Set the intra_cu8_num threshold above which NDR is forced off (motion). */
-void pt_frame_dnr_intra_thres_set(uint32_t thres);
+/** @brief Log all AUTO decision-tree leaf alphas (for the CLI dump). */
+void pt_frame_dnr_alpha_param_dump(void);
 
-/** @brief Return the intra_cu8_num motion threshold. */
-uint32_t pt_frame_dnr_intra_thres_get(void);
+/** @brief Enable or disable the per-frame AUTO decision log (tuning aid). */
+void pt_frame_dnr_trace_set(uint8_t on);
+
+/** @brief Whether the per-frame AUTO decision log is enabled. */
+uint8_t pt_frame_dnr_trace_get(void);
+
+/**
+ * @brief Read the most recent AUTO evaluation: the ISO and intra-CU inputs,
+ *        the selected leaf ('-' when the tree did not apply) and the alpha
+ *        that was in effect afterwards.
+ */
+void pt_frame_dnr_last_eval_get(uint32_t *iso, uint32_t *intra, char *leaf, uint32_t *alpha);
 
 /**
  * @brief Enable or disable dropping the frame being assembled while an I-frame
@@ -138,7 +164,8 @@ pt_frame_dnr_mode_t pt_frame_dnr_mode_get(void);
 uint8_t pt_frame_dnr_is_active(void);
 
 /**
- * @brief Gate state the supervisor is asking for.
+ * @brief Gate state the current policy (manual mode or the per-frame AUTO
+ *        eval on the assembler worker) is asking for.
  *
  * The ISR only latches this at a frame boundary, so right after a mode change
  * this can lead @ref pt_frame_dnr_is_active by up to one frame.

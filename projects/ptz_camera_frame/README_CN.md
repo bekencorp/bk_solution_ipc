@@ -16,7 +16,7 @@ ASR、BLE 配网、AP powerdown 保活等逻辑不可能与 `ptz_camera` 产生�
 | 文件 | 说明 |
 | --- | --- |
 | `ap/ap_main.c` | `ptz_camera` 的同名文件 + 一行 `pt_dnr` CLI 注册；板级/ISP 配置刻意保持一字不差 |
-| `ap/src/pt_frame_dnr_line.c` | 行中断组帧器：ring 取段、MVE 混合、双缓冲、帧尾发布、门控监督线程 |
+| `ap/src/pt_frame_dnr_line.c` | 行中断组帧器：ring 取段、MVE 混合、双缓冲、帧尾发布、逐帧自动 alpha 决策 |
 | `ap/src/pt_dma_copy.c` | HPDMA ch0 裸搬运，用于在行中断里预取 history |
 | `ap/src/ptz_frame_bringup.c` | 帧模式 H264 编码器的创建/销毁 + `pt_dnr` CLI + OSD 接管 |
 | `cp/vnd_cal.h` | 转发头（见 §4） |
@@ -80,12 +80,18 @@ CP 侧代码 100% 复用 `../ptz_camera/cp`，但 SDK 的 `cp/components/bk_init
 在 `ptz_camera` 的 `pt_state` / `pt_cloud` / `pt_isp_luma` 之外，本工程多一条：
 
 ```text
-pt_dnr status              # 门控状态 + 发布/丢帧计数
-pt_dnr auto | on | off     # AUTO 为 ISO + 运动量自动门控
-pt_dnr alpha <1..255>      # 当前帧权重，越小降噪越强、拖影越明显
-pt_dnr iso <0..5000>       # AUTO 门控的 ISO 开启阈值
-pt_dnr intra <value>       # AUTO 门控的运动量（intra_cu8_num）关闭阈值
+pt_dnr status              # 模式 + 最近一次 AUTO 评估 + 发布/丢帧计数
+pt_dnr auto | on | off     # AUTO = 恒 blend + 决策树 alpha；on/off 手动强制
+pt_dnr alpha <1..255>      # 手动当前帧权重，会切换到 manual-on
+pt_dnr tbl get             # 打印 AUTO alpha 决策树（叶子 a..o）
+pt_dnr tbl set <a-o> <1..255> [...]  # 运行时修改决策树叶子
+pt_dnr trace on | off      # 逐帧打印 AUTO alpha 决策
 ```
+
+AUTO 下每帧都做 blend，与 `isp_h264_tuning_3dnr` 一致；权重来自 15 叶决策
+树，输入是 ISO（噪声）和上一编码帧的 intra 8x8 CU 数（运动量）：ISO 越高
+降噪越强，运动越大降噪越弱以避免拖影。`pt_dnr alpha` 会切换到 manual-on
+从而绕过决策树；`pt_dnr off` 直通不 blend。
 
 `pt_dnr status` 里三个丢帧计数的含义不同，排查时不要混用：
 `drop_busy` 表示编码器或网络消费不过来，`drop_iframe` 是 I 帧保护主动丢的，
