@@ -30,6 +30,7 @@
 
 建议客户选择 `release/v4.0.1.x` 系列中版本号最大的标签进行开发和量产。仅需体验最新功能或参与开发时，才建议使用 `release/v4.0.1` 分支。
 
+<!-- readme-get-started:code -->
 ## 获取代码
 
 BK7259 IPC 解决方案和 Armino SMP SDK 均同步发布至 GitHub、Gitee 和 GitLab，可根据网络环境及访问权限选择代码源。
@@ -68,8 +69,7 @@ git clone --branch release/v4.0.1.7 https://github.com/bekencorp/bk_avdk_smp.git
 git clone --branch release/v4.0.1.7 https://github.com/bekencorp/bk_solution_ipc.git
 ```
 
-代码获取的更多说明见 [Armino SMP 快速入门](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/zh_CN/v4.0.1/get-started/index.html)。
-
+<!-- readme-get-started:env -->
 ## 编译环境安装
 
 Armino SMP 支持本地编译和 Docker 编译，可根据开发平台选择以下方式部署编译环境。
@@ -90,10 +90,11 @@ sudo bash tools/env_tools/setup/armino_env_setup.sh
 
 ### Docker 编译
 
-Docker 编译镜像为 [`bekencorp/armino-idk`](https://hub.docker.com/r/bekencorp/armino-idk/tags)，请选择 `1.5` 或更高版本的镜像标签，支持 Windows / Linux / macOS。
+Docker 编译镜像为 [bekencorp/armino-idk](https://hub.docker.com/r/bekencorp/armino-idk/tags)，请选择 `1.5` 或更高版本的镜像标签，支持 Windows / Linux / macOS。
 
-详细安装步骤请参阅 [Armino SMP 快速入门：环境部署及编译](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/zh_CN/v4.0.1/get-started/index.html)。
+详细安装步骤请参阅 [环境部署及编译](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/zh_CN/v4.0.1/get-started/index.html#smp-get-started-env)。
 
+<!-- readme-get-started:build -->
 ## 编译工程
 
 以 `ipc` 工程为例（位于 `projects/ipc`），通过 `SDK_DIR` 指向 Armino SMP SDK 后本地编译：
@@ -119,6 +120,7 @@ projects/ipc/build/bk7259/ipc/package/all-app.bin
 
 其他工程请将命令中的路径与 `PROJECT` 参数替换为对应的 `projects/<工程名>`。
 
+<!-- readme-get-started:flash -->
 ## 烧录固件
 
 可选择以下任一方式烧录固件：
@@ -128,17 +130,19 @@ projects/ipc/build/bk7259/ipc/package/all-app.bin
 
 烧录时请选择上一节编译生成的 `all-app.bin` 固件文件。
 
-详细烧录流程请参阅 [Armino SMP 快速入门](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/zh_CN/v4.0.1/get-started/index.html)。
+详细烧录流程请参阅 [烧录代码](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/zh_CN/v4.0.1/get-started/index.html#smp-get-started-flash)。
 
 ## 参考工程
-
-| 工程名 | 主要功能 | 详细说明 |
-| --- | --- | --- |
-| [ipc](../projects/ipc/) | 无屏 IPC 网络摄像头：SC3336 2304×1296 采集、H.264 网络图传、BLE 配网、双向音频、低功耗保活。 | [详细说明及使用说明在线文档](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/projects/ipc/index.html) |
-| [aov](../projects/aov/) | AOV 低功耗 IPC：CP/AP 状态机、移动检测与事件唤醒（开发中）。 | [详细说明及使用说明在线文档](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/projects/aov/index.html) |
-| [isp_h264_tuning](../projects/isp_h264_tuning/) | PC 端图像质量联调：Wi-Fi 预览 ISP 原始帧与 H.264 编码码流。 | [详细说明及使用说明在线文档](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/projects/isp_h264_tuning/index.html) |
-
-各工程的适用场景与差异说明，请参阅在线文档的 [示例工程](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/projects/index.html) 页面。
+以下列出参考工程，可点击查看工程详细说明。<!-- readme-projects:begin -->
+- [aov](/projects/aov/)
+- [ipc](/projects/ipc/)
+- [isp_h264_tuning](/projects/isp_h264_tuning/)
+- [isp_h264_tuning_3dnr](/projects/isp_h264_tuning_3dnr/)
+- [pt_camera](/projects/pt_camera/)
+- [pt_camera_frame](/projects/pt_camera_frame/)
+- [ptz_camera_200W](/projects/ptz_camera_200W/)
+<!-- readme-projects:end -->
+各工程的适用场景与差异说明，请参阅在线文档的 [参考工程](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/projects/index.html) 页面。
 
 ## BEKEN 相关资源
 
