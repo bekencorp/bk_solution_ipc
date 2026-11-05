@@ -18,6 +18,7 @@ void pt_record_service_set_motion(bool active);
 void pt_record_service_request_reevaluate(void);
 bk_err_t pt_record_service_reevaluate(void);
 bk_err_t pt_record_service_stop(void);
+bk_err_t pt_record_service_set_format_gate(bool enabled);
 
 ipc_device_ctrl_status_t pt_record_service_get_mode(ipc_record_mode_t *mode);
 ipc_device_ctrl_status_t pt_record_service_set_mode(

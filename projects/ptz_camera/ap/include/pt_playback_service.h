@@ -39,8 +39,10 @@ void pt_playback_service_cmd_get_status(void *params, void *id);
 /* 回放会话是否活跃（供 doorbell.preview.start 做直播互斥判定）。 */
 bool pt_playback_service_is_active(void);
 
-/* 停止回放并释放资源（断连、SD 拔出等场景调用）。 */
-void pt_playback_service_stop(void);
+/* 格式化期间禁止新回放会话，避免停止后又被客户端重新打开。 */
+void pt_playback_service_set_format_gate(bool enabled);
+/* 停止回放并释放资源；等待线程退出超时返回错误，调用者不得继续操作 SD。 */
+bk_err_t pt_playback_service_stop(void);
 
 #ifdef __cplusplus
 }

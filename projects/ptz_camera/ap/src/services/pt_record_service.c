@@ -34,6 +34,7 @@
 typedef struct {
     bool initialized;
     bool working;
+    bool format_gate;
     bool source_ready;
     bool wifi_ready_seen;
     bool time_ready_latched;
@@ -674,6 +675,7 @@ bk_err_t pt_record_service_reevaluate(void)
     }
     should_record =
         s_record.working &&
+        !s_record.format_gate &&
         s_record.source_ready &&
         pt_sd_storage_is_ready() &&
         s_record.time_ready_latched &&
@@ -714,6 +716,28 @@ bk_err_t pt_record_service_stop(void)
     }
     ret = pt_record_stop_locked(true);
     (void)rtos_unlock_mutex(&s_record.lock);
+    return ret;
+}
+
+bk_err_t pt_record_service_set_format_gate(bool enabled)
+{
+    bk_err_t ret = BK_OK;
+
+    if (!s_record.initialized ||
+        rtos_lock_mutex(&s_record.lock) != BK_OK) {
+        return BK_ERR_STATE;
+    }
+    if (s_record.format_gate != enabled) {
+        /* 先关门再停录像，避免移动事件在停止后立即重开新段。 */
+        s_record.format_gate = enabled;
+        if (enabled) {
+            ret = pt_record_stop_locked(true);
+        }
+    }
+    (void)rtos_unlock_mutex(&s_record.lock);
+    if (!enabled) {
+        pt_record_post_reevaluate();
+    }
     return ret;
 }
 

@@ -17,14 +17,34 @@ typedef enum {
     PT_SD_STATUS_MOUNTING,
     PT_SD_STATUS_READY,
     PT_SD_STATUS_ERROR,
+    PT_SD_STATUS_FORMATTING,
 } pt_sd_status_t;
+
+typedef enum {
+    PT_SD_FORMAT_OK = 0,
+    PT_SD_FORMAT_ERR_NO_CARD,
+    PT_SD_FORMAT_ERR_BUSY,
+    PT_SD_FORMAT_ERR_STATE,
+    PT_SD_FORMAT_ERR_MKFS,
+    PT_SD_FORMAT_ERR_MOUNT,
+} pt_sd_format_result_t;
 
 typedef enum {
     PT_RECORD_FILE_EVENT = 0,
     PT_RECORD_FILE_CONTINUOUS = 1,
 } pt_record_file_mode_t;
 
+typedef struct {
+    pt_sd_status_t status;
+    uint64_t total_kb;
+    uint64_t used_kb;
+    uint64_t free_kb;
+    bool formatting;
+    uint8_t progress;
+} pt_sd_storage_info_t;
+
 typedef void (*pt_sd_status_callback_t)(pt_sd_status_t status, void *user_data);
+typedef void (*pt_sd_format_progress_cb_t)(uint8_t progress, void *user_data);
 
 /* 回放查询返回的单段信息，duration 为内容时长（秒）。 */
 typedef struct {
@@ -37,6 +57,10 @@ bk_err_t pt_sd_storage_service_init(void);
 bk_err_t pt_sd_storage_service_deinit(void);
 pt_sd_status_t pt_sd_storage_get_status(void);
 bool pt_sd_storage_is_ready(void);
+bk_err_t pt_sd_storage_get_info(pt_sd_storage_info_t *info);
+/* 同步等待存储任务完成格式化；调用线程不得持有录像或存储锁。 */
+pt_sd_format_result_t pt_sd_storage_format_sync(
+        pt_sd_format_progress_cb_t progress_cb, void *user_data);
 void pt_sd_storage_register_callback(pt_sd_status_callback_t callback,
                                      void *user_data);
 

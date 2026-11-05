@@ -3,6 +3,7 @@
 #include <components/log.h>
 #include <os/os.h>
 
+#include "doorbell_jsonrpc.h"
 #include "ipc_device_control.h"
 #include "pt_capabilities.h"
 #include "pt_hardware_service.h"
@@ -12,6 +13,7 @@
 #include "pt_person_follow.h"
 #include "pt_playback_service.h"
 #include "pt_record_service.h"
+#include "pt_sd_storage_service.h"
 #include "pt_settings.h"
 #if CONFIG_VIDEO_OSD
 #include "video_osd.h"
@@ -23,9 +25,12 @@
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
 #define PT_FOLLOW_RESUME_DELAY_MS (10000u)
+#define PT_FORMAT_THREAD_STACK      (6144U)
 
 typedef struct {
     bool initialized;
+    bool format_active;
+    beken_thread_t format_thread;
     bool manual_ptz_active;
     bool home_active;
     bool duration_timer_initialized;
@@ -627,6 +632,164 @@ static void pt_device_control_disconnected(void)
     (void)rtos_unlock_mutex(&s_control.lock);
 }
 
+static void pt_device_control_format_progress_notify(uint8_t progress,
+                                                       const char *status)
+{
+    cJSON *params = cJSON_CreateObject();
+
+    if (params == NULL) {
+        return;
+    }
+    cJSON_AddNumberToObject(params, "progress", (double)progress);
+    cJSON_AddStringToObject(params, "status", status);
+    (void)doorbell_jsonrpc_send_notify("doorbell.notify.storage.formatProgress",
+                                       params);
+}
+
+static void pt_device_control_format_progress_cb(uint8_t progress, void *user_data)
+{
+    uint8_t *last_progress = (uint8_t *)user_data;
+
+    if (last_progress != NULL) {
+        *last_progress = progress;
+    }
+    pt_device_control_format_progress_notify(progress, "formatting");
+}
+
+static void pt_device_control_format_worker(void *arg)
+{
+    pt_sd_format_result_t result = PT_SD_FORMAT_ERR_STATE;
+    uint8_t progress = 0U;
+    bk_err_t ret;
+
+    (void)arg;
+    /* 任一等待期间都不持有 s_control.lock，避免与状态回调互相等待。 */
+    pt_playback_service_set_format_gate(true);
+    ret = pt_playback_service_stop();
+    if (ret == BK_OK) {
+        ret = pt_record_service_set_format_gate(true);
+        if (ret == BK_OK) {
+            result = pt_sd_storage_format_sync(
+                    pt_device_control_format_progress_cb, &progress);
+        }
+        /* 停止失败时 gate 也可能已置位，必须无条件恢复。 */
+        (void)pt_record_service_set_format_gate(false);
+    } else {
+        LOGE("format aborted: playback stop failed ret=%d\r\n", ret);
+    }
+    pt_playback_service_set_format_gate(false);
+
+    LOGI("SD format finished result=%d\r\n", result);
+    if (result == PT_SD_FORMAT_OK) {
+        pt_device_control_format_progress_notify(100U, "done");
+    } else {
+        pt_device_control_format_progress_notify(progress, "failed");
+    }
+    if (rtos_lock_mutex(&s_control.lock) == BK_OK) {
+        s_control.format_active = false;
+        s_control.format_thread = NULL;
+        (void)rtos_unlock_mutex(&s_control.lock);
+    } else {
+        s_control.format_active = false;
+        s_control.format_thread = NULL;
+    }
+    rtos_delete_thread(NULL);
+}
+
+static const char *pt_device_control_storage_status_name(pt_sd_status_t status)
+{
+    switch (status) {
+    case PT_SD_STATUS_ABSENT:
+        return "absent";
+    case PT_SD_STATUS_MOUNTING:
+    case PT_SD_STATUS_FORMATTING:
+        return "mounting";
+    case PT_SD_STATUS_READY:
+        return "ready";
+    default:
+        return "error";
+    }
+}
+
+static void pt_device_control_storage_get_info(void *params, void *id)
+{
+    cJSON *json_id = (cJSON *)id;
+    pt_sd_storage_info_t info;
+    cJSON *result;
+
+    (void)params;
+    if (pt_sd_storage_get_info(&info) != BK_OK) {
+        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
+        return;
+    }
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        (void)doorbell_rpc_send_error(json_id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+        return;
+    }
+    cJSON_AddStringToObject(result, "status",
+                            pt_device_control_storage_status_name(info.status));
+    cJSON_AddNumberToObject(result, "totalKB", (double)info.total_kb);
+    cJSON_AddNumberToObject(result, "usedKB", (double)info.used_kb);
+    cJSON_AddNumberToObject(result, "freeKB", (double)info.free_kb);
+    cJSON_AddBoolToObject(result, "formatting", info.formatting);
+    cJSON_AddNumberToObject(result, "progress", (double)info.progress);
+    (void)doorbell_rpc_send_result(json_id, result);
+}
+
+static void pt_device_control_storage_format(void *params, void *id)
+{
+    cJSON *json_id = (cJSON *)id;
+    cJSON *result;
+    bk_err_t ret;
+
+    (void)params;
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        (void)doorbell_rpc_send_error(json_id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+        return;
+    }
+    cJSON_AddBoolToObject(result, "accepted", true);
+
+    if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
+        cJSON_Delete(result);
+        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
+        return;
+    }
+    if (s_control.format_active) {
+        (void)rtos_unlock_mutex(&s_control.lock);
+        cJSON_Delete(result);
+        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_BUSY, NULL);
+        return;
+    }
+    if (pt_sd_storage_get_status() != PT_SD_STATUS_READY) {
+        (void)rtos_unlock_mutex(&s_control.lock);
+        cJSON_Delete(result);
+        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_NOT_READY, NULL);
+        return;
+    }
+    s_control.format_active = true;
+    ret = rtos_create_thread(&s_control.format_thread,
+                             BEKEN_DEFAULT_WORKER_PRIORITY,
+                             "pt_fmt",
+                             pt_device_control_format_worker,
+                             PT_FORMAT_THREAD_STACK,
+                             NULL);
+    if (ret != BK_OK) {
+        s_control.format_active = false;
+        s_control.format_thread = NULL;
+    }
+    (void)rtos_unlock_mutex(&s_control.lock);
+
+    if (ret != BK_OK) {
+        LOGE("create format worker failed ret=%d\r\n", ret);
+        cJSON_Delete(result);
+        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
+        return;
+    }
+    (void)doorbell_rpc_send_result(json_id, result);
+}
+
 static const ipc_device_control_ops_t s_ipc_control_ops = {
     .get_smart_light = pt_device_control_get_smart,
     .set_smart_light = pt_device_control_set_smart,
@@ -659,6 +822,8 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .playback_stop = pt_playback_service_cmd_stop,
     .playback_get_status = pt_playback_service_cmd_get_status,
     .playback_active = pt_playback_service_is_active,
+    .storage_get_info = pt_device_control_storage_get_info,
+    .storage_format = pt_device_control_storage_format,
 };
 
 bk_err_t pt_device_control_init(void)

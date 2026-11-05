@@ -45,6 +45,13 @@
 #define PT_RECORD_SEGMENT_RESERVE_BYTES  (170ULL * 1024ULL * 1024ULL)
 
 typedef struct {
+    beken_semaphore_t done_sem;
+    pt_sd_format_result_t result;
+    pt_sd_format_progress_cb_t progress_cb;
+    void *user_data;
+} pt_sd_format_request_t;
+
+typedef struct {
     bool initialized;
     volatile bool running;
     bool irq_registered;
@@ -56,6 +63,9 @@ typedef struct {
     volatile pt_sd_status_t status;
     pt_sd_status_callback_t callback;
     void *callback_user_data;
+    volatile bool format_busy;
+    volatile uint8_t format_progress;
+    pt_sd_format_request_t *format_request;
     /* 回放引用锁：被回放打开的文件路径（fs_lock 保护），GC 不删除它。 */
     char ref_path[PT_RECORD_MAX_PATH];
     /* 已确认存在有效索引的日期（YYYYMMDD，0 表示未知）。 */
@@ -1292,11 +1302,160 @@ static void pt_sd_on_mount_index_locked(void)
     }
 }
 
+/* 清除格式化期间积累的插拔事件；结束后发生的新变化仍需补投一次。 */
+static void pt_sd_format_resync_events(bool present)
+{
+    pt_sd_arm_next_edge();
+    while (rtos_get_semaphore(&s_storage.event_sem, 0) == BK_OK) {
+    }
+    /* 若清空事件期间 ISR 已关闭中断，这里重新按当前电平使能。 */
+    pt_sd_arm_next_edge();
+    if ((pt_sd_present_cb() != 0U) != present) {
+        (void)rtos_set_semaphore(&s_storage.event_sem);
+    }
+}
+
+static void pt_sd_format_report_progress(pt_sd_format_progress_cb_t progress_cb,
+                                         void *user_data, uint8_t progress)
+{
+    s_storage.format_progress = progress;
+    if (progress_cb != NULL) {
+        progress_cb(progress, user_data);
+    }
+}
+
+/* 只在存储任务中执行，调用者不得持有 fs_lock。 */
+static pt_sd_format_result_t pt_sd_format_card(
+        pt_sd_format_progress_cb_t progress_cb, void *user_data)
+{
+    struct bk_fatfs_partition partition = {0};
+    pt_sd_format_result_t result = PT_SD_FORMAT_OK;
+    bool mounted = false;
+    bool present;
+
+    s_storage.format_progress = 0U;
+    if (!pt_sd_present_cb()) {
+        return PT_SD_FORMAT_ERR_NO_CARD;
+    }
+
+    /* 状态回调可能停止录像并获取 fs_lock，必须先发布再拿锁。 */
+    pt_sd_publish_status(PT_SD_STATUS_FORMATTING);
+    pt_sd_format_report_progress(progress_cb, user_data, 10U);
+
+    partition.part_type = FATFS_DEVICE;
+    partition.part_dev.device_name = FATFS_DEV_SDCARD;
+    partition.mount_path = VFS_SD_0_PATITION_0;
+
+    pt_sd_fs_lock();
+    (void)umount(VFS_SD_0_PATITION_0);
+    s_storage.index_valid_day = 0U;
+    s_storage.ref_path[0] = '\0';
+    s_storage.format_progress = 30U;
+
+    if (mkfs("SOURCE_NONE", "fatfs", &partition) != 0) {
+        result = PT_SD_FORMAT_ERR_MKFS;
+        LOGE("format mkfs failed\n");
+    }
+
+    /* 即使 mkfs 失败也尝试恢复挂载；成功时保留原卡可用状态。 */
+    if (pt_sd_present_cb() && pt_sd_mount() == BK_OK) {
+        pt_sd_on_mount_index_locked();
+        mounted = true;
+    } else {
+        (void)umount(VFS_SD_0_PATITION_0);
+        if (result == PT_SD_FORMAT_OK) {
+            result = PT_SD_FORMAT_ERR_MOUNT;
+        }
+    }
+    if (!pt_sd_present_cb()) {
+        (void)umount(VFS_SD_0_PATITION_0);
+        s_storage.index_valid_day = 0U;
+    }
+    s_storage.format_progress = 80U;
+    pt_sd_fs_unlock();
+    pt_sd_format_report_progress(progress_cb, user_data, 80U);
+
+    present = pt_sd_present_cb() != 0U;
+    if (!present) {
+        result = PT_SD_FORMAT_ERR_NO_CARD;
+        pt_sd_publish_status(PT_SD_STATUS_ABSENT);
+    } else if (mounted) {
+        if (result == PT_SD_FORMAT_OK) {
+            s_storage.format_progress = 100U;
+        }
+        pt_sd_publish_status(PT_SD_STATUS_READY);
+    } else {
+        pt_sd_publish_status(PT_SD_STATUS_ERROR);
+    }
+    pt_sd_format_resync_events(present);
+    LOGI("format result=%d mounted=%u present=%u\n",
+         result, mounted ? 1U : 0U, present ? 1U : 0U);
+    return result;
+}
+
+static pt_sd_format_request_t *pt_sd_take_format_request(void)
+{
+    pt_sd_format_request_t *request = NULL;
+
+    if (rtos_lock_mutex(&s_storage.lock) == BK_OK) {
+        request = s_storage.format_request;
+        s_storage.format_request = NULL;
+        (void)rtos_unlock_mutex(&s_storage.lock);
+    }
+    return request;
+}
+
+pt_sd_format_result_t pt_sd_storage_format_sync(
+        pt_sd_format_progress_cb_t progress_cb, void *user_data)
+{
+    pt_sd_format_request_t request;
+    pt_sd_format_result_t result;
+
+    if (!s_storage.initialized || !s_storage.running ||
+        s_storage.lock == NULL || s_storage.event_sem == NULL) {
+        return PT_SD_FORMAT_ERR_STATE;
+    }
+    os_memset(&request, 0, sizeof(request));
+    request.progress_cb = progress_cb;
+    request.user_data = user_data;
+    if (rtos_init_semaphore(&request.done_sem, 1) != BK_OK) {
+        return PT_SD_FORMAT_ERR_STATE;
+    }
+    if (rtos_lock_mutex(&s_storage.lock) != BK_OK) {
+        (void)rtos_deinit_semaphore(&request.done_sem);
+        return PT_SD_FORMAT_ERR_STATE;
+    }
+    if (s_storage.format_busy) {
+        (void)rtos_unlock_mutex(&s_storage.lock);
+        (void)rtos_deinit_semaphore(&request.done_sem);
+        return PT_SD_FORMAT_ERR_BUSY;
+    }
+    s_storage.format_busy = true;
+    s_storage.format_request = &request;
+    (void)rtos_unlock_mutex(&s_storage.lock);
+
+    (void)rtos_set_semaphore(&s_storage.event_sem);
+    /* 请求在栈上，必须等存储任务写完成果后才能返回，不能因等待错误提前释放。 */
+    while (rtos_get_semaphore(&request.done_sem, BEKEN_WAIT_FOREVER) != BK_OK) {
+    }
+    result = request.result;
+
+    if (rtos_lock_mutex(&s_storage.lock) == BK_OK) {
+        s_storage.format_busy = false;
+        (void)rtos_unlock_mutex(&s_storage.lock);
+    } else {
+        s_storage.format_busy = false;
+    }
+    (void)rtos_deinit_semaphore(&request.done_sem);
+    return result;
+}
+
 static void pt_sd_storage_task(void *arg)
 {
     (void)arg;
 
     while (s_storage.running) {
+        pt_sd_format_request_t *format_request;
         bool present;
 
         if (rtos_get_semaphore(&s_storage.event_sem,
@@ -1305,6 +1464,13 @@ static void pt_sd_storage_task(void *arg)
         }
         if (!s_storage.running) {
             break;
+        }
+        format_request = pt_sd_take_format_request();
+        if (format_request != NULL) {
+            format_request->result = pt_sd_format_card(
+                    format_request->progress_cb, format_request->user_data);
+            (void)rtos_set_semaphore(&format_request->done_sem);
+            continue;
         }
         rtos_delay_milliseconds(PT_SD_DEBOUNCE_MS);
         present = pt_sd_present_cb() != 0U;
@@ -1432,6 +1598,39 @@ pt_sd_status_t pt_sd_storage_get_status(void)
 bool pt_sd_storage_is_ready(void)
 {
     return s_storage.status == PT_SD_STATUS_READY;
+}
+
+bk_err_t pt_sd_storage_get_info(pt_sd_storage_info_t *info)
+{
+    struct statfs fs_info;
+    uint64_t total_bytes;
+    uint64_t free_bytes;
+    int ret;
+
+    if (info == NULL) {
+        return BK_ERR_PARAM;
+    }
+    os_memset(info, 0, sizeof(*info));
+    info->status = s_storage.status;
+    info->formatting = s_storage.status == PT_SD_STATUS_FORMATTING;
+    info->progress = s_storage.format_progress;
+    if (info->status != PT_SD_STATUS_READY) {
+        return BK_OK;
+    }
+
+    pt_sd_fs_lock();
+    ret = statfs(VFS_SD_0_PATITION_0, &fs_info);
+    pt_sd_fs_unlock();
+    if (ret != 0 || fs_info.f_bsize == 0) {
+        return BK_FAIL;
+    }
+    total_bytes = (uint64_t)fs_info.f_blocks * (uint64_t)fs_info.f_bsize;
+    free_bytes = (uint64_t)fs_info.f_bfree * (uint64_t)fs_info.f_bsize;
+    info->total_kb = total_bytes / 1024ULL;
+    info->free_kb = free_bytes / 1024ULL;
+    info->used_kb = info->total_kb >= info->free_kb ?
+                    info->total_kb - info->free_kb : 0U;
+    return BK_OK;
 }
 
 void pt_sd_storage_register_callback(pt_sd_status_callback_t callback,

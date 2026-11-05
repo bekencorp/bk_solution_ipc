@@ -85,6 +85,7 @@ typedef struct {
     beken_semaphore_t start_sem;       /* 发送线程完成 buffer 分配后置位 */
     volatile bool start_ok;            /* 发送线程启动自检结果 */
     volatile bool session_active;
+    volatile bool format_gate;
     volatile bool stop_req;
     volatile bool seek_req;
     volatile uint32_t seek_target;
@@ -882,19 +883,22 @@ static bk_err_t pt_pb_thread_start(void)
     return BK_OK;
 }
 
-void pt_playback_service_stop(void)
+bk_err_t pt_playback_service_stop(void)
 {
     const char *service_name;
 
     if (!s_pb.session_active) {
-        return;
+        return BK_OK;
     }
     s_pb.stop_req = true;
     s_pb.seek_req = false;
     /* 先打断阻塞中的发送，再等待线程退出。 */
     ntwk_trans_chan_abort(NTWK_TRANS_CHAN_VIDEO, true);
     ntwk_trans_chan_abort(NTWK_TRANS_CHAN_AUDIO, true);
-    (void)rtos_get_semaphore(&s_pb.exit_sem, PT_PB_STOP_WAIT_MS);
+    if (rtos_get_semaphore(&s_pb.exit_sem, PT_PB_STOP_WAIT_MS) != BK_OK) {
+        LOGE("wait playback thread exit timeout\n");
+        return BK_ERR_TIMEOUT;
+    }
     service_name = ntwk_trans_get_service_name();
     if (service_name != NULL && strcmp(service_name, "cs2_service") == 0) {
         (void)ntwk_trans_chan_stop(NTWK_TRANS_CHAN_AUDIO);
@@ -905,11 +909,17 @@ void pt_playback_service_stop(void)
     s_pb.speed_target = 1.0f;
     s_pb.audio_on = true;
     LOGI("playback stopped\n");
+    return BK_OK;
 }
 
 bool pt_playback_service_is_active(void)
 {
     return s_pb.session_active;
+}
+
+void pt_playback_service_set_format_gate(bool enabled)
+{
+    s_pb.format_gate = enabled;
 }
 
 /* ---------------- 命令分发 ---------------- */
@@ -1054,7 +1064,9 @@ static void pt_pb_handle_start(cJSON *id)
 {
     uint8_t status;
 
-    if (s_pb.session_active) {
+    if (s_pb.format_gate) {
+        status = EVT_STATUS_BUSY;               /* 格式化期间禁止新会话 */
+    } else if (s_pb.session_active) {
         status = EVT_STATUS_OK;                 /* 幂等 */
     } else if (doorbell_preview_is_on()) {
         status = EVT_STATUS_BUSY;               /* 与直播互斥 */
@@ -1062,6 +1074,10 @@ static void pt_pb_handle_start(cJSON *id)
         status = EVT_STATUS_NOT_READY;
     } else if (pt_pb_thread_start() != BK_OK) {
         status = EVT_STATUS_ERROR;
+    } else if (s_pb.format_gate) {
+        /* 启动与格式化开门可能并发，启动后复查并自行回收。 */
+        (void)pt_playback_service_stop();
+        status = EVT_STATUS_BUSY;
     } else {
         status = EVT_STATUS_OK;
     }
@@ -1239,8 +1255,10 @@ void pt_playback_service_cmd_stop(void *params, void *id)
     if (!s_pb.session_active) {
         pt_pb_reply(json_id, EVT_STATUS_ALREADY, NULL);
     } else {
-        pt_playback_service_stop();
-        pt_pb_reply(json_id, EVT_STATUS_OK, NULL);
+        bk_err_t ret = pt_playback_service_stop();
+
+        pt_pb_reply(json_id,
+                    ret == BK_OK ? EVT_STATUS_OK : EVT_STATUS_ERROR, NULL);
     }
 }
 
