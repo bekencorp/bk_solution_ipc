@@ -253,20 +253,6 @@ static void doorbell_log_ble_payload(const char *name, const uint8_t *data, uint
     LOGD("\n");
 }
 
-static uint32_t doorbell_ble_mac_hash32(const uint8_t *mac, uint8_t mac_len)
-{
-    uint8_t i;
-    uint32_t hash = 2166136261U;
-
-    for (i = 0; i < mac_len; i++)
-    {
-        hash ^= mac[i];
-        hash *= 16777619U;
-    }
-
-    return hash;
-}
-
 static uint8_t doorbell_build_ipc_discovery_adv_data(uint8_t *adv_data, uint8_t adv_size)
 {
     uint8_t adv_index = 0;
@@ -289,19 +275,21 @@ static uint8_t doorbell_build_ipc_discovery_adv_data(uint8_t *adv_data, uint8_t 
 }
 
 static uint8_t doorbell_build_ipc_discovery_scan_rsp(uint8_t *scan_rsp, uint8_t scan_rsp_size,
-                                                     uint32_t device_hash)
+                                                     const uint8_t *mac)
 {
     uint8_t scan_index = 0;
     uint8_t name_type = ADV_TYPE_LOCAL_NAME;
     char local_name[16];
     int name_len;
 
-    if (scan_rsp == NULL || scan_rsp_size < BLE_LEGACY_PAYLOAD_MAX_SIZE )
+    if (scan_rsp == NULL || mac == NULL ||
+        scan_rsp_size < BLE_LEGACY_PAYLOAD_MAX_SIZE)
     {
         return 0;
     }
 
-    name_len = sprintf(local_name, "%s_%04X", ADV_NAME_HEAD, (uint16_t)(device_hash & 0xFFFF));
+    name_len = sprintf(local_name, "%s_%02X%02X%02X",
+                       ADV_NAME_HEAD, mac[3], mac[4], mac[5]);
 
     if ((2 + name_len + 2 + IPC_DISCOVERY_MANUFACTURER_LEN) > BLE_LEGACY_PAYLOAD_MAX_SIZE )
     {
@@ -324,10 +312,10 @@ static uint8_t doorbell_build_ipc_discovery_scan_rsp(uint8_t *scan_rsp, uint8_t 
     scan_rsp[scan_index++] = IPC_DISCOVERY_MODEL_ID & 0xFF;
     scan_rsp[scan_index++] = IPC_DISCOVERY_CAPABILITIES & 0xFF;
     scan_rsp[scan_index++] = IPC_DISCOVERY_CAPABILITIES >> 8;
-    scan_rsp[scan_index++] = device_hash & 0xFF;
-    scan_rsp[scan_index++] = (device_hash >> 8) & 0xFF;
-    scan_rsp[scan_index++] = (device_hash >> 16) & 0xFF;
-    scan_rsp[scan_index++] = (device_hash >> 24) & 0xFF;
+    scan_rsp[scan_index++] = mac[3];
+    scan_rsp[scan_index++] = mac[4];
+    scan_rsp[scan_index++] = mac[5];
+    scan_rsp[scan_index++] = 0;
 
     return scan_index;
 }
@@ -339,7 +327,6 @@ int doorbell_boarding_init(void)
     uint8_t adv_len = 0;
     uint8_t scan_rsp_len = 0;
     uint8_t mac[6];
-    uint32_t device_hash;
     int ret;
 
 
@@ -367,9 +354,8 @@ int doorbell_boarding_init(void)
 #endif
         ble_boarding_init_ex(&doorbell_boarding_info->boarding_info, 1);
         bk_bluetooth_get_address(mac);
-        device_hash = doorbell_ble_mac_hash32(mac, sizeof(mac));
         adv_len = doorbell_build_ipc_discovery_adv_data(adv_data, sizeof(adv_data));
-        scan_rsp_len = doorbell_build_ipc_discovery_scan_rsp(scan_rsp_data, sizeof(scan_rsp_data), device_hash);
+        scan_rsp_len = doorbell_build_ipc_discovery_scan_rsp(scan_rsp_data, sizeof(scan_rsp_data), mac);
 
         if (adv_len == 0 || scan_rsp_len == 0 ||
             adv_len > BLE_LEGACY_PAYLOAD_MAX_SIZE  || scan_rsp_len > BLE_LEGACY_PAYLOAD_MAX_SIZE)
