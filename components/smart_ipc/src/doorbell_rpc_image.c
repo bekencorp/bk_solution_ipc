@@ -42,6 +42,39 @@ static bool db_parse_night_vision(const char *text, ipc_night_vision_t *mode)
     return false;
 }
 
+static const char *db_anti_flicker_name(ipc_anti_flicker_t mode)
+{
+    switch (mode)
+    {
+    case IPC_ANTI_FLICKER_50HZ:
+        return "50hz";
+    case IPC_ANTI_FLICKER_60HZ:
+        return "60hz";
+    default:
+        return "off";
+    }
+}
+
+static bool db_parse_anti_flicker(const char *text, ipc_anti_flicker_t *mode)
+{
+    if (os_strcmp(text, "off") == 0)
+    {
+        *mode = IPC_ANTI_FLICKER_OFF;
+        return true;
+    }
+    if (os_strcmp(text, "50hz") == 0)
+    {
+        *mode = IPC_ANTI_FLICKER_50HZ;
+        return true;
+    }
+    if (os_strcmp(text, "60hz") == 0)
+    {
+        *mode = IPC_ANTI_FLICKER_60HZ;
+        return true;
+    }
+    return false;
+}
+
 /* ---- image.nightVision ---- */
 
 /* doorbell.image.getNightVision -> {"mode": "auto"} */
@@ -240,5 +273,72 @@ bk_err_t doorbell_rpc_image_set_flip(cJSON *params, cJSON *id)
     cJSON_AddBoolToObject(result, "enabled", final_enabled);
     cJSON_AddStringToObject(result, "effective", "immediate");
     LOGD("flip set: %u\r\n", (unsigned int)final_enabled);
+    return doorbell_rpc_send_result(id, result);
+}
+
+/* ---- image.antiFlicker ---- */
+
+/* doorbell.image.getAntiFlicker -> {"mode": "off"} */
+bk_err_t doorbell_rpc_image_get_anti_flicker(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
+    ipc_anti_flicker_t mode = IPC_ANTI_FLICKER_OFF;
+    cJSON *result;
+
+    (void)params;
+
+    if (ops != NULL && ops->get_anti_flicker != NULL)
+    {
+        status = ops->get_anti_flicker(&mode);
+    }
+    if (status != IPC_DEVICE_CTRL_OK)
+    {
+        return doorbell_rpc_send_ctrl_status(id, status, NULL);
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+    }
+    cJSON_AddStringToObject(result, "mode", db_anti_flicker_name(mode));
+    return doorbell_rpc_send_result(id, result);
+}
+
+/* doorbell.image.setAntiFlicker : params {"mode": "60hz"} ->
+ * result {"mode": "60hz", "effective": "immediate"} */
+bk_err_t doorbell_rpc_image_set_anti_flicker(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    cJSON *mode_item = params ? cJSON_GetObjectItem(params, "mode") : NULL;
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
+    ipc_anti_flicker_t mode = IPC_ANTI_FLICKER_OFF;
+    ipc_anti_flicker_t final_mode = IPC_ANTI_FLICKER_OFF;
+    cJSON *result;
+
+    if (mode_item == NULL || !cJSON_IsString(mode_item) ||
+        !db_parse_anti_flicker(mode_item->valuestring, &mode))
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Invalid mode", NULL);
+    }
+
+    if (ops != NULL && ops->set_anti_flicker != NULL)
+    {
+        status = ops->set_anti_flicker(mode, &final_mode);
+    }
+    if (status != IPC_DEVICE_CTRL_OK && status != IPC_DEVICE_CTRL_ALREADY)
+    {
+        return doorbell_rpc_send_ctrl_status(id, status, NULL);
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+    }
+    cJSON_AddStringToObject(result, "mode", db_anti_flicker_name(final_mode));
+    cJSON_AddStringToObject(result, "effective", "immediate");
+    LOGD("anti-flicker set: %s\r\n", db_anti_flicker_name(final_mode));
     return doorbell_rpc_send_result(id, result);
 }

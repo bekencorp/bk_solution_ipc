@@ -584,7 +584,9 @@ static int core_mqtt_client_establish_session(void)
 	s_transport.pNetworkContext = &s_net_ctx;
 	s_transport.send = core_mqtt_transport_send;
 	s_transport.recv = core_mqtt_transport_recv;
-	s_transport.writev = core_mqtt_transport_writev;
+	/* Leave writev unset: the port implementation copies the whole packet into
+	 * a 512 B buffer and fails silently for larger payloads, so let coreMQTT
+	 * send each vector through send() instead. */
 
 	s_fixed_buffer.pBuffer = s_network_buffer;
 	s_fixed_buffer.size = sizeof(s_network_buffer);

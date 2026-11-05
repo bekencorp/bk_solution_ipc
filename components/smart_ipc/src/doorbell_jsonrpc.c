@@ -50,6 +50,8 @@ static const db_rpc_entry_t s_rpc_table[] =
     { "doorbell.image.setOsd",                doorbell_rpc_image_set_osd },
     { "doorbell.image.getFlip",               doorbell_rpc_image_get_flip },
     { "doorbell.image.setFlip",               doorbell_rpc_image_set_flip },
+    { "doorbell.image.getAntiFlicker",        doorbell_rpc_image_get_anti_flicker },
+    { "doorbell.image.setAntiFlicker",        doorbell_rpc_image_set_anti_flicker },
     /* playback */
     { "doorbell.playback.queryDays",          doorbell_rpc_playback_query_days },
     { "doorbell.playback.queryRange",         doorbell_rpc_playback_query_range },

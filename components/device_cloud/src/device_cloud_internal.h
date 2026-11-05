@@ -32,9 +32,6 @@ extern "C" {
 #define DEVICE_CLOUD_PROVISION_MODEL_ID       "1001"
 #define DEVICE_CLOUD_PROVISION_FW_VERSION     "1.0.0"
 #define DEVICE_CLOUD_PROVISION_FROM_BOARD     "..."
-#define DEVICE_CLOUD_PROFILE_REGISTERED_SIZE  2
-#define DEVICE_CLOUD_PROFILE_WIFI_SSID_SIZE   33
-#define DEVICE_CLOUD_PROFILE_WIFI_PASSWORD_SIZE 64
 #define DEVICE_CLOUD_PROFILE_DEVICE_ID_SIZE   16
 #define DEVICE_CLOUD_PROFILE_DEVICE_UID_SIZE  32
 #define DEVICE_CLOUD_PROFILE_URL_SIZE         96
@@ -111,6 +108,11 @@ typedef struct {
     device_cloud_preview_ctx_t preview;
 } device_cloud_ctx_t;
 
+/* On-flash layout version of dc_profile / dc_mqtt_cred. Bump this whenever the
+ * blob layout changes: a device holding another version treats its saved
+ * profile as invalid, wipes the project env entries and re-provisions */
+#define DEVICE_CLOUD_PROFILE_VERSION   1u
+
 typedef struct {
     bool registered;
     int device_id;
@@ -145,6 +147,7 @@ bk_err_t device_cloud_register_wifi_events(void);
 void device_cloud_unregister_wifi_events(void);
 bk_err_t device_cloud_wifi_connect_with_ready_cb(device_cloud_wifi_ready_cb_t ready_cb);
 bk_err_t device_cloud_save_profile_to_flash(void);
+bk_err_t device_cloud_save_mqtt_credentials_to_flash(void);
 bk_err_t device_cloud_load_profile_from_flash(device_cloud_profile_config_t *profile);
 
 #ifdef __cplusplus

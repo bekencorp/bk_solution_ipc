@@ -2023,9 +2023,11 @@ bk_err_t device_cloud_connect_online(void)
         return ret;
     }
 
-    ret = device_cloud_save_profile_to_flash();
+    /* Only the credential entry is rewritten here: the 8 KB env area keeps one
+     * sector for GC, so a full profile rewrite after every refresh no longer fits */
+    ret = device_cloud_save_mqtt_credentials_to_flash();
     if (ret != BK_OK) {
-        LOGW("save refreshed runtime profile failed: %d\r\n", ret);
+        LOGW("save refreshed mqtt credential failed: %d\r\n", ret);
     }
 
     device_cloud_emit_online();

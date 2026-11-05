@@ -269,41 +269,6 @@ out:
     }
 }
 
-static void pt_cloud_cli_usage(void)
-{
-    bk_printf("usage:\r\n");
-    bk_printf("  pt_cloud unregister\r\n");
-    bk_printf("  pt_cloud reset_registration\r\n");
-    bk_printf("example:\r\n");
-    bk_printf("  pt_cloud unregister\r\n");
-}
-
-static void pt_cloud_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
-{
-    int ret = BK_FAIL;
-
-    if (argc < 2) {
-        pt_cloud_cli_usage();
-        goto out;
-    }
-
-    if ((os_strcmp(argv[1], "unregister") == 0 ||
-         os_strcmp(argv[1], "reset_registration") == 0) &&
-        argc == 2) {
-        ret = device_cloud_clear_saved_profile();
-        if (ret == BK_OK) {
-            bk_printf("[pt_cloud] saved registration ENV cleared, reboot to enter unregistered state\r\n");
-        }
-    } else {
-        pt_cloud_cli_usage();
-    }
-
-out:
-    if (pcWriteBuffer) {
-        os_snprintf(pcWriteBuffer, xWriteBufferLen, "%s", ret == BK_OK ? CLI_CMD_RSP_SUCCEED : CLI_CMD_RSP_ERROR);
-    }
-}
-
 static void pt_isp_luma_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen,
                                 int argc, char **argv)
 {
@@ -338,11 +303,6 @@ static const struct cli_command s_pt_state_commands[] =
     {"pt_state", "pt_state status | list | set <state> | post <event> [result] [value]", pt_state_cli_cmd},
 };
 
-static const struct cli_command s_pt_cloud_commands[] =
-{
-    {"pt_cloud", "pt_cloud unregister | reset_registration", pt_cloud_cli_cmd},
-};
-
 static const struct cli_command s_pt_isp_luma_commands[] =
 {
     {"pt_isp_luma", "query current ISP exposure luminance", pt_isp_luma_cli_cmd},
@@ -352,12 +312,6 @@ int cli_pt_state_init(void)
 {
     return cli_register_commands(s_pt_state_commands,
                                  sizeof(s_pt_state_commands) / sizeof(s_pt_state_commands[0]));
-}
-
-int cli_pt_cloud_init(void)
-{
-    return cli_register_commands(s_pt_cloud_commands,
-                                 sizeof(s_pt_cloud_commands) / sizeof(s_pt_cloud_commands[0]));
 }
 
 int cli_pt_isp_luma_init(void)

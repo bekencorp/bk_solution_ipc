@@ -55,6 +55,8 @@ bk_err_t doorbell_rpc_image_get_osd(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_image_set_osd(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_image_get_flip(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_image_set_flip(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_image_get_anti_flicker(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_image_set_anti_flicker(cJSON *params, cJSON *id);
 
 /* doorbell_rpc_playback.c */
 bk_err_t doorbell_rpc_playback_query_days(cJSON *params, cJSON *id);

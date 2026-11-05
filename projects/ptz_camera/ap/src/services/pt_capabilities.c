@@ -37,7 +37,7 @@ static const doorbell_capability_t s_capabilities[] = {
     { DOORBELL_CAP_IMAGE_OSD,            true,  NULL },
     { DOORBELL_CAP_IMAGE_NIGHT_VISION,   true,  "{\"values\":[\"auto\",\"on\",\"off\"]}" },
     { DOORBELL_CAP_IMAGE_FLIP,           true,  NULL },
-    { DOORBELL_CAP_IMAGE_ANTI_FLICKER,   false, "{\"values\":[\"off\",\"50hz\",\"60hz\"]}" },
+    { DOORBELL_CAP_IMAGE_ANTI_FLICKER,   true,  "{\"values\":[\"off\",\"50hz\",\"60hz\"]}" },
     { DOORBELL_CAP_MOTION_DETECTION,     false, "{\"sensitivityValues\":[0,1,2]}" },
     { DOORBELL_CAP_MOTION_AREA,          false, NULL },
     { DOORBELL_CAP_SOUND_DETECTION,      false, "{\"sensitivityValues\":[0,1]}" },

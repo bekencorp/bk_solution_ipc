@@ -29,7 +29,6 @@
 #endif
 
 extern int cli_pt_state_init(void);
-extern int cli_pt_cloud_init(void);
 extern int cli_pt_isp_luma_init(void);
 
 static void pt_psram_qos_config(void)
@@ -113,7 +112,6 @@ int main(void)
         BK_LOGE(NULL, "prompt tone init failed\r\n");
     }
     cli_pt_state_init();
-    cli_pt_cloud_init();
     cli_pt_isp_luma_init();
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
     pt_3dnr_cli_init();

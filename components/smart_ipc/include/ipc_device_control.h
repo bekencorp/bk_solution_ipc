@@ -37,6 +37,13 @@ typedef enum {
     IPC_NIGHT_VISION_OFF = 2,
 } ipc_night_vision_t;
 
+/* Values match the persisted protocol enum stored in PT_SLOT_ANTI_FLICKER */
+typedef enum {
+    IPC_ANTI_FLICKER_OFF = 0,
+    IPC_ANTI_FLICKER_50HZ = 1,
+    IPC_ANTI_FLICKER_60HZ = 2,
+} ipc_anti_flicker_t;
+
 typedef struct {
     ipc_device_ctrl_status_t (*get_smart_light)(bool *enabled);
     ipc_device_ctrl_status_t (*set_smart_light)(bool enabled,
@@ -52,6 +59,10 @@ typedef struct {
     /* 180-degree image flip (mirror + vflip); PTZ directions follow it. */
     ipc_device_ctrl_status_t (*get_flip)(bool *enabled);
     ipc_device_ctrl_status_t (*set_flip)(bool enabled, bool *final_enabled);
+    /* AE anti-flicker frequency; takes effect on the running ISP. */
+    ipc_device_ctrl_status_t (*get_anti_flicker)(ipc_anti_flicker_t *mode);
+    ipc_device_ctrl_status_t (*set_anti_flicker)(ipc_anti_flicker_t mode,
+                                                 ipc_anti_flicker_t *final_mode);
     ipc_device_ctrl_status_t (*ptz_move)(ipc_ptz_direction_t direction,
                                          uint8_t speed,
                                          uint16_t duration_ms);

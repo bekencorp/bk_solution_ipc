@@ -9,6 +9,9 @@
 #include <components/log.h>
 #include <components/system.h>
 #include <driver/gpio.h>
+#include <driver/isp_types.h>
+#include <modules/private/veri_isp/mpi_isp.h>
+#include <modules/veri_isp/mpi_isp_ae.h>
 #include <os/mem.h>
 #include <os/os.h>
 
@@ -243,6 +246,62 @@ void pt_hardware_service_view_flip_reload(void)
           s_hardware_service.camera_profile == PT_CAMERA_PROFILE_QR_PROVISION));
 }
 
+/* AE flicker frequency from the persisted enum, 0 means disable. */
+static uint32_t pt_hardware_service_anti_flicker_freq(uint8_t mode)
+{
+    if (mode == PT_ANTI_FLICKER_50HZ) {
+        return 50;
+    }
+    if (mode == PT_ANTI_FLICKER_60HZ) {
+        return 60;
+    }
+    return 0;
+}
+
+/* Only the anti-flicker field is changed; the remaining exposure attributes
+ * keep the calibration values. */
+bk_err_t pt_hardware_service_anti_flicker_reload(void)
+{
+    isp_control_t *isp = (isp_control_t *)app_isp_handle_get();
+    ISP_EXPOSURE_ATTR_S *exp;
+    uint32_t freq;
+    int ret;
+
+    if (isp == NULL) {
+        /* Camera off: keep the value and apply it on the next turn-on. */
+        return BK_OK;
+    }
+
+    /* A few hundred bytes, not on the caller stack (ctrl channel thread). */
+    exp = (ISP_EXPOSURE_ATTR_S *)os_malloc(sizeof(*exp));
+    if (exp == NULL) {
+        return BK_ERR_NO_MEM;
+    }
+
+    ret = VSI_MPI_ISP_GetExposureAttr(isp->port, exp);
+    if (ret != 0) {
+        LOGE("anti-flicker read exposure failed: %d\r\n", ret);
+        os_free(exp);
+        return BK_FAIL;
+    }
+
+    freq = pt_hardware_service_anti_flicker_freq(
+        pt_settings_get_u8(PT_SLOT_ANTI_FLICKER));
+    exp->autoAttr.antiflicker.enable = freq != 0 ? 1 : 0;
+    if (freq != 0) {
+        exp->autoAttr.antiflicker.flickerFreq = freq;
+    }
+    ret = VSI_MPI_ISP_SetExposureAttr(isp->port, exp);
+    os_free(exp);
+    /* Same as bk_isp_set_exposure_attr(): not streaming yet means the value
+     * only lands on commit. */
+    if (ret == 0 && !VSI_MPI_ISP_SnsStreamStatus(isp->port)) {
+        ret = VSI_MPI_ISP_CommitExposureAttr(isp->port);
+    }
+    LOGI("anti-flicker freq=%u ret=%d\r\n", (unsigned int)freq, ret);
+    return ret == 0 ? BK_OK : BK_FAIL;
+}
+
 static bk_err_t pt_hardware_service_camera_turn_on_full(void)
 {
     camera_board_config_t *config = app_camera_board_config_get();
@@ -366,6 +425,10 @@ static bk_err_t pt_hardware_service_camera_turn_on(
 
     if (ret == BK_OK) {
         s_hardware_service.camera_profile = profile;
+        /* QR provisioning keeps the calibration baseline, like mirror/flip. */
+        if (profile != PT_CAMERA_PROFILE_QR_PROVISION) {
+            (void)pt_hardware_service_anti_flicker_reload();
+        }
 #if defined(CONFIG_INTEGRATION_DOORBELL) && CONFIG_DOORBELL_AUDIO_SHARED_CAPTURE
         /*
          * Always-on capture starts together with the camera: during BOOTING

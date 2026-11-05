@@ -319,6 +319,48 @@ static ipc_device_ctrl_status_t pt_device_control_set_flip(bool enabled,
     return pt_device_control_status(ret);
 }
 
+static ipc_device_ctrl_status_t pt_device_control_get_anti_flicker(
+    ipc_anti_flicker_t *mode)
+{
+    if (mode == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    *mode = (ipc_anti_flicker_t)pt_settings_get_u8(PT_SLOT_ANTI_FLICKER);
+    LOGI("APP get anti-flicker: mode=%d\r\n", (int)*mode);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_anti_flicker(
+    ipc_anti_flicker_t mode, ipc_anti_flicker_t *final_mode)
+{
+    ipc_anti_flicker_t current =
+        (ipc_anti_flicker_t)pt_settings_get_u8(PT_SLOT_ANTI_FLICKER);
+    bk_err_t ret;
+
+    if (mode > IPC_ANTI_FLICKER_60HZ) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    if (current == mode) {
+        if (final_mode != NULL) {
+            *final_mode = current;
+        }
+        LOGI("APP set anti-flicker: already %d\r\n", (int)mode);
+        return IPC_DEVICE_CTRL_ALREADY;
+    }
+
+    ret = pt_settings_set_u8(PT_SLOT_ANTI_FLICKER, (uint8_t)mode);
+    if (ret == BK_OK) {
+        ret = pt_hardware_service_anti_flicker_reload();
+    }
+    if (final_mode != NULL) {
+        *final_mode = (ipc_anti_flicker_t)pt_settings_get_u8(PT_SLOT_ANTI_FLICKER);
+    }
+    LOGI("APP set anti-flicker: request=%d ret=%d final=%d\r\n",
+         (int)mode, ret,
+         final_mode != NULL ? (int)*final_mode : -1);
+    return pt_device_control_status(ret);
+}
+
 static ipc_device_ctrl_status_t pt_device_control_get_alarm_sound(bool *enabled)
 {
     bk_err_t ret = pt_device_control_get_alarm_sound_enabled(enabled);
@@ -594,6 +636,8 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .set_osd = pt_device_control_set_osd,
     .get_flip = pt_device_control_get_flip,
     .set_flip = pt_device_control_set_flip,
+    .get_anti_flicker = pt_device_control_get_anti_flicker,
+    .set_anti_flicker = pt_device_control_set_anti_flicker,
     .ptz_move = pt_device_control_ptz_move,
     .ptz_stop = pt_device_control_ptz_stop,
     .ptz_home = pt_device_control_ptz_home,
