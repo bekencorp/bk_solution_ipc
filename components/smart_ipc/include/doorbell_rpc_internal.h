@@ -50,6 +50,9 @@ bk_err_t doorbell_rpc_ptz_set_follow(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_storage_get_info(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_storage_format(cJSON *params, cJSON *id);
 
+/* doorbell_rpc_system.c */
+bk_err_t doorbell_rpc_device_reboot(cJSON *params, cJSON *id);
+
 /* doorbell_rpc_image.c */
 bk_err_t doorbell_rpc_image_get_night_vision(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_image_set_night_vision(cJSON *params, cJSON *id);

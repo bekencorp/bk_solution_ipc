@@ -46,6 +46,8 @@ static const db_rpc_entry_t s_rpc_table[] =
     /* storage */
     { "doorbell.storage.getInfo",             doorbell_rpc_storage_get_info },
     { "doorbell.storage.format",              doorbell_rpc_storage_format },
+    /* system */
+    { "doorbell.device.reboot",               doorbell_rpc_device_reboot },
     /* image */
     { "doorbell.image.getNightVision",        doorbell_rpc_image_get_night_vision },
     { "doorbell.image.setNightVision",        doorbell_rpc_image_set_night_vision },

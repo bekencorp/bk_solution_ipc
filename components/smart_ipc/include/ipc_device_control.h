@@ -101,6 +101,8 @@ typedef struct {
     void (*storage_get_info)(void *params, void *id);
     /* SD 卡格式化：实现负责异步执行、命令应答和结果通知。 */
     void (*storage_format)(void *params, void *id);
+    /* 设备重启：实现负责应答和异步优雅关机。 */
+    void (*device_reboot)(void *params, void *id);
 } ipc_device_control_ops_t;
 
 bk_err_t ipc_device_control_register(const ipc_device_control_ops_t *ops);
