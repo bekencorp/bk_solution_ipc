@@ -289,7 +289,7 @@ static uint8_t doorbell_build_ipc_discovery_scan_rsp(uint8_t *scan_rsp, uint8_t 
     }
 
     name_len = sprintf(local_name, "%s_%02X%02X%02X",
-                       ADV_NAME_HEAD, mac[3], mac[4], mac[5]);
+                       ADV_NAME_HEAD, mac[2], mac[1], mac[0]);
 
     if ((2 + name_len + 2 + IPC_DISCOVERY_MANUFACTURER_LEN) > BLE_LEGACY_PAYLOAD_MAX_SIZE )
     {
@@ -312,9 +312,9 @@ static uint8_t doorbell_build_ipc_discovery_scan_rsp(uint8_t *scan_rsp, uint8_t 
     scan_rsp[scan_index++] = IPC_DISCOVERY_MODEL_ID & 0xFF;
     scan_rsp[scan_index++] = IPC_DISCOVERY_CAPABILITIES & 0xFF;
     scan_rsp[scan_index++] = IPC_DISCOVERY_CAPABILITIES >> 8;
-    scan_rsp[scan_index++] = mac[3];
-    scan_rsp[scan_index++] = mac[4];
-    scan_rsp[scan_index++] = mac[5];
+    scan_rsp[scan_index++] = mac[2];
+    scan_rsp[scan_index++] = mac[1];
+    scan_rsp[scan_index++] = mac[0];
     scan_rsp[scan_index++] = 0;
 
     return scan_index;
