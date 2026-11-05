@@ -11,6 +11,8 @@
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
 #include "pt_3dnr_bringup.h"
 #endif
+#include "pt_playback_service.h"
+#include "pt_record_service.h"
 
 #define TAG "pt_ctrl"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -509,6 +511,9 @@ static ipc_device_ctrl_status_t pt_device_control_set_3dnr(bool enabled,
 
 static void pt_device_control_disconnected(void)
 {
+    /* 断连时自动停止回放：先置 abort 打断发送，再由
+     * 回放线程自行收尾，避免在事件线程内长时间阻塞。 */
+    pt_playback_service_stop();
     if (!s_control.initialized ||
         rtos_lock_mutex(&s_control.lock) != BK_OK) {
         return;
@@ -539,7 +544,18 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .set_alarm_sound = pt_device_control_set_alarm_sound,
     .get_3dnr = pt_device_control_get_3dnr,
     .set_3dnr = pt_device_control_set_3dnr,
+    .get_record_mode = pt_record_service_get_mode,
+    .set_record_mode = pt_record_service_set_mode,
     .cmd_disconnected = pt_device_control_disconnected,
+    .playback_query_days = pt_playback_service_cmd_query_days,
+    .playback_query_range = pt_playback_service_cmd_query_range,
+    .playback_start = pt_playback_service_cmd_start,
+    .playback_seek = pt_playback_service_cmd_seek,
+    .playback_pause = pt_playback_service_cmd_pause,
+    .playback_resume = pt_playback_service_cmd_resume,
+    .playback_stop = pt_playback_service_cmd_stop,
+    .playback_get_status = pt_playback_service_cmd_get_status,
+    .playback_active = pt_playback_service_is_active,
 };
 
 bk_err_t pt_device_control_init(void)
@@ -554,9 +570,16 @@ bk_err_t pt_device_control_init(void)
         return ret;
     }
     s_control.initialized = true;
+    ret = pt_playback_service_init();
+    if (ret != BK_OK) {
+        s_control.initialized = false;
+        (void)rtos_deinit_mutex(&s_control.lock);
+        return ret;
+    }
     pt_motor_register_idle_callback(pt_device_control_motor_idle, NULL);
     ret = ipc_device_control_register(&s_ipc_control_ops);
     if (ret != BK_OK) {
+        (void)pt_playback_service_deinit();
         s_control.initialized = false;
         (void)rtos_deinit_mutex(&s_control.lock);
         return ret;

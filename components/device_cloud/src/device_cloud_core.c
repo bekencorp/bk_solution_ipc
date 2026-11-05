@@ -37,6 +37,7 @@ extern int webclient_handle_response(struct webclient_session *session);
 device_cloud_ctx_t s_device_cloud;
 device_cloud_mqtt_ctx_t g_cloud_mqtt;
 device_cloud_identity_ctx_t *g_cloud_identity = NULL;
+bool g_cloud_profile_cleared = false;
 static device_cloud_provision_ctx_t *s_provision = NULL;
 static device_cloud_temp_mqtt_ctx_t *s_temp_mqtt = NULL;
 

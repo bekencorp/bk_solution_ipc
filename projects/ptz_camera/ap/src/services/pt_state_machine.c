@@ -16,7 +16,9 @@
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
 #include "pt_qr_provision_service.h"
+#include "pt_record_service.h"
 #include "pt_state_types.h"
+#include "doorbell_devices.h"
 
 #define TAG "pt_state"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -59,6 +61,7 @@ static const char *const s_event_names[PT_EVT_MAX] = {
         "CLOUD_PROVISION_BINDING_RESULT",
     [PT_EVT_MONITOR_MOTION_DETECTED] = "MONITOR_MOTION_DETECTED",
     [PT_EVT_MONITOR_MOTION_CLEARED] = "MONITOR_MOTION_CLEARED",
+    [PT_EVT_RECORD_REEVALUATE] = "RECORD_REEVALUATE",
     [PT_EVT_SERVICE_ERROR] = "SERVICE_ERROR",
     [PT_EVT_EXIT] = "EXIT",
 };
@@ -331,8 +334,20 @@ static void pt_state_machine_start_monitoring(void)
         return;
     }
 
+    if (smart_ipc_h264_attach() != BK_OK) {
+        LOGE("attach H264 source failed\r\n");
+        (void)pt_state_machine_turn_off_camera();
+        pt_state_machine_set_state(PT_STATE_ERROR);
+        return;
+    }
+    pt_record_service_set_source_ready(true);
+    pt_record_service_set_working(true);
+
     if (pt_state_machine_light_command(PT_CMD_LIGHT_START, 0) != BK_OK) {
         LOGE("start light service failed\r\n");
+        pt_record_service_set_working(false);
+        pt_record_service_set_source_ready(false);
+        (void)smart_ipc_h264_detach();
         (void)pt_state_machine_turn_off_camera();
         pt_state_machine_set_state(PT_STATE_ERROR);
         return;
@@ -344,11 +359,16 @@ static void pt_state_machine_start_monitoring(void)
     if (pt_state_machine_dispatch_command(&monitor_cmd) != BK_OK) {
         pt_light_service_set_transition_callback(NULL, NULL);
         (void)pt_state_machine_light_command(PT_CMD_LIGHT_STOP, 0);
+        pt_record_service_set_working(false);
+        pt_record_service_set_source_ready(false);
+        (void)smart_ipc_h264_detach();
+        (void)pt_state_machine_turn_off_camera();
         pt_state_machine_set_state(PT_STATE_ERROR);
         return;
     }
 
     pt_state_machine_set_state(PT_STATE_WORKING);
+    pt_record_service_request_reevaluate();
 }
 
 static void pt_state_machine_stop_monitoring(void)
@@ -361,6 +381,9 @@ static void pt_state_machine_stop_monitoring(void)
     (void)pt_state_machine_dispatch_command(&monitor_cmd);
     (void)pt_state_machine_light_command(PT_CMD_LIGHT_STOP, 0);
     pt_light_service_set_transition_callback(NULL, NULL);
+    pt_record_service_set_working(false);
+    pt_record_service_set_source_ready(false);
+    (void)smart_ipc_h264_detach();
     (void)pt_state_machine_turn_off_camera();
 }
 
@@ -400,6 +423,9 @@ static bool pt_state_machine_handle_common_event(const pt_event_t *event)
 
     switch (event->id) {
     case PT_EVT_SERVICE_ERROR:
+        if (s_pt_state_machine.state == PT_STATE_WORKING) {
+            pt_state_machine_stop_monitoring();
+        }
         pt_state_machine_set_state(PT_STATE_ERROR);
         return true;
 
@@ -548,6 +574,7 @@ static void pt_state_machine_handle_unprovisioned(const pt_event_t *event)
 
     case PT_EVT_WIFI_READY:
         LOGI("WiFi ready\r\n");
+        pt_record_service_set_wifi_ready();
         break;
 
     case PT_EVT_WIFI_CONNECT_FAILED:
@@ -587,6 +614,7 @@ static void pt_state_machine_handle_working(const pt_event_t *event)
 
     case PT_EVT_WIFI_READY:
         LOGI("WiFi ready while WORKING\r\n");
+        pt_record_service_set_wifi_ready();
         break;
 
     case PT_EVT_WIFI_CONNECT_FAILED:
@@ -607,10 +635,18 @@ static void pt_state_machine_handle_working(const pt_event_t *event)
 
     case PT_EVT_MONITOR_MOTION_DETECTED:
         (void)pt_state_machine_light_command(PT_CMD_LIGHT_SET_MOTION, 1);
+        pt_record_service_set_motion(true);
         break;
 
     case PT_EVT_MONITOR_MOTION_CLEARED:
         (void)pt_state_machine_light_command(PT_CMD_LIGHT_SET_MOTION, 0);
+        pt_record_service_set_motion(false);
+        break;
+
+    case PT_EVT_RECORD_REEVALUATE:
+        if (pt_record_service_reevaluate() != BK_OK) {
+            LOGW("record reevaluate did not start/continue recording\r\n");
+        }
         break;
 
     default:
@@ -814,9 +850,17 @@ bk_err_t pt_state_machine_init(void)
         goto fail_monitor;
     }
 
+    ret = pt_record_service_init();
+    if (ret != BK_OK) {
+        LOGE("record service init failed: %d\r\n", ret);
+        goto fail_qr;
+    }
+
     s_pt_state_machine.initialized = true;
     return BK_OK;
 
+fail_qr:
+    (void)pt_qr_provision_service_deinit();
 fail_monitor:
     (void)pt_monitor_service_deinit();
 fail_hardware:
@@ -873,6 +917,11 @@ bk_err_t pt_state_machine_deinit(void)
         }
     }
 
+    if (s_pt_state_machine.state == PT_STATE_WORKING ||
+        smart_ipc_h264_is_ready()) {
+        pt_state_machine_stop_monitoring();
+    }
+    (void)pt_record_service_deinit();
     (void)pt_monitor_service_deinit();
     (void)pt_qr_provision_service_deinit();
     pt_light_service_set_transition_callback(NULL, NULL);

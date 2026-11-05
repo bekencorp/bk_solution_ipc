@@ -19,6 +19,9 @@
 #if CONFIG_NTWK_H264_DROP_POLICY
 #include "h264_backpressure_drop.h"
 #endif
+#if CONFIG_NTWK_CS2_CONGESTION_DROP
+#include "cs2_congestion_drop.h"
+#endif
 
 #define TAG "db-codec"
 
@@ -162,6 +165,11 @@ uint32_t encoder_buffer_complete(bk_h264_encode_outbuf_info_t *info)
         bk_encoded_data_complete_request((uint8_t *)buffer);
 #if CONFIG_NTWK_H264_DROP_POLICY
         if (ntwk_h264_backpressure_drop_consume_force_idr() && app_codec_enc_handler != NULL) {
+            bk_h264_encode_force_idr(app_codec_enc_handler);
+        }
+#endif
+#if CONFIG_NTWK_CS2_CONGESTION_DROP
+        if (ntwk_cs2_congestion_consume_force_idr() && app_codec_enc_handler != NULL) {
             bk_h264_encode_force_idr(app_codec_enc_handler);
         }
 #endif

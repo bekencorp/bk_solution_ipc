@@ -54,6 +54,14 @@ int doorbell_devices_init(void);
 int doorbell_camera_turn_on(camera_parameters_t *parameters);
 int doorbell_camera_turn_off(void);
 
+/**
+ * Attach/detach H264 to an ISP owned by the product project.
+ * These APIs never open or close the ISP.
+ */
+bk_err_t smart_ipc_h264_attach(void);
+bk_err_t smart_ipc_h264_detach(void);
+bool smart_ipc_h264_is_ready(void);
+
 int doorbell_display_turn_on(display_board_config_t *config);
 int doorbell_display_turn_off(void);
 
@@ -78,6 +86,7 @@ int doorbell_video_transfer_turn_on(void);
  * BK_ERR_NOT_SUPPORT: 不支持该操作
  */
 int doorbell_video_transfer_turn_off(void);
+bool doorbell_preview_is_on(void);
 
 #ifdef CONFIG_MDS_SNAPSHOT
 /**

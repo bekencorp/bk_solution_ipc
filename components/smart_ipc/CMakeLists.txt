@@ -13,7 +13,15 @@ elseif (CONFIG_INTEGRATION_DOORBELL)
 		src/doorbell_network_transfer.c
 		src/doorbell_devices.c
 		src/doorbell_cmd.c
+		src/doorbell_jsonrpc.c
+		src/doorbell_rpc_core.c
+		src/doorbell_rpc_preview.c
+		src/doorbell_rpc_media.c
+		src/doorbell_rpc_device.c
+		src/doorbell_rpc_playback.c
 		src/bk_smart_config.c
+		src/h264_stream_hub.c
+		src/h264_frame_pump.c
 	)
 endif()
 
@@ -25,7 +33,7 @@ endif()
 
 endif() # CONFIG_SMART_IPC
 
-set(req doorbell_common media_utils bk_network_transfer avdk_utils lwip_intf_v2_1 bk_wifi_driver cs2p2p bk_bluetooth multimedia_device_service bk_peripheral media_service bk_asr_service bk_vfs bk_encoder)
+set(req doorbell_common media_utils bk_network_transfer avdk_utils lwip_intf_v2_1 bk_wifi_driver cs2p2p bk_bluetooth multimedia_device_service bk_peripheral media_service bk_asr_service bk_vfs bk_encoder bk_frame_buffer json)
 
 if (CONFIG_VIDEO_OSD)
 	list(APPEND req video_osd)

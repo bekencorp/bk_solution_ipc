@@ -21,6 +21,7 @@
 #include "doorbell_devices.h"
 #include "doorbell_audio_device.h"
 #include "doorbell_cmd.h"
+#include "doorbell_jsonrpc.h"
 #include "ipc_device_control.h"
 #include "app_display.h"
 
@@ -39,12 +40,6 @@
 #define LOGV(...) BK_LOGV(TAG, ##__VA_ARGS__)
 
 #define DOORBELL_CMD_BUFFER (1460)
-#define DOORBELL_NOTIFY_FLAGS (0xFF << 24)
-
-typedef enum
-{
-    DBNOTIFY_HEARTBEAT = 1 | (DOORBELL_NOTIFY_FLAGS),
-} dbnotify_t;
 
 typedef struct
 {
@@ -80,6 +75,11 @@ void ipc_device_control_cmd_disconnected(void)
     {
         s_device_control_ops->cmd_disconnected();
     }
+}
+
+const ipc_device_control_ops_t *ipc_device_control_get_ops(void)
+{
+    return s_device_control_ops;
 }
 
 static void doorbell_device_control_report(uint32_t opcode,
@@ -150,13 +150,7 @@ static void doorbell_keep_alive_timer_handler(void *data)
 {
     LOGD("doorbell_keep_alive_timer_handler\n");
 
-    db_evt_head_t evt;
-    evt.opcode = CHECK_ENDIAN_UINT16(DBNOTIFY_HEARTBEAT);
-    evt.status = EVT_STATUS_OK;
-    evt.length = CHECK_ENDIAN_UINT16(0);
-    evt.flags = EVT_FLAGS_COMPLETE;
-
-    ntwk_trans_ctrl_send((uint8_t *)&evt, sizeof(db_evt_head_t));
+    doorbell_jsonrpc_send_notify("doorbell.notify.heartbeat", NULL);
 }
 
 int doorbell_keep_alive_start_timer(UINT32 time_ms)
@@ -357,6 +351,36 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
 
         case DBCMD_SET_CAMERA_TURN_ON:
         {
+            /* ============ TEMP: 端侧联调兼容，APP 接入 PREVIEW_* 后整段删除 ============
+             * APP 暂时仍下发旧 CAMERA_TURN_ON，这里直接当作 PREVIEW_START 处理。 */
+            {
+                int compat_ret;
+
+                if (doorbell_preview_is_on())
+                {
+                    compat_ret = BK_OK;
+                }
+                else if (s_device_control_ops != NULL &&
+                         s_device_control_ops->playback_active != NULL &&
+                         s_device_control_ops->playback_active())
+                {
+                    /* 回放进行中：VIDEO 通道被回放占用，拒绝旧联调命令启动直播，
+                     * 否则两路帧会在 VIDEO 通道混杂。 */
+                    compat_ret = EVT_STATUS_BUSY;
+                }
+                else if (!smart_ipc_h264_is_ready())
+                {
+                    LOGE("camera on -> preview start: source not ready\n");
+                    compat_ret = BK_ERR_NOT_FOUND;
+                }
+                else
+                {
+                    compat_ret = doorbell_video_transfer_turn_on();
+                }
+                doorbell_transmission_event_report(cmd.opcode, compat_ret & 0xFF, EVT_FLAGS_COMPLETE);
+            }
+            break;
+            /* ============================ TEMP END ============================ */
 #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
             bool camera_vote_was_set = (doorbell_mm_service_get_status() & MM_STATUS_CAMERA_MASK) != 0;
             doorbell_mm_service_vote(MM_STATUS_CAMERA_BIT, true);
@@ -404,20 +428,8 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
 
             doorbell_transmission_event_report(cmd.opcode, cam_ret & 0xFF, EVT_FLAGS_COMPLETE);
 
-            int trans_ret = BK_OK;
-            if (cam_ret == BK_OK)
-            {
-                trans_ret = doorbell_video_transfer_turn_on();
-                if (trans_ret != BK_OK)
-                {
-                    LOGE("doorbell_video_transfer_turn_on failed\n");
-                    doorbell_camera_turn_off();
-                }
-            }
-
             #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
-            int ret = (cam_ret == BK_OK && trans_ret == BK_OK) ? BK_OK : BK_FAIL;
-            if (ret != BK_OK && !camera_vote_was_set)
+            if (cam_ret != BK_OK && !camera_vote_was_set)
             {
                 doorbell_mm_service_vote(MM_STATUS_CAMERA_BIT, false);
             }
@@ -427,7 +439,23 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
 
         case DBCMD_SET_CAMERA_TURN_OFF:
         {
-            doorbell_video_transfer_turn_off();
+            /* ============ TEMP: 端侧联调兼容，APP 接入 PREVIEW_* 后整段删除 ============
+             * APP 暂时仍下发旧 CAMERA_TURN_OFF，这里直接当作 PREVIEW_STOP 处理。 */
+            {
+                int compat_ret;
+
+                if (doorbell_preview_is_on())
+                {
+                    compat_ret = doorbell_video_transfer_turn_off();
+                }
+                else
+                {
+                    compat_ret = BK_OK;
+                }
+                doorbell_transmission_event_report(cmd.opcode, compat_ret & 0xFF, EVT_FLAGS_COMPLETE);
+            }
+            break;
+            /* ============================ TEMP END ============================ */
             int ret = doorbell_camera_turn_off();
             if (ret != BK_OK)
             {
@@ -569,191 +597,6 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
         {
             doorbell_get_lcd_status(cmd.opcode);
 
-        }
-        break;
-
-        case DBCMD_GET_HUMAN_DETECTION:
-        case DBCMD_GET_SMART_LIGHT:
-        case DBCMD_GET_ALARM_SOUND:
-        case DBCMD_GET_3DNR:
-        {
-            bool enabled = false;
-            uint8_t payload[2] = {1, 0};
-            ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
-
-            if (cmd.param != 0 || cmd.length != 0)
-            {
-                status = IPC_DEVICE_CTRL_INVALID_PARAM;
-            }
-            else if (s_device_control_ops != NULL)
-            {
-                if (cmd.opcode == DBCMD_GET_HUMAN_DETECTION &&
-                    s_device_control_ops->get_human_detection != NULL)
-                {
-                    status = s_device_control_ops->get_human_detection(&enabled);
-                }
-                else if (cmd.opcode == DBCMD_GET_SMART_LIGHT &&
-                         s_device_control_ops->get_smart_light != NULL)
-                {
-                    status = s_device_control_ops->get_smart_light(&enabled);
-                }
-                else if (cmd.opcode == DBCMD_GET_ALARM_SOUND &&
-                         s_device_control_ops->get_alarm_sound != NULL)
-                {
-                    status = s_device_control_ops->get_alarm_sound(&enabled);
-                }
-                else if (cmd.opcode == DBCMD_GET_3DNR &&
-                         s_device_control_ops->get_3dnr != NULL)
-                {
-                    status = s_device_control_ops->get_3dnr(&enabled);
-                }
-            }
-
-            payload[1] = enabled ? 1 : 0;
-            doorbell_device_control_report(cmd.opcode, status,
-                                           (status == IPC_DEVICE_CTRL_OK ||
-                                            status == IPC_DEVICE_CTRL_ALREADY) ?
-                                               payload : NULL,
-                                           (status == IPC_DEVICE_CTRL_OK ||
-                                            status == IPC_DEVICE_CTRL_ALREADY) ?
-                                               sizeof(payload) : 0);
-        }
-        break;
-
-        case DBCMD_SET_HUMAN_DETECTION:
-        case DBCMD_SET_SMART_LIGHT:
-        case DBCMD_SET_ALARM_SOUND:
-        case DBCMD_SET_3DNR:
-        {
-            bool final_enabled = false;
-            uint8_t payload[2] = {1, 0};
-            ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
-
-            LOGI("APP RX switch opcode=%u payload=[%02x %02x]\n",
-                 cmd.opcode,
-                 cmd.length > 0 ? ptr->payload[0] : 0,
-                 cmd.length > 1 ? ptr->payload[1] : 0);
-
-            if (cmd.param != 0 || cmd.length != 2 ||
-                ptr->payload[0] != 1 || ptr->payload[1] > 1)
-            {
-                status = IPC_DEVICE_CTRL_INVALID_PARAM;
-            }
-            else if (s_device_control_ops != NULL)
-            {
-                if (cmd.opcode == DBCMD_SET_HUMAN_DETECTION &&
-                    s_device_control_ops->set_human_detection != NULL)
-                {
-                    status = s_device_control_ops->set_human_detection(
-                        ptr->payload[1] != 0, &final_enabled);
-                }
-                else if (cmd.opcode == DBCMD_SET_SMART_LIGHT &&
-                         s_device_control_ops->set_smart_light != NULL)
-                {
-                    status = s_device_control_ops->set_smart_light(
-                        ptr->payload[1] != 0, &final_enabled);
-                }
-                else if (cmd.opcode == DBCMD_SET_ALARM_SOUND &&
-                         s_device_control_ops->set_alarm_sound != NULL)
-                {
-                    status = s_device_control_ops->set_alarm_sound(
-                        ptr->payload[1] != 0, &final_enabled);
-                }
-                else if (cmd.opcode == DBCMD_SET_3DNR &&
-                         s_device_control_ops->set_3dnr != NULL)
-                {
-                    status = s_device_control_ops->set_3dnr(
-                        ptr->payload[1] != 0, &final_enabled);
-                }
-            }
-
-            payload[1] = final_enabled ? 1 : 0;
-            doorbell_device_control_report(cmd.opcode, status,
-                                           (status == IPC_DEVICE_CTRL_OK ||
-                                            status == IPC_DEVICE_CTRL_ALREADY) ?
-                                               payload : NULL,
-                                           (status == IPC_DEVICE_CTRL_OK ||
-                                            status == IPC_DEVICE_CTRL_ALREADY) ?
-                                               sizeof(payload) : 0);
-        }
-        break;
-
-        case DBCMD_PTZ_MOVE:
-        {
-            ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
-            uint16_t duration_ms = 0;
-
-            if (cmd.length == 6)
-            {
-                duration_ms = (uint16_t)ptr->payload[4] |
-                              ((uint16_t)ptr->payload[5] << 8);
-            }
-            LOGI("APP RX PTZ MOVE payload=[%02x %02x %02x %02x %02x %02x] "
-                 "direction=%u speed=%u duration=%u\n",
-                 cmd.length > 0 ? ptr->payload[0] : 0,
-                 cmd.length > 1 ? ptr->payload[1] : 0,
-                 cmd.length > 2 ? ptr->payload[2] : 0,
-                 cmd.length > 3 ? ptr->payload[3] : 0,
-                 cmd.length > 4 ? ptr->payload[4] : 0,
-                 cmd.length > 5 ? ptr->payload[5] : 0,
-                 cmd.length > 1 ? ptr->payload[1] : 0,
-                 cmd.length > 2 ? ptr->payload[2] : 0,
-                 duration_ms);
-
-            if (cmd.param != 0 || cmd.length != 6 ||
-                ptr->payload[0] != 1 ||
-                ptr->payload[1] < IPC_PTZ_DIR_UP ||
-                ptr->payload[1] > IPC_PTZ_DIR_RIGHT ||
-                ptr->payload[2] < 1 || ptr->payload[2] > 100 ||
-                ptr->payload[3] != 0 || duration_ms == 0)
-            {
-                status = IPC_DEVICE_CTRL_INVALID_PARAM;
-            }
-            else if (s_device_control_ops != NULL &&
-                     s_device_control_ops->ptz_move != NULL)
-            {
-                status = s_device_control_ops->ptz_move(
-                    (ipc_ptz_direction_t)ptr->payload[1],
-                    ptr->payload[2], duration_ms);
-            }
-
-            doorbell_device_control_report(cmd.opcode, status, NULL, 0);
-        }
-        break;
-
-        case DBCMD_PTZ_STOP:
-        {
-            ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
-
-            LOGI("APP RX PTZ STOP\n");
-            if (cmd.param != 0 || cmd.length != 0)
-            {
-                status = IPC_DEVICE_CTRL_INVALID_PARAM;
-            }
-            else if (s_device_control_ops != NULL &&
-                     s_device_control_ops->ptz_stop != NULL)
-            {
-                status = s_device_control_ops->ptz_stop();
-            }
-            doorbell_device_control_report(cmd.opcode, status, NULL, 0);
-        }
-        break;
-
-        case DBCMD_PTZ_HOME:
-        {
-            ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
-
-            LOGI("APP RX PTZ HOME\n");
-            if (cmd.param != 0 || cmd.length != 0)
-            {
-                status = IPC_DEVICE_CTRL_INVALID_PARAM;
-            }
-            else if (s_device_control_ops != NULL &&
-                     s_device_control_ops->ptz_home != NULL)
-            {
-                status = s_device_control_ops->ptz_home();
-            }
-            doorbell_device_control_report(cmd.opcode, status, NULL, 0);
         }
         break;
 

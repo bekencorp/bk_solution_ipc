@@ -159,6 +159,11 @@ static bk_err_t device_cloud_delete_env_key(const char *key)
 bk_err_t device_cloud_save_profile_to_flash(void)
 {
 #if CONFIG_EASY_FLASH
+    if (g_cloud_profile_cleared) {
+        LOGW("profile already cleared, skip save\r\n");
+        return BK_ERR_STATE;
+    }
+
     if (device_cloud_save_env_string(DEVICE_CLOUD_ENV_WIFI_SSID,
                                      s_device_cloud.wifi.wifi_ssid,
                                      DEVICE_CLOUD_PROFILE_WIFI_SSID_SIZE) != BK_OK ||
@@ -243,6 +248,15 @@ bk_err_t device_cloud_clear_saved_profile(void)
     };
     bk_err_t result = BK_OK;
 
+    /* 先置位清除标志并抹掉内存副本，阻断云端流程的并发/后续落盘，
+     * 避免刚删掉的注册信息在重启前被 device_cloud_save_profile_to_flash() 重新写回 */
+    g_cloud_profile_cleared = true;
+    os_memset(&s_device_cloud.wifi, 0, sizeof(s_device_cloud.wifi));
+    os_memset(&g_cloud_mqtt, 0, sizeof(g_cloud_mqtt));
+    if (g_cloud_identity != NULL) {
+        os_memset(g_cloud_identity, 0, sizeof(*g_cloud_identity));
+    }
+
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         if (device_cloud_delete_env_key(keys[i]) != BK_OK) {
             result = BK_FAIL;
@@ -251,6 +265,8 @@ bk_err_t device_cloud_clear_saved_profile(void)
 
     if (result == BK_OK) {
         LOGI("saved registration profile cleared\r\n");
+    } else {
+        LOGE("saved registration profile clear incomplete\r\n");
     }
 
     return result;

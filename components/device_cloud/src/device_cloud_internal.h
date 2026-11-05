@@ -129,6 +129,9 @@ typedef struct {
 extern device_cloud_ctx_t s_device_cloud;
 extern device_cloud_mqtt_ctx_t g_cloud_mqtt;
 extern device_cloud_identity_ctx_t *g_cloud_identity;
+/* 长按复位清空注册信息后置位，用于阻断云端流程把已清除的配置重新写回 flash，
+ * 新一次配网写入 Wi-Fi 配置时自动复位 */
+extern bool g_cloud_profile_cleared;
 
 void device_cloud_emit_event(device_cloud_event_t event, bk_err_t result);
 void device_cloud_free_binding_payload(void);

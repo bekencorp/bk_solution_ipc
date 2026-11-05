@@ -23,7 +23,8 @@ extern "C" {
 /* CP-side GPIO configuration is used ONLY for declaring GPIO pins that
  * require interrupts, and for configuring the UART0 pins. All other GPIO
  * pinmux/pull/level/etc. settings should be configured on the AP side. */
-#define GPIO_IS_AP_OWNED_INTERRUPT(gpio_id) ((gpio_id) == GPIO_29)
+#define GPIO_IS_AP_OWNED_INTERRUPT(gpio_id) \
+    ((gpio_id) == GPIO_5 || (gpio_id) == GPIO_29)
 
 #define GPIO_DEFAULT_DEV_CONFIG  \
 {\

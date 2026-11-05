@@ -54,7 +54,7 @@ bool pt_3dnr_mode_enabled(void);
  * @brief Set the 3DNR mode flag (takes effect at the next camera session).
  *
  * Does not touch a running pipeline: a live preview keeps the pipeline it was
- * started with. Set from DBCMD_SET_3DNR (APK) or the "pt_dnr mode on|off"
+ * started with. Set from doorbell.image.set3dnr (APK) or the "pt_dnr mode on|off"
  * CLI command.
  */
 void pt_3dnr_mode_set(bool enabled);

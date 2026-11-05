@@ -5,6 +5,7 @@
 #include "doorbell_network_transfer.h"
 #include "network_transfer.h"
 #include "doorbell_cmd.h"
+#include "doorbell_jsonrpc.h"
 #include "doorbell_audio_device.h"
 #include "doorbell_comm.h"
 #include "doorbell_network.h"
@@ -74,7 +75,9 @@ bk_err_t doorbell_bk_net_cntrl_recv(uint8_t *data, uint32_t length)
         return BK_FAIL;
     }
 #endif
-    doorbell_transmission_cmd_recive_callback(data, length);
+    /* Control channel is JSON-framed (CONFIG_NTWK_CTRL_CHAN_JSON): the payload
+     * is a complete, reassembled JSON-RPC 2.0 text. */
+    doorbell_jsonrpc_handle_cmd((const char *)data, length);
     return BK_OK;
 }
 
@@ -413,6 +416,10 @@ bk_err_t doorbell_network_transfer_stop(void)
 bk_err_t doorbell_bk_network_transfer_init(char *service_name, void *param)
 {
     LOGI("%s start\r\n", __func__);
+
+    /* Prepare the JSON-RPC TX path (shared control-channel buffer serialization)
+     * before the control channel can deliver commands. */
+    (void)doorbell_jsonrpc_init();
 
 #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
     ntwk_server_net_info_t net_info;

@@ -171,6 +171,9 @@ bk_err_t device_cloud_wifi_set_config(const device_cloud_wifi_config_t *config)
         return BK_ERR_PARAM;
     }
 
+    /* 收到新的 Wi-Fi 配置说明进入了新的配网流程，解除清除标志，允许重新落盘 */
+    g_cloud_profile_cleared = false;
+
     if (device_cloud_save_string(s_device_cloud.wifi.wifi_ssid,
                                  sizeof(s_device_cloud.wifi.wifi_ssid),
                                  config->ssid) != BK_OK ||

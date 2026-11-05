@@ -439,11 +439,9 @@ static void doorbell_message_handle(void *param)
                     }
 #endif
 
-                    /* Abrupt disconnect: phone may not have sent TURN_OFF, so close
-                     * camera/LCD hardware explicitly. Both are safe no-ops when
-                     * already closed (video_enable/lcd_enable == false). */
-                    doorbell_camera_turn_off();
-                    doorbell_display_turn_off();
+                    /* 与 PREVIEW 断连一致：只停网络侧 transfer，不关闭 camera/display。
+                     * 本工程（ptz_camera）的 ISP/H264/Hub 由本地状态机常驻，录像与监视
+                     * 持续使用该源；App 突然掉线（未发关闭命令）时不得拆掉常驻源。 */
 
                     #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
                     /* Abrupt disconnect: phone may not have sent TURN_OFF, clear stale

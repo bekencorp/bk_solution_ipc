@@ -173,7 +173,7 @@ MP 视频链路支持可选的 3DNR（时域降噪）管线，分为三层控制
 | 层级 | 开关 | 作用 |
 | --- | --- | --- |
 | 编译期 | `CONFIG_PTZ_CAMERA_3DNR_SUPPORT`（默认 `y`） | 链接 `ap/src/3dnr/` 下的 3DNR 框架代码 |
-| 会话级 | RAM mode flag，由客户端（`DBCMD_SET_3DNR`）或 CLI（`pt_dnr mode on/off`）设置 | 选择本次摄像头会话使用的管线；camera 启动时读取一次并锁定整个会话 |
+| 会话级 | RAM mode flag，由客户端（`doorbell.image.set3dnr`）或 CLI（`pt_dnr mode on/off`）设置 | 选择本次摄像头会话使用的管线；camera 启动时读取一次并锁定整个会话 |
 | 管线内 | `pt_dnr auto\|on\|off` | 控制 3DNR 管线内部是否执行混合（blend） |
 
 mode flag 默认为**关**（stock 路径），仅保存在 RAM 中，重启后恢复默认；
@@ -237,7 +237,7 @@ pt_dnr trace on | off        # 逐帧打印 AUTO alpha 决策
 当前电机移动速度为固件固定值；客户端命令中的 `speed` 参数会记录到日志，但不会改变
 实际步进速度。方向移动达到软件边界或指定持续时间后自动停止。
 
-3DNR 通过 `DBCMD_GET_3DNR` / `DBCMD_SET_3DNR` 查询和设置。该配置仅保存在 RAM 中
+3DNR 通过 JSON-RPC `doorbell.image.get3dnr` / `doorbell.image.set3dnr` 查询和设置。该配置仅保存在 RAM 中
 （重启后恢复默认），并在下一次摄像头会话生效。
 
 ## 5. 硬件配置

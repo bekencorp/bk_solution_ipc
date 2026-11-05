@@ -74,22 +74,24 @@ typedef enum
     DBCMD_DEVICE_POWER_ON_NOTIFY = 20,
 #endif
 
-    DBCMD_GET_HUMAN_DETECTION = 20,
-    DBCMD_SET_HUMAN_DETECTION = 21,
-    DBCMD_GET_SMART_LIGHT = 22,
-    DBCMD_SET_SMART_LIGHT = 23,
-    DBCMD_PTZ_MOVE = 24,
-    DBCMD_PTZ_STOP = 25,
-    DBCMD_PTZ_HOME = 26,
-    DBCMD_GET_ALARM_SOUND = 27,
-    DBCMD_SET_ALARM_SOUND = 28,
-    DBCMD_GET_3DNR = 29,
-    DBCMD_SET_3DNR = 30,
-
     DBCMD_PNG = 100,
 } dbcmd_t;
 
+/* 回放状态变化通知（设备→APP，opcode 带 OPCODE_NOTIFICATION） */
+#define EVT_PLAYBACK_READY          ((uint32_t)(60u | OPCODE_NOTIFICATION)) /* payload: utc_actual(u32) */
+#define EVT_PLAYBACK_PROGRESS       ((uint32_t)(61u | OPCODE_NOTIFICATION)) /* payload: utc_current(u32) */
+#define EVT_PLAYBACK_SEGMENT_SWITCH ((uint32_t)(62u | OPCODE_NOTIFICATION)) /* payload: utc_seg_start(u32), utc_seg_end(u32) */
+#define EVT_PLAYBACK_GAP_SKIP       ((uint32_t)(63u | OPCODE_NOTIFICATION)) /* payload: utc_gap_begin(u32), utc_gap_end(u32), utc_resume(u32) */
+#define EVT_PLAYBACK_PAUSED         ((uint32_t)(64u | OPCODE_NOTIFICATION)) /* payload: utc_current(u32) */
+#define EVT_PLAYBACK_ERROR          ((uint32_t)(65u | OPCODE_NOTIFICATION)) /* payload: 无（reason 由 status 表达） */
+
 void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length);
+
+/* Keepalive timer helpers (defined per-integrator in doorbell_cmd.c). */
+int doorbell_keep_alive_start_timer(UINT32 time_ms);
+int doorbell_keep_alive_stop_timer(void);
+bk_err_t doorbell_cmd_server_init(void);
+bk_err_t doorbell_cmd_server_deinit(void);
 
 #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
 void doorbell_transmission_device_power_on_notify(void);

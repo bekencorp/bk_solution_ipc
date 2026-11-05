@@ -13,7 +13,7 @@ menu "PTZ Camera 3DNR Configuration"
             by slice with no denoise.
 
             When set, the ACTIVE pipeline is still selected at runtime: the
-            RAM-only mode flag (pt_3dnr_mode_enabled, set via DBCMD_SET_3DNR
+            RAM-only mode flag (pt_3dnr_mode_enabled, set via doorbell.image.set3dnr
             from the APK or "pt_dnr mode on|off" from the CLI, default off)
             is read once per camera turn-on by doorbell_devices.c. Off keeps
             the stock flexa path; on builds the 3DNR frame path.

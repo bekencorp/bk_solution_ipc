@@ -17,6 +17,8 @@
 #include "mds_img_manager.h"
 #include <lcd/lcd_mipi_hx8399c_1080x1920.h>
 #include "devices_mgmt.h"
+#include "h264_stream_hub.h"
+#include "h264_frame_pump.h"
 #include <sys_types.h>
 #include <modules/pm.h>
 #if CONFIG_MDS_SNAPSHOT || CONFIG_H264_QP_PRESET_QUALITY || CONFIG_H264_QP_PRESET_FIXED_QP || CONFIG_H264_QP_PRESET_BALANCED || CONFIG_H264_QP_PRESET_ANTI_STUTTER || CONFIG_H264_QP_PRESET_LAN_HD
@@ -78,23 +80,67 @@ db_device_info_t *db_device_info = NULL;
 
 #if CONFIG_VIDEO_OSD
 #define DOORBELL_OSD_MIN_NTP_EPOCH 1704067200L /* 2024-01-01 00:00:00 */
+#define DOORBELL_OSD_RETRY_MS 5000U
 
-static void doorbell_video_osd_start(void *encode_handle)
+static beken2_timer_t s_osd_retry_timer;
+static bool s_osd_retry_timer_inited = false;
+static bool s_osd_wait_logged = false;
+static void *s_osd_pending_enc = NULL;
+
+static void doorbell_video_osd_try(void);
+
+static void doorbell_video_osd_retry_cb(void *larg, void *rarg)
+{
+    (void)larg;
+    (void)rarg;
+    doorbell_video_osd_try();
+}
+
+static void doorbell_video_osd_schedule_retry(void)
+{
+    bk_err_t ret;
+
+    if (s_osd_retry_timer_inited) {
+        ret = rtos_oneshot_reload_timer_ex(&s_osd_retry_timer,
+                                           DOORBELL_OSD_RETRY_MS,
+                                           doorbell_video_osd_retry_cb,
+                                           NULL, NULL);
+    } else {
+        ret = rtos_init_oneshot_timer(&s_osd_retry_timer,
+                                      DOORBELL_OSD_RETRY_MS,
+                                      doorbell_video_osd_retry_cb,
+                                      NULL, NULL);
+        if (ret == BK_OK) {
+            s_osd_retry_timer_inited = true;
+            ret = rtos_start_oneshot_timer(&s_osd_retry_timer);
+        }
+    }
+    if (ret != BK_OK) {
+        LOGW("start OSD retry timer failed: %d\n", ret);
+    }
+}
+
+static void doorbell_video_osd_try(void)
 {
     struct timeval tv = {0};
     struct tm tm_info = {0};
     time_t now;
     char datetime[32];
-    avdk_err_t ret;
 
-    if (encode_handle == NULL) {
-        LOGW("skip time OSD: encoder is not ready\n");
+    if (s_osd_pending_enc == NULL) {
         return;
     }
 
+    /* NTP 未就绪时保持周期重试（与 ntp_sync_task 自身的重试策略一致），
+     * 避免开机时 H264/相机先于 NTP 就绪导致时间 OSD 永久缺失。 */
     if (bk_rtc_gettimeofday(&tv, NULL) != BK_OK ||
         tv.tv_sec < DOORBELL_OSD_MIN_NTP_EPOCH) {
-        LOGW("skip time OSD: NTP time is not ready\n");
+        if (!s_osd_wait_logged) {
+            LOGW("time OSD waiting for NTP, retry every %ums\n",
+                 (unsigned)DOORBELL_OSD_RETRY_MS);
+            s_osd_wait_logged = true;
+        }
+        doorbell_video_osd_schedule_retry();
         return;
     }
 
@@ -108,10 +154,41 @@ static void doorbell_video_osd_start(void *encode_handle)
                 tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
                 tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
 
-    ret = video_osd_time_on((bk_h264_encode_ctlr_handle_t)encode_handle, datetime);
-    if (ret != AVDK_ERR_OK) {
-        LOGE("start time OSD failed, ret=%d\n", ret);
+    if (video_osd_time_on((bk_h264_encode_ctlr_handle_t)s_osd_pending_enc,
+                          datetime) != AVDK_ERR_OK) {
+        LOGE("start time OSD failed\n");
+        return;
     }
+
+    s_osd_pending_enc = NULL;
+    s_osd_wait_logged = false;
+    if (s_osd_retry_timer_inited &&
+        rtos_is_oneshot_timer_running(&s_osd_retry_timer)) {
+        (void)rtos_stop_oneshot_timer(&s_osd_retry_timer);
+    }
+    LOGI("time osd on, seed=%s\n", datetime);
+}
+
+static void doorbell_video_osd_start(void *encode_handle)
+{
+    if (encode_handle == NULL) {
+        LOGW("skip time OSD: encoder is not ready\n");
+        return;
+    }
+    /* 记录待叠加的编码器句柄，RTC 有效后立即生效，否则周期重试。 */
+    s_osd_pending_enc = encode_handle;
+    doorbell_video_osd_try();
+}
+
+static void doorbell_video_osd_stop(void)
+{
+    s_osd_pending_enc = NULL;
+    s_osd_wait_logged = false;
+    if (s_osd_retry_timer_inited &&
+        rtos_is_oneshot_timer_running(&s_osd_retry_timer)) {
+        (void)rtos_stop_oneshot_timer(&s_osd_retry_timer);
+    }
+    video_osd_time_off();
 }
 #endif
 
@@ -188,6 +265,38 @@ typedef struct
     beken_thread_t transfer_thread;
 } db_trans_cfg_t;
 static db_trans_cfg_t *s_db_trans_cfg = NULL;
+
+static bk_err_t doorbell_h264_hub_start(void)
+{
+    bk_err_t ret = h264_stream_hub_init(
+        H264_STREAM_HUB_DEFAULT_CAPACITY_BYTES,
+        H264_STREAM_HUB_DEFAULT_MAX_NODES,
+        CONFIG_BK_ENCODER_H264_MAX_OUTPUT_BUFFER);
+    if (ret != BK_OK)
+    {
+        LOGE("h264 hub init failed: %d\n", ret);
+        return ret;
+    }
+    ret = h264_frame_pump_start();
+    if (ret != BK_OK)
+    {
+        LOGE("h264 pump start failed: %d\n", ret);
+        (void)h264_stream_hub_deinit();
+    }
+    return ret;
+}
+
+static void doorbell_h264_hub_stop(void)
+{
+    bk_err_t ret;
+
+    (void)h264_frame_pump_stop();
+    ret = h264_stream_hub_deinit();
+    if (ret != BK_OK)
+    {
+        LOGE("h264 hub deinit failed: %d\n", ret);
+    }
+}
 
 int doorbell_get_supported_camera_devices(int opcode)
 {
@@ -512,6 +621,12 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
 
         LOGI("%s %d decode_handle = %p, encode_handle = %p\r\n", __func__, __LINE__, info->decode_handle, info->encode_handle);
 
+        ret = doorbell_h264_hub_start();
+        if (ret != BK_OK)
+        {
+            goto err;
+        }
+
         ret = bk_flexa_mjpegd_h264e_bond_start(&info->h264e_bond, info->decode_handle, info->encode_handle);
         if (ret != BK_OK)
         {
@@ -530,14 +645,11 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
     }
     else
     {
+        ret = app_isp_mipi_camera_turn_on(app_camera_board_config_get());
+        if (ret != BK_OK)
         {
-            /* Camera is kept on by the platform; doorbell only attaches its
-             * encode/transfer pipeline to the existing ISP path. */
-            if (app_isp_handle_get() == NULL || app_isp_camera_ctlr_handle_get() == NULL)
-            {
-                LOGE("camera is not ready\n");
-                goto err;
-            }
+            LOGE("app_isp_mipi_camera_turn_on failed: %d\n", ret);
+            goto err;
         }
 
         ret = devices_mgmt_set_display_source(DISPLAY_STREAM_ID_MIPI_CSI, NULL);
@@ -615,6 +727,13 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
             }
         }
 
+        /* flexa 与 3DNR frame 两种模式共用：hub 消费编码器输出，对下游一致。 */
+        ret = doorbell_h264_hub_start();
+        if (ret != BK_OK)
+        {
+            goto err;
+        }
+
 #ifdef CONFIG_MDS_SNAPSHOT
         /* Pre-allocate snapshot buffers only; open SP on capture to avoid idle ISP load. */
         (void)bk_snapshot_sw_prepare();
@@ -658,6 +777,7 @@ err:
             info->h264e_bond = NULL;
         }
         app_uvc_turn_off(1);
+        doorbell_h264_hub_stop();
         app_h264_encode_close();
         app_jpeg_decode_close();
         info->decode_handle = NULL;
@@ -666,6 +786,7 @@ err:
     }
     else
     {
+        doorbell_h264_hub_stop();
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
         /* Roll back the pipeline this session latched at turn-on. */
         if (s_session_3dnr)
@@ -688,6 +809,7 @@ err:
 #ifdef CONFIG_MDS_SNAPSHOT
         (void)bk_snapshot_sw_deinit();
 #endif
+        app_isp_camera_turn_off();
     }
 
     info->video_enable = false;
@@ -706,7 +828,7 @@ int doorbell_camera_turn_off(void)
     }
 
 #if CONFIG_VIDEO_OSD
-    video_osd_time_off();
+    doorbell_video_osd_stop();
 #endif
 
     if (info->camera_id == UVC_DEVICE_ID)
@@ -719,6 +841,7 @@ int doorbell_camera_turn_off(void)
             info->h264e_bond = NULL;
         }
 
+        doorbell_h264_hub_stop();
         ret = app_uvc_turn_off(1);//default port id is 1
         if (ret != BK_OK)
         {
@@ -744,6 +867,8 @@ int doorbell_camera_turn_off(void)
     else
     {
         gpu_pipeline_detach(info);
+
+        doorbell_h264_hub_stop();
 
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
         /* Tear down the pipeline this session latched at turn-on. */
@@ -777,7 +902,7 @@ int doorbell_camera_turn_off(void)
 #ifdef CONFIG_MDS_SNAPSHOT
         (void)bk_snapshot_sw_deinit();
 #endif
-        ret = BK_OK;
+        ret = app_isp_camera_turn_off();
 
     }
 
@@ -793,6 +918,129 @@ int doorbell_camera_turn_off(void)
     return ret;
 }
 
+bk_err_t smart_ipc_h264_attach(void)
+{
+    db_device_info_t *info = db_device_info;
+    bk_err_t ret;
+
+    if (info == NULL)
+    {
+        return BK_ERR_STATE;
+    }
+    if (info->video_enable)
+    {
+        return BK_OK;
+    }
+    if (app_isp_handle_get() == NULL ||
+        app_isp_camera_ctlr_handle_get() == NULL)
+    {
+        LOGE("%s, ISP is not ready\n", __func__);
+        return BK_ERR_STATE;
+    }
+
+    info->camera_id = 0U;
+    info->transfer_format = BK_IMAGE_FORMAT_H264;
+    ret = devices_mgmt_set_display_source(DISPLAY_STREAM_ID_MIPI_CSI, NULL);
+    if (ret != BK_OK)
+    {
+        return ret;
+    }
+
+    ret = app_h264e_turn_on();
+    if (ret != BK_OK)
+    {
+        goto fail;
+    }
+    info->isp_handle = app_isp_handle_get();
+    info->encode_handle = app_h264_encode_handle_get();
+    if (info->isp_handle == NULL || info->encode_handle == NULL)
+    {
+        ret = BK_ERR_STATE;
+        goto fail;
+    }
+
+#if CONFIG_H264_QP_PRESET_QUALITY || CONFIG_H264_QP_PRESET_FIXED_QP || CONFIG_H264_QP_PRESET_BALANCED || CONFIG_H264_QP_PRESET_ANTI_STUTTER || CONFIG_H264_QP_PRESET_LAN_HD
+    ret = doorbell_apply_h264_qp_preset(info->encode_handle);
+    if (ret != BK_OK)
+    {
+        goto fail;
+    }
+#endif
+
+    ret = doorbell_h264_hub_start();
+    if (ret != BK_OK)
+    {
+        goto fail;
+    }
+    ret = bk_flexa_isp_h264e_bond_start(
+        &info->h264e_bond, info->isp_handle, info->encode_handle);
+    if (ret != BK_OK)
+    {
+        goto fail;
+    }
+
+#ifdef CONFIG_MDS_SNAPSHOT
+    (void)bk_snapshot_sw_prepare();
+#endif
+    info->video_enable = true;
+#if CONFIG_VIDEO_OSD
+    doorbell_video_osd_start(info->encode_handle);
+#endif
+    LOGI("%s success\n", __func__);
+    return BK_OK;
+
+fail:
+    if (info->h264e_bond != NULL)
+    {
+        bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
+        info->h264e_bond = NULL;
+    }
+    doorbell_h264_hub_stop();
+    (void)app_h264e_turn_off();
+    info->isp_handle = NULL;
+    info->encode_handle = NULL;
+    info->video_enable = false;
+    return ret;
+}
+
+bk_err_t smart_ipc_h264_detach(void)
+{
+    db_device_info_t *info = db_device_info;
+    bk_err_t ret = BK_OK;
+
+    if (info == NULL || !info->video_enable)
+    {
+        return BK_OK;
+    }
+#if CONFIG_VIDEO_OSD
+    doorbell_video_osd_stop();
+#endif
+    if (info->h264e_bond != NULL)
+    {
+        bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
+        info->h264e_bond = NULL;
+    }
+    doorbell_h264_hub_stop();
+    if (app_h264e_turn_off() != BK_OK)
+    {
+        ret = BK_FAIL;
+    }
+#ifdef CONFIG_MDS_SNAPSHOT
+    (void)bk_snapshot_sw_deinit();
+#endif
+    info->isp_handle = NULL;
+    info->encode_handle = NULL;
+    info->video_enable = false;
+    LOGI("%s ret=%d\n", __func__, ret);
+    return ret;
+}
+
+bool smart_ipc_h264_is_ready(void)
+{
+    return db_device_info != NULL && db_device_info->video_enable &&
+           h264_stream_hub_is_ready() && h264_frame_pump_is_running();
+}
+
 int doorbell_video_transfer_turn_on(void)
 {
     int ret = BK_FAIL;
@@ -804,9 +1052,9 @@ int doorbell_video_transfer_turn_on(void)
         return ret;
     }
 
-    if (info->video_enable == false)
+    if (info->video_enable == false || !smart_ipc_h264_is_ready())
     {
-        LOGE("%s: video not open!\n", __func__);
+        LOGE("%s: H264 source not ready!\n", __func__);
         return ret;
     }
 
@@ -844,6 +1092,11 @@ int doorbell_video_transfer_turn_off(void)
    // ntwk_trans_cs2_video_timer_deinit();
 
     return ret;
+}
+
+bool doorbell_preview_is_on(void)
+{
+    return s_db_trans_cfg != NULL && s_db_trans_cfg->enable;
 }
 
 #ifdef CONFIG_MDS_SNAPSHOT
@@ -1133,63 +1386,74 @@ bk_err_t doorbell_devices_set_transfer_port(uint8_t port_id)
 static void doorbell_devices_task_entry(beken_thread_arg_t data)
 {
     db_trans_cfg_t *cfg = (db_trans_cfg_t *)data;
-    frame_buffer_t *frame = NULL;
+    h264_stream_hub_reader_t reader = NULL;
+    h264_stream_hub_frame_t hub_frame = {0};
+    frame_buffer_t frame_view = {0};
     cfg->enable = true;
     rtos_set_semaphore(&cfg->sem);
     uint8_t log_enable = 0;
     bk_err_t ret = BK_OK;
 
+    ret = h264_stream_hub_reader_open(&reader);
+    if (ret != BK_OK)
+    {
+        LOGE("%s, reader open failed: %d\n", __func__, ret);
+        cfg->enable = false;
+    }
+    else
+    {
+        (void)h264_stream_hub_reader_seek_latest_idr(reader);
+    }
+
     while (cfg->enable)
     {
-        frame = bk_encoded_complete_data_request(50);
-
-        if (frame == NULL)
+        ret = h264_stream_hub_reader_acquire(reader, &hub_frame, 50U);
+        if (ret == H264_STREAM_HUB_ERR_OVERRUN)
+        {
+            LOGW("%s, reader overrun, resync IDR\n", __func__);
+            (void)h264_stream_hub_reader_seek_latest_idr(reader);
+            continue;
+        }
+        if (ret != BK_OK)
         {
             log_enable ++;
             if (log_enable > 100)
             {
-                LOGD("%s, read frame null format:%x\n", __func__, cfg->img_format);
+                LOGD("%s, wait hub frame ret=%d format:%x\n",
+                     __func__, ret, cfg->img_format);
                 log_enable = 0;
             }
             continue;
         }
 
-        if (frame->sequence < 5)
+        if (hub_frame.sequence < 5)
         {
             #if CONFIG_INTEGRATION_DOORBELL_KVS
             char buf[64];
             doorbell_kvs_get_format_utc_ts(buf, sizeof(buf));
-            LOGD("%s, frame sequence %d, utc: %s\n", __func__, frame->sequence, buf);
+            LOGD("%s, frame sequence %d, utc: %s\n", __func__, hub_frame.sequence, buf);
             #else
-            LOGD("%s, frame sequence %d\n", __func__, frame->sequence);
+            LOGD("%s, frame sequence %d\n", __func__, hub_frame.sequence);
             #endif
         }
 
         log_enable = 0;
-
-#if CONFIG_BK_H264E_DEBUG_SEI
-        /* Debug: append a transport-diagnostic SEI NAL to the H.264 frame right
-         * before sending, on this transfer thread (decoupled from the encoder).
-         * Receiver uses it to detect frame loss/reorder/truncation/corruption. */
-        if (frame->fmt == PIXEL_FMT_H264 && frame->length > 0U)
-        {
-            uint32_t new_len = bk_h264_debug_sei_append(frame->frame,
-                                                        frame->length,
-                                                        frame->size,
-                                                        frame->sequence);
-            if (new_len > frame->length)
-            {
-                frame->length = new_len;
-#if CONFIG_L2_CACHE_ENABLE || CONFIG_DCACHE
-                flush_dcache(frame->frame, (long)new_len);
-#endif
-            }
-        }
-#endif
+        os_memset(&frame_view, 0, sizeof(frame_view));
+        frame_view.fmt = PIXEL_FMT_H264;
+        frame_view.frame = (uint8_t *)hub_frame.data;
+        frame_view.length = hub_frame.length;
+        frame_view.size = hub_frame.length;
+        frame_view.sequence = hub_frame.sequence;
+        /* Preserve the key-frame flag parity with the pre-hub path (the encoder
+         * used to fill h264_type): VCENC_OUT_IFRAME(0) for IDR, VCENC_OUT_PFRAME(1)
+         * otherwise. */
+        frame_view.h264_type = hub_frame.is_idr ? 0U : 1U;
 
         if (cfg->port_id == 0)
         {
-            ret = ntwk_trans_video_send((uint8_t *)frame, frame->length, cfg->img_format);
+            ret = ntwk_trans_video_send((uint8_t *)&frame_view,
+                                        frame_view.length,
+                                        cfg->img_format);
             if (ret != BK_OK)
             {
                 LOGV("%s,failed, ret = %d\n", __func__, ret);
@@ -1199,7 +1463,9 @@ static void doorbell_devices_task_entry(beken_thread_arg_t data)
         {
             // if (frame->h264_type == cfg->port_id)
             {
-                ret = ntwk_trans_video_send((uint8_t *)frame, frame->length, BK_IMAGE_FORMAT_H264);
+                ret = ntwk_trans_video_send((uint8_t *)&frame_view,
+                                            frame_view.length,
+                                            BK_IMAGE_FORMAT_H264);
                 if (ret != BK_OK)
                 {
                     LOGV("%s,failed1, ret = %d\n", __func__, ret);
@@ -1207,10 +1473,13 @@ static void doorbell_devices_task_entry(beken_thread_arg_t data)
             }
         }
 
-        bk_encoded_data_free_request((uint8_t *)frame);
-        frame = NULL;
+        h264_stream_hub_reader_release(reader, &hub_frame);
     }
 
+    if (reader != NULL)
+    {
+        h264_stream_hub_reader_close(reader);
+    }
     cfg->transfer_thread = NULL;
     rtos_set_semaphore(&cfg->sem);
     rtos_delete_thread(NULL);
@@ -1233,7 +1502,6 @@ bk_err_t doorbell_devices_start(uint16_t img_format)
 
     memset(s_db_trans_cfg, 0, sizeof(db_trans_cfg_t));
 
-    bk_encoded_data_manager_init();
     ntwk_trans_chan_abort(NTWK_TRANS_CHAN_VIDEO, false);
 
     s_db_trans_cfg->img_format = img_format;

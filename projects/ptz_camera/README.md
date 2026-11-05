@@ -167,7 +167,7 @@ The MP video path has an optional 3DNR (temporal noise reduction) pipeline. It i
 | Layer | Switch | Effect |
 | --- | --- | --- |
 | Compile time | `CONFIG_PTZ_CAMERA_3DNR_SUPPORT` (default `y`) | Links the 3DNR framework in `ap/src/3dnr/` |
-| Session level | RAM mode flag, set from the client (`DBCMD_SET_3DNR`) or the CLI (`pt_dnr mode on/off`) | Selects the pipeline for the whole camera session; read once at camera turn-on |
+| Session level | RAM mode flag, set from the client (`doorbell.image.set3dnr`) or the CLI (`pt_dnr mode on/off`) | Selects the pipeline for the whole camera session; read once at camera turn-on |
 | Intra-pipeline | `pt_dnr auto\|on\|off` | Enables or disables blending inside the running 3DNR pipeline |
 
 The mode flag defaults to **off** (stock path), is RAM-only, and resets on reboot. Set it before the camera session starts; changing it while video is running takes effect at the next session.
@@ -226,7 +226,7 @@ The project receives client commands through the `smart_ipc` device-control inte
 
 The motor speed is currently fixed by the firmware. The `speed` field in a client command is logged but does not change the actual stepping speed. Directional movement stops when it reaches a software limit or the requested duration expires.
 
-3DNR is queried and set through `DBCMD_GET_3DNR` / `DBCMD_SET_3DNR`. The setting is RAM-only (resets on reboot) and takes effect at the next camera session.
+3DNR is queried and set through the JSON-RPC methods `doorbell.image.get3dnr` / `doorbell.image.set3dnr`. The setting is RAM-only (resets on reboot) and takes effect at the next camera session.
 
 ## 5. Hardware Configuration
 

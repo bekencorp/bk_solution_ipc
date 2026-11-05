@@ -15,6 +15,9 @@
 #include "app_camera.h"
 #include "device_cloud.h"
 #include "prompt_tone.h"
+#if defined(CONFIG_INTEGRATION_DOORBELL)
+#include "doorbell_comm.h"
+#endif
 #include "pt_motor.h"
 #include "pt_state_machine.h"
 
@@ -405,6 +408,15 @@ static bk_err_t pt_hardware_service_boot_init(const pt_command_t *cmd)
     }
 
     ret = pt_hardware_service_motor_self_check();
+
+#if defined(CONFIG_INTEGRATION_DOORBELL)
+    /*
+     * 自检完成后再 bring-up 门铃子系统（包含 BLE 配网广播）。
+     * 这样自检期间不会广播，手机无法在自检过程中完成配网。
+     */
+    doorbell_core_init();
+#endif
+
     if (ret != BK_OK) {
         LOGE("motor self check failed: %d\r\n", ret);
         return ret;

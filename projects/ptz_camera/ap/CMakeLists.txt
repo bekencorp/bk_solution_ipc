@@ -15,6 +15,9 @@ set(srcs
     src/services/pt_light_service.c
     src/services/pt_monitor_service.c
     src/services/pt_qr_provision_service.c
+    src/services/pt_sd_storage_service.c
+    src/services/pt_record_service.c
+    src/services/pt_playback_service.c
     src/modules/pt_motor.c
     src/modules/pt_person_detect.cc
     src/modules/pt_person_follow.c
@@ -40,6 +43,8 @@ set(priv_req
     bk_cli
     device_cloud
     prompt_tone
+    bk_vfs
+    bk_video_recorder
     video_osd
     webclient
     psa_mbedtls
