@@ -575,18 +575,42 @@ void PersonDetectModel::resourceLoad(void)
     format = kPersonModelFormat;
 
     model_type = AVDK_NN_MODEL_TYPE_NPU;
+#if CONFIG_PT_MP_H264_FRAME_MODE
+    /* ptz_camera_frame: place the whole NPU working set on PSRAM1
+     * (MEM_SLAB_HEAP_CODED, 0x64000000+, independent controller). Each
+     * inference streams model(2MB) + arena(700KB) + scratch(128KB) ~= 2.8MB.
+     * On the stock PSRAM0 slab these streams contend with the 3DNR line
+     * pipeline (blend / MI writes / H264E reads, 940us per-band deadline)
+     * on the same controller and push band processing past its deadline
+     * during the invoke window (measured 18fps -> 15fps at 1 inference/s).
+     * PSRAM0 and PSRAM1 are physically separate dies with independent
+     * arbitration; PSRAM1 mostly carries the encoder bitstream and has
+     * ample bandwidth headroom, so NPU weight streams no longer compete
+     * with the DNR line pipeline. The full ptz_camera project keeps the
+     * stock PSRAM0 placement. */
+    model_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB;
+#else
     model_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
+#endif
     model_flash_data = (uint8_t *)person_detection_vela_tflite;
     model_flash_data_size = person_detection_vela_tflite_len;
     model_data = (uint8_t *)person_detection_vela_tflite;
     model_data_size = person_detection_vela_tflite_len;
 
+#if CONFIG_PT_MP_H264_FRAME_MODE
+    fast_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB;
+#else
     fast_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
+#endif
     fast_ram_data_size = kPersonScratchSize;
     fast_ram_data = NULL;
 
     arena_data_size = kPersonArenaSize;
+#if CONFIG_PT_MP_H264_FRAME_MODE
+    arena_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB;
+#else
     arena_ram_type = AVDK_NN_MEM_TYPE_PSRAM_SLAB_UNCODED;
+#endif
     arena_ram_data = NULL;
 
     MicroPrintf("PersonDetection resourceLoad model=%u arena=%u scratch=%u format=%u\r\n",

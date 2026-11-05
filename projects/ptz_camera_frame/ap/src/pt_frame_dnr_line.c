@@ -791,9 +791,7 @@ static bk_err_t pt_frame_dnr_buffers_alloc(pt_frame_dnr_ctx_t *ctx)
 		os_memset(ctx->frame[i], 0x10, luma_size);
 		os_memset(ctx->frame[i] + luma_size, 0x80, ctx->frame_size - luma_size);
 
-		/* Write-through keeps the CPU-assembled frame visible to both the
-		 * encoder and the history DMA without a full-frame cache flush. */
-		(void)bk_frame_buffer_set(ctx->frame[i], BK_FRAME_BUFFER_FLAG_WRITE_THROUGH);
+		// (void)bk_frame_buffer_set(ctx->frame[i], BK_FRAME_BUFFER_FLAG_WRITE_THROUGH);
 	}
 
 	return BK_OK;
@@ -883,7 +881,7 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 	}
 
 	ctx->worker_run = 1;
-	ret = rtos_create_hsram_thread(&ctx->worker, BEKEN_DEFAULT_WORKER_PRIORITY,
+	ret = rtos_create_hsram_thread(&ctx->worker, BEKEN_DEFAULT_WORKER_PRIORITY - 5,
 				       "pt_dnr_line",
 				       (beken_thread_function_t)pt_frame_dnr_worker,
 				       PT_DNR_WORKER_STACK, ctx);
