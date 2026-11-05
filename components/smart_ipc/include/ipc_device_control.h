@@ -30,10 +30,22 @@ typedef enum {
     IPC_RECORD_MODE_CONTINUOUS = 1,
 } ipc_record_mode_t;
 
+/* Values match the persisted protocol enum stored in PT_SLOT_NIGHT_VISION */
+typedef enum {
+    IPC_NIGHT_VISION_AUTO = 0,
+    IPC_NIGHT_VISION_ON = 1,
+    IPC_NIGHT_VISION_OFF = 2,
+} ipc_night_vision_t;
+
 typedef struct {
     ipc_device_ctrl_status_t (*get_smart_light)(bool *enabled);
     ipc_device_ctrl_status_t (*set_smart_light)(bool enabled,
                                                  bool *final_enabled);
+    /* Night vision mode: auto follows ambient luminance, on forces the IR
+     * path, off forces the color/day path. */
+    ipc_device_ctrl_status_t (*get_night_vision)(ipc_night_vision_t *mode);
+    ipc_device_ctrl_status_t (*set_night_vision)(ipc_night_vision_t mode,
+                                                 ipc_night_vision_t *final_mode);
     ipc_device_ctrl_status_t (*ptz_move)(ipc_ptz_direction_t direction,
                                          uint8_t speed,
                                          uint16_t duration_ms);

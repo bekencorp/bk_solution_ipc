@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <common/bk_err.h>
+#include "pt_settings.h"
 #include "pt_state_types.h"
 
 #ifdef __cplusplus
@@ -21,9 +22,11 @@ typedef struct {
     bool initialized;
     bool isp_ready;
     bool smart_enabled;
+    bool is_dark;       /* latched day/night detection result */
     bool ir_led_on;
     bool white_led_on;
     int8_t ircut_night; /* -1 unknown, 0 day path, 1 night path */
+    pt_night_vision_t night_vision;
     pt_light_mode_t applied_mode;
 } pt_light_status_t;
 
@@ -39,6 +42,10 @@ bk_err_t pt_light_service_set_mode(pt_light_mode_t mode);
 pt_light_mode_t pt_light_service_get_mode(void);
 bk_err_t pt_light_service_set_smart_enabled(bool enabled);
 bk_err_t pt_light_service_get_smart_enabled(bool *enabled);
+/* Night vision override: auto = luminance driven (default), on = force IR,
+ * off = force color/day path. Persisted in PT_SLOT_NIGHT_VISION. */
+bk_err_t pt_light_service_set_night_vision(pt_night_vision_t mode);
+bk_err_t pt_light_service_get_night_vision(pt_night_vision_t *mode);
 bk_err_t pt_light_service_get_status(pt_light_status_t *status);
 bk_err_t pt_light_service_get_luminance(uint32_t *luminance);
 

@@ -190,6 +190,53 @@ static ipc_device_ctrl_status_t pt_device_control_set_smart(
     return pt_device_control_status(ret);
 }
 
+static ipc_device_ctrl_status_t pt_device_control_get_night_vision(
+    ipc_night_vision_t *mode)
+{
+    pt_night_vision_t current = PT_NIGHT_VISION_AUTO;
+    bk_err_t ret;
+
+    if (mode == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    ret = pt_light_service_get_night_vision(&current);
+    if (ret == BK_OK) {
+        *mode = (ipc_night_vision_t)current;
+    }
+    LOGI("APP get night vision: ret=%d mode=%d\r\n", ret, (int)current);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_night_vision(
+    ipc_night_vision_t mode, ipc_night_vision_t *final_mode)
+{
+    pt_night_vision_t current = PT_NIGHT_VISION_AUTO;
+    bk_err_t ret;
+
+    if (mode > IPC_NIGHT_VISION_OFF) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    if (pt_light_service_get_night_vision(&current) == BK_OK &&
+        (ipc_night_vision_t)current == mode) {
+        if (final_mode != NULL) {
+            *final_mode = mode;
+        }
+        LOGI("APP set night vision: already %d\r\n", (int)mode);
+        return IPC_DEVICE_CTRL_ALREADY;
+    }
+
+    ret = pt_light_service_set_night_vision((pt_night_vision_t)mode);
+    if (ret == BK_OK) {
+        ret = pt_light_service_get_night_vision(&current);
+    }
+    if (final_mode != NULL) {
+        *final_mode = (ipc_night_vision_t)current;
+    }
+    LOGI("APP set night vision: request=%d ret=%d final=%d\r\n",
+         (int)mode, ret, (int)current);
+    return pt_device_control_status(ret);
+}
+
 static ipc_device_ctrl_status_t pt_device_control_get_alarm_sound(bool *enabled)
 {
     bk_err_t ret = pt_device_control_get_alarm_sound_enabled(enabled);
@@ -455,6 +502,8 @@ static void pt_device_control_disconnected(void)
 static const ipc_device_control_ops_t s_ipc_control_ops = {
     .get_smart_light = pt_device_control_get_smart,
     .set_smart_light = pt_device_control_set_smart,
+    .get_night_vision = pt_device_control_get_night_vision,
+    .set_night_vision = pt_device_control_set_night_vision,
     .ptz_move = pt_device_control_ptz_move,
     .ptz_stop = pt_device_control_ptz_stop,
     .ptz_home = pt_device_control_ptz_home,

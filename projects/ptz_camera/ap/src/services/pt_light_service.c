@@ -33,20 +33,48 @@
 #define PT_LIGHT_STOP_WAIT_MS     2500U
 #define PT_LIGHT_TASK_STACK       (1024U * 4U)
 
-#define PT_LIGHT_DAY_TO_NIGHT_LUMA 1000U
-#define PT_LIGHT_NIGHT_TO_DAY_LUMA 2000U
+/* Day/night thresholds in the same domain as the ISP exposure luminance
+ * (higher = brighter). Aligned with the Tuya reference implementation:
+ * night < 100, indoor daylight > 1000, real daylight around 75000. */
+#define PT_LIGHT_DAY_TO_NIGHT_LUMA 1200U
+#define PT_LIGHT_NIGHT_TO_DAY_LUMA 6000U
+/* The white fill light raises the measured luminance on its own, so the night
+ * to day threshold is lifted by this much while it is on (Tuya
+ * DN_COLOR_WHITE_LUMA_COMP). */
+#define PT_LIGHT_WHITE_LUMA_COMP   1000U
 #define PT_LIGHT_CONFIRM_COUNT     6U
+/* IR-cut chatter lockout: when the IR-cut flips this many times inside the
+ * window the day/night judgement is frozen for the lock duration, so a scene
+ * the photometer keeps misjudging cannot drive the filter forever (Tuya
+ * DN_IRC_CHATTER_*). */
+#define PT_LIGHT_CHATTER_FLIPS      5U
+#define PT_LIGHT_CHATTER_WINDOW_MS  60000U
+#define PT_LIGHT_CHATTER_LOCKOUT_MS 180000U
+/* White LED stays on this long after motion cleared (Tuya smart hold). */
+#define PT_LIGHT_SMART_HOLD_MS     30000U
+/* Keep motion detection gated this long after a light switch (Tuya
+ * DN_SCENE_SETTLE_MS) so AE re-convergence is not reported as motion. */
+#define PT_LIGHT_SETTLE_MS         3000U
 
 typedef struct {
     bool initialized;
     volatile bool running;
     bool motion_active;
+    bool is_dark;
     bool ir_led_on;
     bool white_led_on;
     int8_t ircut_night;
     pt_light_mode_t applied_mode;
     uint32_t day_count;
     uint32_t night_count;
+    uint32_t white_hold_until_ms;
+    bool transition_active;
+    uint32_t transition_end_ms;
+    /* IR-cut chatter guard, see PT_LIGHT_CHATTER_* */
+    uint32_t ircut_flip_ms[PT_LIGHT_CHATTER_FLIPS];
+    uint32_t ircut_flip_total;
+    bool chatter_lockout;
+    uint32_t chatter_lockout_start_ms;
     beken_mutex_t lock;
     beken_thread_t thread;
     beken_semaphore_t wake_sem;
@@ -59,8 +87,9 @@ typedef struct {
 } pt_light_service_ctx_t;
 
 static pt_light_service_ctx_t s_light;
-/* Runtime preference: retained across service restarts, reset on device reboot. */
+/* Runtime preferences: retained across service restarts, reset on device reboot. */
 static bool s_smart_enabled;
+static pt_night_vision_t s_night_vision = PT_NIGHT_VISION_AUTO;
 static pt_light_transition_cb_t s_transition_callback;
 static void *s_transition_user_data;
 
@@ -96,6 +125,132 @@ const char *pt_light_service_mode_name(pt_light_mode_t mode)
     }
 }
 
+/* Wrap-safe millisecond deadline check. */
+static bool pt_light_time_reached(uint32_t now, uint32_t deadline)
+{
+    return (int32_t)(now - deadline) >= 0;
+}
+
+/* White LED hold: on while motion is active, then PT_LIGHT_SMART_HOLD_MS after
+ * motion cleared. */
+static bool pt_light_white_hold_active_locked(uint32_t now)
+{
+    if (s_light.motion_active) {
+        return true;
+    }
+    return s_light.white_hold_until_ms != 0 &&
+           !pt_light_time_reached(now, s_light.white_hold_until_ms);
+}
+
+/* Single decision point (Tuya style). Caller must hold s_light.lock.
+ * Priority: night-vision forced modes first, then automatic day/night with
+ * white-light hold. Manual white (lightControl on) would rank above all once
+ * that capability is enabled. */
+static pt_light_mode_t pt_light_decide_locked(uint32_t now)
+{
+    if (s_night_vision == PT_NIGHT_VISION_ON) {
+        return PT_LIGHT_MODE_NIGHT_IR;
+    }
+    if (s_night_vision == PT_NIGHT_VISION_OFF) {
+        /* Tuya dual-light COLOR scene: color path with white fill at night.
+         * The fill is a precondition for usable color imaging, so it is not
+         * gated by the smart-light switch here. */
+        return s_light.is_dark ? PT_LIGHT_MODE_SMART_WHITE : PT_LIGHT_MODE_DAY;
+    }
+    if (!s_light.is_dark) {
+        return PT_LIGHT_MODE_DAY;
+    }
+    if (s_smart_enabled && pt_light_white_hold_active_locked(now)) {
+        return PT_LIGHT_MODE_SMART_WHITE;
+    }
+    return PT_LIGHT_MODE_NIGHT_IR;
+}
+
+/* White LED driver, defined with the other GPIO helpers below. */
+static bk_err_t pt_light_set_white_led(bool on);
+
+/* Evaluate the decision and apply it only when it differs from the current
+ * runtime mode. */
+static bk_err_t pt_light_service_apply_decision(void)
+{
+    pt_light_mode_t target;
+    pt_light_mode_t current;
+
+    if (!s_light.initialized || s_light.lock == NULL) {
+        return BK_ERR_STATE;
+    }
+    if (rtos_lock_mutex(&s_light.lock) != BK_OK) {
+        return BK_FAIL;
+    }
+    target = pt_light_decide_locked(rtos_get_time());
+    current = s_light.applied_mode;
+    /* Chatter lock, same split as the Tuya reference: only the IR-cut is
+     * frozen, the white LED keeps following the decision. Freezing the whole
+     * mode switch would take the fill light away for the entire lock. */
+    if (s_light.chatter_lockout) {
+        bool want_white = target == PT_LIGHT_MODE_SMART_WHITE;
+
+        if (want_white != s_light.white_led_on &&
+            pt_light_set_white_led(want_white) != BK_OK) {
+            LOGW("apply white %u failed\r\n", (unsigned int)want_white);
+        }
+        if ((target == PT_LIGHT_MODE_NIGHT_IR) !=
+            (current == PT_LIGHT_MODE_NIGHT_IR)) {
+            target = current;
+        }
+    } else if (current == PT_LIGHT_MODE_NIGHT_IR && s_light.white_led_on) {
+        /* The night path never owns the fill light. This is the only place the
+         * lock can leave it on (the lock may light it while frozen). */
+        (void)pt_light_set_white_led(false);
+    }
+    (void)rtos_unlock_mutex(&s_light.lock);
+
+    if (target == current) {
+        return BK_OK;
+    }
+    return pt_light_service_set_mode(target);
+}
+
+/* Drop the chatter history and release the lock. Called on an explicit user
+ * change so the new preference takes effect immediately. Caller must hold
+ * s_light.lock. */
+static void pt_light_chatter_reset_locked(void)
+{
+    s_light.chatter_lockout = false;
+    s_light.chatter_lockout_start_ms = 0;
+    s_light.ircut_flip_total = 0;
+    os_memset(s_light.ircut_flip_ms, 0, sizeof(s_light.ircut_flip_ms));
+}
+
+/* Record one real IR-cut flip and freeze the day/night judgement when the flips
+ * come too fast. Caller must hold s_light.lock (every IR-cut write happens
+ * inside the apply path). */
+static void pt_light_note_ircut_flip_locked(void)
+{
+    uint32_t now = rtos_get_time();
+    uint32_t slot = s_light.ircut_flip_total % PT_LIGHT_CHATTER_FLIPS;
+    uint32_t oldest;
+
+    s_light.ircut_flip_ms[slot] = now;
+    s_light.ircut_flip_total++;
+
+    if (s_light.ircut_flip_total < PT_LIGHT_CHATTER_FLIPS) {
+        return;
+    }
+
+    /* After the increment the next slot holds the oldest flip of the window */
+    oldest = s_light.ircut_flip_ms[
+        s_light.ircut_flip_total % PT_LIGHT_CHATTER_FLIPS];
+    if ((uint32_t)(now - oldest) < PT_LIGHT_CHATTER_WINDOW_MS) {
+        s_light.chatter_lockout = true;
+        s_light.chatter_lockout_start_ms = now;
+        LOGW("ircut chattered: %u flips in %u ms, freeze judgement %u ms\r\n",
+             (unsigned int)PT_LIGHT_CHATTER_FLIPS,
+             (unsigned int)(now - oldest),
+             (unsigned int)PT_LIGHT_CHATTER_LOCKOUT_MS);
+    }
+}
+
 static bk_err_t pt_light_gpio_write(gpio_id_t gpio, bool high)
 {
     return high ? bk_gpio_set_output_high(gpio)
@@ -126,6 +281,7 @@ static bk_err_t pt_light_ircut_set(bool night)
 {
     gpio_id_t target = night ? PT_LIGHT_IRCUT_NIGHT_GPIO
                              : PT_LIGHT_IRCUT_DAY_GPIO;
+    bool first_apply = s_light.ircut_night < 0;
     bk_err_t ret;
 
     if (s_light.ircut_night == (int8_t)night) {
@@ -149,6 +305,11 @@ static bk_err_t pt_light_ircut_set(bool night)
     ret = bk_gpio_set_output_low(target);
     if (ret == BK_OK) {
         s_light.ircut_night = (int8_t)night;
+        /* The initial placement is not chatter (same rule as the Tuya
+         * reference, which skips recording while applied_ircut == -1) */
+        if (!first_apply) {
+            pt_light_note_ircut_flip_locked();
+        }
     }
     return ret;
 }
@@ -341,62 +502,94 @@ static void pt_light_service_task(beken_thread_arg_t arg)
     (void)arg;
 
     while (s_light.running) {
+        uint32_t now = rtos_get_time();
         uint32_t luminance = 0;
         pt_light_mode_t mode = pt_light_service_get_mode();
-        bool motion_active;
-        bool smart_enabled;
+        /* Forced color keeps sampling, otherwise the white fill could never
+         * follow the ambient light. Forced IR does not need it. Automatic mode
+         * never samples while the white LED is on: its own light would be
+         * measured as daylight. */
+        bool sampling = (s_night_vision == PT_NIGHT_VISION_OFF) ||
+                        (s_night_vision == PT_NIGHT_VISION_AUTO &&
+                         (mode == PT_LIGHT_MODE_DAY ||
+                          mode == PT_LIGHT_MODE_NIGHT_IR));
+        bool end_transition = false;
 
-        if (rtos_lock_mutex(&s_light.lock) == BK_OK) {
-            motion_active = s_light.motion_active;
-            smart_enabled = s_smart_enabled;
+        /* Release the chatter lock once it has been held long enough. While it
+         * is held the photometer is not trusted at all: a close-up IR reflector
+         * reads brighter than real daylight, so the sample cannot be told apart
+         * from a genuine dawn. */
+        if (s_light.chatter_lockout &&
+            rtos_lock_mutex(&s_light.lock) == BK_OK) {
+            bool released = false;
+
+            if (s_light.chatter_lockout &&
+                (uint32_t)(now - s_light.chatter_lockout_start_ms) >=
+                    PT_LIGHT_CHATTER_LOCKOUT_MS) {
+                pt_light_chatter_reset_locked();
+                released = true;
+            }
             (void)rtos_unlock_mutex(&s_light.lock);
-        } else {
-            motion_active = false;
-            smart_enabled = false;
+
+            if (released) {
+                LOGI("ircut chatter lockout released\r\n");
+            }
         }
 
-        if (mode == PT_LIGHT_MODE_SMART_WHITE) {
-            if (!smart_enabled || !motion_active) {
-                s_light.day_count = 0;
-                s_light.night_count = 0;
-                (void)pt_light_service_set_mode(PT_LIGHT_MODE_NIGHT_IR);
-            }
-        } else if (pt_light_service_get_luminance(&luminance) == BK_OK) {
-            LOGI("luminance=%u mode=%s motion=%u\r\n",
+        if (sampling && !s_light.chatter_lockout &&
+            pt_light_service_get_luminance(&luminance) == BK_OK) {
+            LOGI("luminance=%u mode=%s dark=%u\r\n",
                  (unsigned int)luminance,
                  pt_light_service_mode_name(mode),
-                 (unsigned int)motion_active);
+                 (unsigned int)s_light.is_dark);
 
             if (mode == PT_LIGHT_MODE_DAY) {
                 s_light.day_count = 0;
                 if (luminance < PT_LIGHT_DAY_TO_NIGHT_LUMA) {
                     if (++s_light.night_count >= PT_LIGHT_CONFIRM_COUNT) {
                         s_light.night_count = 0;
-                        if (pt_light_service_set_mode(
-                                PT_LIGHT_MODE_NIGHT_IR) == BK_OK &&
-                            smart_enabled && motion_active) {
-                            (void)pt_light_service_set_mode(
-                                PT_LIGHT_MODE_SMART_WHITE);
-                        }
+                        s_light.is_dark = true;
                     }
                 } else {
                     s_light.night_count = 0;
                 }
-            } else if (mode == PT_LIGHT_MODE_NIGHT_IR) {
+            } else {
+                uint32_t night_to_day = PT_LIGHT_NIGHT_TO_DAY_LUMA;
+
                 s_light.night_count = 0;
-                if (smart_enabled && motion_active) {
-                    s_light.day_count = 0;
-                    (void)pt_light_service_set_mode(
-                        PT_LIGHT_MODE_SMART_WHITE);
-                } else if (luminance > PT_LIGHT_NIGHT_TO_DAY_LUMA) {
+                /* The fill light lifts the measured luminance by itself, so the
+                 * threshold has to move with it. */
+                if (s_night_vision == PT_NIGHT_VISION_OFF &&
+                    s_light.white_led_on) {
+                    night_to_day += PT_LIGHT_WHITE_LUMA_COMP;
+                }
+                if (luminance > night_to_day) {
                     if (++s_light.day_count >= PT_LIGHT_CONFIRM_COUNT) {
                         s_light.day_count = 0;
-                        (void)pt_light_service_set_mode(PT_LIGHT_MODE_DAY);
+                        s_light.is_dark = false;
                     }
                 } else {
                     s_light.day_count = 0;
                 }
             }
+        }
+
+        /* Single decision point: also releases the white-light hold and
+         * applies forced night vision without waiting for a sample. */
+        (void)pt_light_service_apply_decision();
+
+        if (rtos_lock_mutex(&s_light.lock) == BK_OK) {
+            /* AE needs a moment to settle after a light switch, keep the
+             * motion detector gated until then. */
+            end_transition = s_light.transition_active &&
+                pt_light_time_reached(now, s_light.transition_end_ms);
+            if (end_transition) {
+                s_light.transition_active = false;
+            }
+            (void)rtos_unlock_mutex(&s_light.lock);
+        }
+        if (end_transition && s_transition_callback != NULL) {
+            s_transition_callback(false, s_transition_user_data);
         }
 
         if (s_light.wake_sem != NULL) {
@@ -423,6 +616,7 @@ bk_err_t pt_light_service_init(void)
         PT_LIGHT_WHITE_LED_GPIO,
     };
     bk_err_t ret;
+    uint8_t night_vision;
 
     if (s_light.initialized) {
         return BK_OK;
@@ -431,9 +625,15 @@ bk_err_t pt_light_service_init(void)
     os_memset(&s_light, 0, sizeof(s_light));
     s_light.ircut_night = -1;
     s_light.applied_mode = PT_LIGHT_MODE_UNKNOWN;
-    /* Smart white-light switch is restored from the persisted config, default off;
-     * the runtime state still starts from day mode */
+
+    /* Runtime preferences are restored from the persisted config. An unknown
+     * night vision value (for example flash written by an older firmware) falls
+     * back to automatic. */
     s_smart_enabled = pt_settings_get_u8(PT_SLOT_SMART_LIGHT) != 0;
+    night_vision = pt_settings_get_u8(PT_SLOT_NIGHT_VISION);
+    s_night_vision = night_vision <= PT_NIGHT_VISION_OFF ?
+        (pt_night_vision_t)night_vision : PT_NIGHT_VISION_AUTO;
+    s_light.is_dark = s_night_vision == PT_NIGHT_VISION_ON;
 
     ret = rtos_init_mutex(&s_light.lock);
     if (ret != BK_OK) {
@@ -460,9 +660,13 @@ bk_err_t pt_light_service_init(void)
     }
 
     s_light.initialized = true;
-    ret = pt_light_service_set_mode(PT_LIGHT_MODE_DAY);
+    /* Forced IR starts directly in the night path, everything else starts in
+     * the day path and converges through luminance sampling. */
+    ret = pt_light_service_set_mode(
+        s_night_vision == PT_NIGHT_VISION_ON ? PT_LIGHT_MODE_NIGHT_IR :
+                                               PT_LIGHT_MODE_DAY);
     if (ret != BK_OK) {
-        LOGE("establish initial day mode failed: %d\r\n", ret);
+        LOGE("establish initial light mode failed: %d\r\n", ret);
         goto fail;
     }
 
@@ -479,7 +683,8 @@ bk_err_t pt_light_service_init(void)
         goto fail;
     }
 
-    LOGI("automatic light service started in day mode\r\n");
+    LOGI("light service started, night vision=%u\r\n",
+         (unsigned int)s_night_vision);
     return BK_OK;
 
 fail:
@@ -502,6 +707,8 @@ fail:
 
 bk_err_t pt_light_service_deinit(void)
 {
+    bool end_transition = false;
+
     if (!s_light.initialized) {
         return BK_OK;
     }
@@ -522,6 +729,9 @@ bk_err_t pt_light_service_deinit(void)
     (void)bk_gpio_set_output_low(PT_LIGHT_IRCUT_DAY_GPIO);
     (void)bk_gpio_set_output_low(PT_LIGHT_IR_LED_GPIO);
     (void)bk_gpio_set_output_low(PT_LIGHT_WHITE_LED_GPIO);
+    /* The task is gone, so a pending settle window would never be closed */
+    end_transition = s_light.transition_active;
+    s_light.transition_active = false;
     s_light.initialized = false;
     (void)rtos_unlock_mutex(&s_light.lock);
     if (s_light.exit_sem != NULL) {
@@ -532,7 +742,10 @@ bk_err_t pt_light_service_deinit(void)
     }
     (void)rtos_deinit_mutex(&s_light.lock);
     os_memset(&s_light, 0, sizeof(s_light));
-    LOGI("automatic light service stopped\r\n");
+    if (end_transition && s_transition_callback != NULL) {
+        s_transition_callback(false, s_transition_user_data);
+    }
+    LOGI("light service stopped\r\n");
     return BK_OK;
 }
 
@@ -542,6 +755,7 @@ bk_err_t pt_light_service_set_mode(pt_light_mode_t mode)
     bk_camera_sensor_handle_t sensor;
     isp_control_t *isp;
     bk_err_t ret;
+    bool begin_transition = false;
 
     if (mode >= PT_LIGHT_MODE_MAX) {
         return BK_ERR_PARAM;
@@ -561,26 +775,39 @@ bk_err_t pt_light_service_set_mode(pt_light_mode_t mode)
             (void)rtos_unlock_mutex(&s_light.lock);
             return BK_OK;
         }
-        if (s_transition_callback != NULL) {
-            s_transition_callback(true, s_transition_user_data);
-        }
+        s_light.day_count = 0;
+        s_light.night_count = 0;
         ret = mode == PT_LIGHT_MODE_NIGHT_IR ?
             pt_light_apply_night(camera, sensor, isp) :
             pt_light_apply_day_like(mode, camera, sensor, isp);
-        if (s_transition_callback != NULL) {
-            s_transition_callback(false, s_transition_user_data);
+        if (ret == BK_OK) {
+            s_light.applied_mode = mode;
+            /* Scene change makes AE re-converge, which the frame differencer
+             * reports as motion. Gate it and close the window later. Without a
+             * listener there is nothing to gate, so no window is opened. */
+            if (s_transition_callback != NULL) {
+                s_light.transition_end_ms =
+                    rtos_get_time() + PT_LIGHT_SETTLE_MS;
+                if (!s_light.transition_active) {
+                    s_light.transition_active = true;
+                    begin_transition = true;
+                }
+            }
         }
     }
 
+    (void)rtos_unlock_mutex(&s_light.lock);
+
+    /* Notify outside the lock, the callback only queues a command */
     if (ret == BK_OK) {
-        s_light.applied_mode = mode;
         LOGI("mode -> %s\r\n", pt_light_service_mode_name(mode));
+        if (begin_transition && s_transition_callback != NULL) {
+            s_transition_callback(true, s_transition_user_data);
+        }
     } else {
         LOGW("apply %s failed: %d\r\n",
              pt_light_service_mode_name(mode), ret);
     }
-
-    (void)rtos_unlock_mutex(&s_light.lock);
     return ret;
 }
 
@@ -601,8 +828,6 @@ pt_light_mode_t pt_light_service_get_mode(void)
 
 bk_err_t pt_light_service_set_smart_enabled(bool enabled)
 {
-    pt_light_mode_t mode;
-    bool motion_active;
     bk_err_t ret;
 
     if (!s_light.initialized || s_light.lock == NULL) {
@@ -618,22 +843,20 @@ bk_err_t pt_light_service_set_smart_enabled(bool enabled)
         return BK_OK;
     }
     s_smart_enabled = enabled;
-    mode = s_light.applied_mode;
-    motion_active = s_light.motion_active;
+    if (!enabled) {
+        /* Disabling drops any pending hold, the white LED goes off now */
+        s_light.white_hold_until_ms = 0;
+    }
+    /* An explicit preference change must take effect right away */
+    pt_light_chatter_reset_locked();
     (void)rtos_unlock_mutex(&s_light.lock);
     (void)pt_settings_set_u8(PT_SLOT_SMART_LIGHT, enabled ? 1 : 0);
 
     LOGI("SMART -> %s\r\n", enabled ? "enabled" : "disabled");
-    if (!enabled && mode == PT_LIGHT_MODE_SMART_WHITE) {
-        return pt_light_service_set_mode(PT_LIGHT_MODE_NIGHT_IR);
-    }
-    if (enabled && motion_active && mode == PT_LIGHT_MODE_NIGHT_IR) {
-        return pt_light_service_set_mode(PT_LIGHT_MODE_SMART_WHITE);
-    }
     if (s_light.wake_sem != NULL) {
         (void)rtos_set_semaphore(&s_light.wake_sem);
     }
-    return BK_OK;
+    return pt_light_service_apply_decision();
 }
 
 bk_err_t pt_light_service_get_smart_enabled(bool *enabled)
@@ -648,6 +871,71 @@ bk_err_t pt_light_service_get_smart_enabled(bool *enabled)
         return BK_FAIL;
     }
     *enabled = s_smart_enabled;
+    (void)rtos_unlock_mutex(&s_light.lock);
+    return BK_OK;
+}
+
+bk_err_t pt_light_service_set_night_vision(pt_night_vision_t mode)
+{
+    bk_err_t ret;
+
+    if (mode != PT_NIGHT_VISION_AUTO &&
+        mode != PT_NIGHT_VISION_ON &&
+        mode != PT_NIGHT_VISION_OFF) {
+        return BK_ERR_PARAM;
+    }
+    if (!s_light.initialized || s_light.lock == NULL) {
+        return BK_ERR_STATE;
+    }
+
+    ret = rtos_lock_mutex(&s_light.lock);
+    if (ret != BK_OK) {
+        return ret;
+    }
+    if (s_night_vision == mode) {
+        (void)rtos_unlock_mutex(&s_light.lock);
+        return BK_OK;
+    }
+    s_night_vision = mode;
+    /* Keep the darkness latch consistent with what is on screen right now, so
+     * leaving a forced mode does not flip the picture on the next decision.
+     * Automatic mode then re-converges through luminance sampling. */
+    s_light.is_dark = s_light.applied_mode == PT_LIGHT_MODE_NIGHT_IR ||
+                      s_light.applied_mode == PT_LIGHT_MODE_SMART_WHITE;
+    s_light.day_count = 0;
+    s_light.night_count = 0;
+    /* An explicit preference change must take effect right away */
+    pt_light_chatter_reset_locked();
+    if (mode != PT_NIGHT_VISION_AUTO) {
+        /* A forced mode starts clean, no white hold carried over (same as the
+         * Tuya dual-light night vision setter) */
+        s_light.white_hold_until_ms = 0;
+    }
+    (void)rtos_unlock_mutex(&s_light.lock);
+
+    (void)pt_settings_set_u8(PT_SLOT_NIGHT_VISION, (uint8_t)mode);
+
+    LOGI("night vision -> %s\r\n",
+         mode == PT_NIGHT_VISION_AUTO ? "auto" :
+         mode == PT_NIGHT_VISION_ON ? "on" : "off");
+    if (s_light.wake_sem != NULL) {
+        (void)rtos_set_semaphore(&s_light.wake_sem);
+    }
+    return pt_light_service_apply_decision();
+}
+
+bk_err_t pt_light_service_get_night_vision(pt_night_vision_t *mode)
+{
+    if (mode == NULL) {
+        return BK_ERR_PARAM;
+    }
+    if (!s_light.initialized || s_light.lock == NULL) {
+        return BK_ERR_STATE;
+    }
+    if (rtos_lock_mutex(&s_light.lock) != BK_OK) {
+        return BK_FAIL;
+    }
+    *mode = s_night_vision;
     (void)rtos_unlock_mutex(&s_light.lock);
     return BK_OK;
 }
@@ -673,6 +961,8 @@ bk_err_t pt_light_service_get_status(pt_light_status_t *status)
                         app_isp_camera_sensor_handle_get() != NULL &&
                         app_isp_handle_get() != NULL;
     status->smart_enabled = s_smart_enabled;
+    status->is_dark = s_light.is_dark;
+    status->night_vision = s_night_vision;
     status->ir_led_on = s_light.ir_led_on;
     status->white_led_on = s_light.white_led_on;
     status->ircut_night = s_light.ircut_night;
@@ -703,8 +993,7 @@ bk_err_t pt_light_service_get_luminance(uint32_t *luminance)
 
 static bk_err_t pt_light_service_set_motion(bool active)
 {
-    pt_light_mode_t mode;
-    bool smart_enabled;
+    uint32_t now = rtos_get_time();
     bk_err_t ret;
 
     if (!s_light.initialized || s_light.lock == NULL) {
@@ -716,22 +1005,21 @@ static bk_err_t pt_light_service_set_motion(bool active)
         return ret;
     }
     s_light.motion_active = active;
-    mode = s_light.applied_mode;
-    smart_enabled = s_smart_enabled;
+    if (active) {
+        /* Continuous motion keeps the white LED on without a deadline; the
+         * monitor only reports the edge, not every frame */
+        s_light.white_hold_until_ms = 0;
+    } else {
+        /* Tuya DN_SMART_HOLD_MS: stay lit a while after motion cleared */
+        s_light.white_hold_until_ms = now + PT_LIGHT_SMART_HOLD_MS;
+    }
     (void)rtos_unlock_mutex(&s_light.lock);
 
     LOGI("motion -> %s\r\n", active ? "active" : "clear");
     if (s_light.wake_sem != NULL) {
         (void)rtos_set_semaphore(&s_light.wake_sem);
     }
-
-    if (smart_enabled && active && mode == PT_LIGHT_MODE_NIGHT_IR) {
-        return pt_light_service_set_mode(PT_LIGHT_MODE_SMART_WHITE);
-    }
-    if (!active && mode == PT_LIGHT_MODE_SMART_WHITE) {
-        return pt_light_service_set_mode(PT_LIGHT_MODE_NIGHT_IR);
-    }
-    return BK_OK;
+    return pt_light_service_apply_decision();
 }
 
 bk_err_t pt_light_service_handle(const pt_command_t *cmd)
