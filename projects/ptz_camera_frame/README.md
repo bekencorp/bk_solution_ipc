@@ -107,14 +107,25 @@ be read interchangeably: `drop_busy` means the encoder or the network cannot
 keep up, `drop_iframe` is the I-frame guard doing its job, and `drop_isp_err`
 means the ISP reported a bad frame.
 
-## 6 Build
+## 6 Quick Start
+
+For source download, the build environment, and general flashing, see
+[BK7259 IPC Solution Quick Start](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/get-started/index.html).
+
+Build this project:
 
 ```bash
-cd projects/ptz_camera_frame
-make bk7259 SDK_DIR=<path to bk_avdk_smp_release_4.0.1> -j$(nproc)
+cd ~/armino/bk_solution_ipc/projects/ptz_camera_frame
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=ptz_camera_frame
 ```
 
-Output lands in `build/bk7259/ptz_camera_frame/package/`.
+This project's output:
+
+```text
+build/bk7259/ptz_camera_frame/package/all-app.bin
+```
+
+Flash that file with the BKFIL steps on the solution Quick Start page.
 
 > AP FLASH sits at about 99.4% of the 4148K partition, roughly 9KB more than
 > `ptz_camera`. Check the headroom in `partitions/bk7259/auto_partitions.csv`

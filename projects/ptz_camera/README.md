@@ -215,39 +215,25 @@ The project enables Ethernet DHCP with a JLSEMI PHY:
 - PHY reference clock: DCO output;
 - See `ap/config/bk7259_ap/usr_gpio_cfg.h` for the remaining ENET pin mappings.
 
-## 6. Build
+## 6 Quick Start
 
-Install the Armino SMP build environment and prepare a `bk_avdk_smp` SDK version that matches the solution code.
+For source download, the build environment, and general flashing, see
+[BK7259 IPC Solution Quick Start](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/get-started/index.html).
 
-Local build:
+Build this project:
 
 ```bash
 cd ~/armino/bk_solution_ipc/projects/ptz_camera
 make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=ptz_camera
 ```
 
-Clean rebuild:
-
-```bash
-make clean SDK_DIR=~/armino/bk_avdk_smp PROJECT=ptz_camera
-make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=ptz_camera
-```
-
-Docker build:
-
-```bash
-cd ~/armino/bk_solution_ipc/projects/ptz_camera
-export SDK_DIR=~/armino/bk_avdk_smp
-./dbuild.sh make bk7259 PROJECT=ptz_camera
-```
-
-The flashable firmware is generated at:
+This project's output:
 
 ```text
 build/bk7259/ptz_camera/package/all-app.bin
 ```
 
-See the repository-level [English README](../../README.md) for build-environment setup and flashing instructions.
+Flash that file with the BKFIL steps on the solution Quick Start page.
 
 ## 7. Usage and Verification
 

@@ -72,30 +72,25 @@ SC3336 (MIPI CSI, 2304×1296 NV12 Flexa)
 defconfig 启用 AT 子系统，默认端口 5（`CONFIG_DEFAULT_AT_PORT=5`）。
 可用于产测阶段的 Wi-Fi 连接、设备信息查询等自动化测试。
 
-## 3 编译
+## 3 快速开始
 
-### 3.1 依赖
+取码、编译环境和通用烧录见
+[BK7259 IPC 方案快速入门](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/get-started/index.html)。
 
-AVDK SDK（`avdk_sdk`），通过 `SDK_DIR` 指定。
-
-### 3.2 编译命令
-
-```bash
-cd projects/ipc
-SDK_DIR=/abs/path/to/avdk_sdk ./dbuild.sh make bk7259 PROJECT=ipc
-```
-
-本地编译：
+本工程编译：
 
 ```bash
-make bk7259 SDK_DIR=/abs/path/to/avdk_sdk PROJECT=ipc
+cd ~/armino/bk_solution_ipc/projects/ipc
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=ipc
 ```
 
-### 3.3 编译产物
+本工程产物：
 
+```text
+build/bk7259/ipc/package/all-app.bin
 ```
-projects/ipc/build/bk7259/ipc/package/all-app.bin
-```
+
+将该文件按方案快速入门中的 BKFIL 步骤烧录。
 
 ## 4 烧录与演示
 

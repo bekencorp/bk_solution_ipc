@@ -63,18 +63,25 @@ MIPI 引脚（与 doorbell 相同，见 `h264e_stream_project.c` / `isp_frame_pr
 | VIDEO 通道数据 | H.264 ES 码流 | NV12 原始帧 |
 | 典型用途 | 编码质量/码率调参 | ISP 图像质量调参 |
 
-## 3 编译
+## 3 快速开始
+
+取码、编译环境和通用烧录见
+[BK7259 IPC 方案快速入门](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/get-started/index.html)。
+
+本工程编译：
 
 ```bash
-cd projects/isp_h264_tuning
-SDK_DIR=/abs/path/to/avdk_sdk ./dbuild.sh make bk7259 PROJECT=isp_h264_tuning
+cd ~/armino/bk_solution_ipc/projects/isp_h264_tuning
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=isp_h264_tuning
 ```
 
-产物：
+本工程产物：
 
+```text
+build/bk7259/isp_h264_tuning/package/all-app.bin
 ```
-projects/isp_h264_tuning/build/bk7259/isp_h264_tuning/package/all-app.bin
-```
+
+将该文件按方案快速入门中的 BKFIL 步骤烧录。
 
 ## 4 启动与 PC 连接
 

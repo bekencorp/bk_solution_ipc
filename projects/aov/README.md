@@ -142,39 +142,25 @@ This project does not enable the LCD, MIPI DSI, or DPU display path, but it does
 - Serial port: Used to observe AP/CP logs and execute debug commands;
 - LCD: Not required.
 
-## 6. Building the Project
+## 6. Quick Start
 
-First install the Armino SMP build environment and prepare a `bk_avdk_smp` SDK version that matches the solution code.
+For source download, the build environment, and general flashing, see
+[BK7259 IPC Solution Quick Start](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/get-started/index.html).
 
-Local build:
+Build this project:
 
 ```bash
 cd ~/armino/bk_solution_ipc/projects/aov
 make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
 ```
 
-Full rebuild:
-
-```bash
-make clean SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
-make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
-```
-
-Docker build:
-
-```bash
-cd ~/armino/bk_solution_ipc/projects/aov
-export SDK_DIR=~/armino/bk_avdk_smp
-./dbuild.sh make bk7259 PROJECT=aov
-```
-
-After a successful build, the flashing image is:
+This project's output:
 
 ```text
 build/bk7259/aov/package/all-app.bin
 ```
 
-For flashing instructions and build-environment installation, refer to the [Chinese instructions](../../README_CN.md) in the repository root.
+Flash that file with the BKFIL steps on the solution Quick Start page.
 
 ## 7. Usage and Verification
 

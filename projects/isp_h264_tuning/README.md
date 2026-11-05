@@ -82,18 +82,25 @@ projects/isp_h264_tuning/
 └── dbuild.sh
 ```
 
-## 4 Build
+## 4 Quick Start
+
+For source download, the build environment, and general flashing, see
+[BK7259 IPC Solution Quick Start](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/get-started/index.html).
+
+Build this project:
 
 ```bash
-cd projects/isp_h264_tuning
-SDK_DIR=/abs/path/to/avdk_sdk ./dbuild.sh make bk7259 PROJECT=isp_h264_tuning
+cd ~/armino/bk_solution_ipc/projects/isp_h264_tuning
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=isp_h264_tuning
 ```
 
-Output:
+This project's output:
 
+```text
+build/bk7259/isp_h264_tuning/package/all-app.bin
 ```
-projects/isp_h264_tuning/build/bk7259/isp_h264_tuning/package/all-app.bin
-```
+
+Flash that file with the BKFIL steps on the solution Quick Start page.
 
 ## 5 Boot and PC connection
 

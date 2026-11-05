@@ -222,39 +222,25 @@ defconfig 编译了 GC20C3、SC3336 和 SC3336P MIPI Sensor 驱动。
 - PHY 参考时钟：DCO 输出；
 - 其余 ENET 引脚映射见 `ap/config/bk7259_ap/usr_gpio_cfg.h`。
 
-## 6. 编译工程
+## 6 快速开始
 
-先安装 Armino SMP 编译环境，并准备与方案代码版本一致的 `bk_avdk_smp` SDK。
+取码、编译环境和通用烧录见
+[BK7259 IPC 方案快速入门](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/get-started/index.html)。
 
-本地编译：
+本工程编译：
 
 ```bash
 cd ~/armino/bk_solution_ipc/projects/ptz_camera
 make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=ptz_camera
 ```
 
-重新完整编译：
-
-```bash
-make clean SDK_DIR=~/armino/bk_avdk_smp PROJECT=ptz_camera
-make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=ptz_camera
-```
-
-Docker 编译：
-
-```bash
-cd ~/armino/bk_solution_ipc/projects/ptz_camera
-export SDK_DIR=~/armino/bk_avdk_smp
-./dbuild.sh make bk7259 PROJECT=ptz_camera
-```
-
-编译成功后的烧录文件为：
+本工程产物：
 
 ```text
 build/bk7259/ptz_camera/package/all-app.bin
 ```
 
-烧录方法及编译环境安装请参考仓库根目录的[中文说明](../../README_CN.md)。
+将该文件按方案快速入门中的 BKFIL 步骤烧录。
 
 ## 7. 使用与验证
 

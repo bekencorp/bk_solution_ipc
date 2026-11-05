@@ -73,30 +73,25 @@ Demo uses BekenIot APK: after provisioning, H.264 stream starts automatically (2
 AT subsystem enabled in defconfig, default port 5 (`CONFIG_DEFAULT_AT_PORT=5`).
 Used for production test automation (Wi-Fi connect, device info query, etc.).
 
-## 3 Build
+## 3 Quick Start
 
-### 3.1 Dependency
+For source download, the build environment, and general flashing, see
+[BK7259 IPC Solution Quick Start](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/get-started/index.html).
 
-AVDK SDK (`avdk_sdk`), specified via `SDK_DIR`.
-
-### 3.2 Build command
-
-```bash
-cd projects/ipc
-SDK_DIR=/abs/path/to/avdk_sdk ./dbuild.sh make bk7259 PROJECT=ipc
-```
-
-Local build:
+Build this project:
 
 ```bash
-make bk7259 SDK_DIR=/abs/path/to/avdk_sdk PROJECT=ipc
+cd ~/armino/bk_solution_ipc/projects/ipc
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=ipc
 ```
 
-### 3.3 Output
+This project's output:
 
+```text
+build/bk7259/ipc/package/all-app.bin
 ```
-projects/ipc/build/bk7259/ipc/package/all-app.bin
-```
+
+Flash that file with the BKFIL steps on the solution Quick Start page.
 
 ## 4 Flash and Demo
 

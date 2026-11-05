@@ -97,14 +97,25 @@ AUTO 下每帧都做 blend，与 `isp_h264_tuning_3dnr` 一致；权重来自 15
 `drop_busy` 表示编码器或网络消费不过来，`drop_iframe` 是 I 帧保护主动丢的，
 `drop_isp_err` 表示 ISP 报了坏帧。
 
-## 6 编译
+## 6 快速开始
+
+取码、编译环境和通用烧录见
+[BK7259 IPC 方案快速入门](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/get-started/index.html)。
+
+本工程编译：
 
 ```bash
-cd projects/ptz_camera_frame
-make bk7259 SDK_DIR=<bk_avdk_smp_release_4.0.1 路径> -j$(nproc)
+cd ~/armino/bk_solution_ipc/projects/ptz_camera_frame
+make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=ptz_camera_frame
 ```
 
-产物在 `build/bk7259/ptz_camera_frame/package/`。
+本工程产物：
+
+```text
+build/bk7259/ptz_camera_frame/package/all-app.bin
+```
+
+将该文件按方案快速入门中的 BKFIL 步骤烧录。
 
 > AP FLASH 占用约 99.4%（4148K 分区），仅比 `ptz_camera` 多约 9KB。
 > 后续再往 AP 侧加功能前，需要先确认 `partitions/bk7259/auto_partitions.csv` 的余量。

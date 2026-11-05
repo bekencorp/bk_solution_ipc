@@ -142,39 +142,25 @@ defconfig 同时编译 `CONFIG_CSI_SC3336` 和 `CONFIG_CSI_GC2053` Sensor 驱动
 - 串口：用于观察 AP/CP 日志和执行调试命令；
 - LCD：不需要。
 
-## 6. 编译工程
+## 6. 快速开始
 
-先安装 Armino SMP 编译环境，并准备与方案代码版本一致的 `bk_avdk_smp` SDK。
+取码、编译环境和通用烧录见
+[BK7259 IPC 方案快速入门](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/zh_CN/v4.0.1/get-started/index.html)。
 
-本地编译：
+本工程编译：
 
 ```bash
 cd ~/armino/bk_solution_ipc/projects/aov
 make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
 ```
 
-重新完整编译：
-
-```bash
-make clean SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
-make bk7259 SDK_DIR=~/armino/bk_avdk_smp PROJECT=aov
-```
-
-Docker 编译：
-
-```bash
-cd ~/armino/bk_solution_ipc/projects/aov
-export SDK_DIR=~/armino/bk_avdk_smp
-./dbuild.sh make bk7259 PROJECT=aov
-```
-
-编译成功后的烧录文件为：
+本工程产物：
 
 ```text
 build/bk7259/aov/package/all-app.bin
 ```
 
-烧录方法及编译环境安装请参考仓库根目录的[中文说明](../../README_CN.md)。
+将该文件按方案快速入门中的 BKFIL 步骤烧录。
 
 ## 7. 使用与验证
 
