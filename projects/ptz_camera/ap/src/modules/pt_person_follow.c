@@ -314,7 +314,7 @@ static void pt_follow_core(uint32_t cx_q7, uint32_t cy_q7)
     if (!s_follow_enabled) {
         return;
     }
-    if (pt_motor_move_steps(dir, steps) != BK_OK) {
+    if (pt_motor_view_move_steps(dir, steps) != BK_OK) {
         return;
     }
 

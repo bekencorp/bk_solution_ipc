@@ -45,6 +45,27 @@ static isp_csi_cam_handle_t isp_cam_handle = {0};
 
 static camera_board_config_t *camera_board_config = NULL;
 
+/* Serializes camera start/stop against runtime mirror/flip updates.
+ * Recursive because turn_on error paths re-enter turn_off. */
+static beken_mutex_t s_camera_lock;
+static bool s_camera_lock_inited = false;
+
+static void app_camera_lock(void)
+{
+    if (s_camera_lock_inited)
+    {
+        (void)rtos_lock_recursive_mutex(&s_camera_lock);
+    }
+}
+
+static void app_camera_unlock(void)
+{
+    if (s_camera_lock_inited)
+    {
+        (void)rtos_unlock_recursive_mutex(&s_camera_lock);
+    }
+}
+
 /* Flag to indicate whether direct ISP channel read API is used.
  * If false, camera is only used by encoder/doorbell (no app_isp_camera_channel_read),
  * and we can use the original simple close path.
@@ -146,7 +167,7 @@ int app_isp_camera_query_exposure_info(
         info);
 }
 
-int app_isp_camera_turn_off(void)
+static int app_isp_camera_turn_off_inner(void)
 {
     LOGI("%s\n", __func__);
 
@@ -238,6 +259,16 @@ int app_isp_camera_turn_off(void)
     }
     AVDK_RETURN_ON_ERROR(app_mipi_camera_power_enable(false), TAG, "app_mipi_camera_power_enable disable");
     return AVDK_ERR_OK;
+}
+
+int app_isp_camera_turn_off(void)
+{
+    int ret;
+
+    app_camera_lock();
+    ret = app_isp_camera_turn_off_inner();
+    app_camera_unlock();
+    return ret;
 }
 
 int app_isp_dvp_camera_turn_on(camera_parameters_ext_t *paramters)
@@ -564,7 +595,7 @@ err:
     return AVDK_ERR_GENERIC;
 }
 
-int app_isp_mipi_camera_turn_on(const camera_board_config_t *config)
+static int app_isp_mipi_camera_turn_on_inner(const camera_board_config_t *config)
 {
     bk_err_t ret = BK_OK;
     bool ldo_voted = false;
@@ -593,7 +624,17 @@ err:
     return (ret != BK_OK) ? ret : AVDK_ERR_GENERIC;
 }
 
-int app_isp_mipi_camera_sp_turn_on(const camera_board_config_t *config)
+int app_isp_mipi_camera_turn_on(const camera_board_config_t *config)
+{
+    int ret;
+
+    app_camera_lock();
+    ret = app_isp_mipi_camera_turn_on_inner(config);
+    app_camera_unlock();
+    return ret;
+}
+
+static int app_isp_mipi_camera_sp_turn_on_inner(const camera_board_config_t *config)
 {
     bk_err_t ret = BK_OK;
     bool ldo_voted = false;
@@ -626,6 +667,16 @@ err:
         (void)app_mipi_camera_power_enable(false);
     }
     return (ret != BK_OK) ? ret : AVDK_ERR_GENERIC;
+}
+
+int app_isp_mipi_camera_sp_turn_on(const camera_board_config_t *config)
+{
+    int ret;
+
+    app_camera_lock();
+    ret = app_isp_mipi_camera_sp_turn_on_inner(config);
+    app_camera_unlock();
+    return ret;
 }
 
 int app_isp_dual_camera_turn_on(camera_parameters_ext_t *paramters)
@@ -939,6 +990,13 @@ bool app_isp_camera_state_get(void)
 int app_camera_board_config_set(camera_board_config_t *config)
 {
     AVDK_RETURN_ON_FALSE(config, AVDK_ERR_INVAL, TAG, "config is NULL");
+    if (!s_camera_lock_inited)
+    {
+        if (rtos_init_recursive_mutex(&s_camera_lock) == BK_OK)
+        {
+            s_camera_lock_inited = true;
+        }
+    }
     if (camera_board_config == NULL)
     {
         camera_board_config = os_malloc(sizeof(camera_board_config_t));
@@ -953,4 +1011,28 @@ int app_camera_board_config_set(camera_board_config_t *config)
 camera_board_config_t *app_camera_board_config_get(void)
 {
     return camera_board_config;
+}
+
+avdk_err_t app_camera_set_mirror_flip(bool hmirror, bool vflip)
+{
+    avdk_err_t ret = AVDK_ERR_OK;
+
+    app_camera_lock();
+    if (camera_board_config == NULL)
+    {
+        app_camera_unlock();
+        return AVDK_ERR_INVAL;
+    }
+
+    camera_board_config->mipi.hmirror = hmirror ? 1 : 0;
+    camera_board_config->mipi.vflip = vflip ? 1 : 0;
+    if (isp_cam_handle.sensor_handle != NULL)
+    {
+        ret = app_isp_sensor_apply_mirror(isp_cam_handle.sensor_handle, hmirror, vflip);
+    }
+    app_camera_unlock();
+
+    LOGI("%s hmirror=%u vflip=%u ret=%d\n", __func__,
+         (unsigned int)(hmirror ? 1 : 0), (unsigned int)(vflip ? 1 : 0), ret);
+    return ret;
 }

@@ -41,6 +41,9 @@ typedef struct {
 
 static video_osd_ctx_t s_ctx;
 
+/* Kept outside s_ctx: the setting must survive video_osd_time_off(). */
+static bool s_draw_enabled = true;
+
 static bool epoch_is_leap(int year)
 {
     return ((year % 4) == 0 && (year % 100) != 0) || ((year % 400) == 0);
@@ -275,7 +278,7 @@ static void video_osd_worker(beken_thread_arg_t arg)
         }
 
         rtos_lock_mutex(&ctx->lock);
-        if (!ctx->active) {
+        if (!ctx->active || !s_draw_enabled) {
             rtos_unlock_mutex(&ctx->lock);
             continue;
         }
@@ -407,4 +410,42 @@ void video_osd_time_off(void)
     }
     rtos_unlock_mutex(&s_ctx.lock);
     LOGI("time osd off\r\n");
+}
+
+void video_osd_set_draw_enabled(bool enabled)
+{
+    bool changed = false;
+
+    if (!s_ctx.lock_inited) {
+        /* Boot restore: only latch, video_osd_time_on() will honour it. */
+        s_draw_enabled = enabled;
+        return;
+    }
+
+    rtos_lock_mutex(&s_ctx.lock);
+    if (s_draw_enabled != enabled) {
+        s_draw_enabled = enabled;
+        changed = true;
+
+        if (s_ctx.active && s_ctx.enc != NULL) {
+            if (!enabled) {
+                /* Otherwise the last sprite stays baked into every frame. */
+                (void)h264_clear_slot(s_ctx.enc, VIDEO_OSD_SLOT);
+                s_ctx.last_str[0] = '\0';
+            } else {
+                char now[VIDEO_OSD_TIME_LEN];
+
+                video_osd_format_now(now, sizeof(now));
+                if (video_osd_render_time(now) == AVDK_ERR_OK) {
+                    os_strncpy(s_ctx.last_str, now, sizeof(s_ctx.last_str) - 1);
+                    s_ctx.last_str[sizeof(s_ctx.last_str) - 1] = '\0';
+                }
+            }
+        }
+    }
+    rtos_unlock_mutex(&s_ctx.lock);
+
+    if (changed) {
+        LOGI("time osd draw %s\r\n", enabled ? "on" : "off");
+    }
 }

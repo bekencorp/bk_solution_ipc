@@ -40,7 +40,6 @@
 #include <os/os.h>
 #include <os/mem.h>
 #include <os/str.h>
-#include <time.h>
 #include <components/log.h>
 #include <common/bk_err.h>
 #include "cli.h"
@@ -54,10 +53,7 @@
 #include "pt_frame_dnr_line.h"
 #include "pt_3dnr_bringup.h"
 #include "device_cloud.h"
-#if CONFIG_VIDEO_OSD
-#include <driver/aon_rtc.h>
-#include "video_osd.h"
-#endif
+#include "doorbell_devices.h"
 #if CONFIG_NTWK_H264_DROP_POLICY
 #include "h264_backpressure_drop.h"
 #endif
@@ -135,10 +131,6 @@ extern void *encoder_buffer_request(uint32_t buffer_len, void *args);
  * rather than stalling the pipeline forever.
  */
 #define PTZ_FRAME_KICK_STALL_FRAMES 10
-
-#if CONFIG_VIDEO_OSD
-#define PTZ_FRAME_OSD_MIN_NTP_EPOCH 1704067200L /* 2024-01-01 00:00:00 */
-#endif
 
 static bk_h264_encode_ctlr_handle_t s_frame_enc = NULL;
 static uint8_t s_dnr_line_started = 0;
@@ -409,41 +401,6 @@ static bk_err_t pt_3dnr_apply_h264_qp_preset(bk_h264_encode_ctlr_handle_t enc)
 	return BK_OK;
 }
 
-#if CONFIG_VIDEO_OSD
-/*
- * doorbell_camera_turn_on() starts the timestamp OSD from info->encode_handle,
- * which the frame-mode branch leaves NULL because the encoder is private to this
- * file. Drive it from here instead so the 3DNR path keeps the stock OSD.
- */
-static void pt_3dnr_video_osd_start(void)
-{
-	struct timeval tv = {0};
-	struct tm tm_info = {0};
-	time_t now;
-	char datetime[32];
-
-	if (bk_rtc_gettimeofday(&tv, NULL) != BK_OK ||
-	    tv.tv_sec < PTZ_FRAME_OSD_MIN_NTP_EPOCH) {
-		LOGW("skip time OSD: NTP time is not ready\r\n");
-		return;
-	}
-
-	now = (time_t)tv.tv_sec;
-	if (localtime_r(&now, &tm_info) == NULL) {
-		LOGW("skip time OSD: invalid RTC time\r\n");
-		return;
-	}
-
-	os_snprintf(datetime, sizeof(datetime), "%04d-%02d-%02d %02d:%02d:%02d",
-		    tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday,
-		    tm_info.tm_hour, tm_info.tm_min, tm_info.tm_sec);
-
-	if (video_osd_time_on(s_frame_enc, datetime) != AVDK_ERR_OK) {
-		LOGE("start time OSD failed\r\n");
-	}
-}
-#endif
-
 int pt_camera_frame_codec_bond_start(void)
 {
 	bk_err_t ret;
@@ -525,7 +482,8 @@ int pt_camera_frame_codec_bond_start(void)
 	pt_frame_dnr_line_encoder_set(s_frame_enc);
 
 #if CONFIG_VIDEO_OSD
-	pt_3dnr_video_osd_start();
+	/* Same deferred NTP retry as the flexa path. */
+	doorbell_video_osd_start(s_frame_enc);
 #endif
 
 	LOGI("ptz frame codec+bond started %ux%u\r\n", width, height);
@@ -547,10 +505,8 @@ err_mgr:
 int pt_camera_frame_codec_bond_stop(void)
 {
 #if CONFIG_VIDEO_OSD
-	/* The OSD timer holds s_frame_enc; it must go before the encoder does.
-	 * doorbell_camera_turn_off() already does this, but the turn_on error
-	 * path reaches us without it. */
-	video_osd_time_off();
+	/* OSD and its NTP retry hold s_frame_enc; they must go before the encoder. */
+	doorbell_video_osd_stop();
 #endif
 
 	/* Disarm the ISRs before the encoder goes away: the line ISR dereferences

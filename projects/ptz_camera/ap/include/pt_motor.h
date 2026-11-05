@@ -39,6 +39,11 @@ bk_err_t pt_motor_init(void);
 bk_err_t pt_motor_deinit(void);
 bk_err_t pt_motor_move(pt_motor_dir_t dir);
 bk_err_t pt_motor_move_steps(pt_motor_dir_t dir, uint32_t steps);
+/* View-flip helpers: callers pass screen directions, the physical motor
+ * direction is inverted here when the image is flipped 180 degrees. */
+void pt_motor_set_view_flip(bool flipped);
+pt_motor_dir_t pt_motor_view_dir(pt_motor_dir_t dir);
+bk_err_t pt_motor_view_move_steps(pt_motor_dir_t dir, uint32_t steps);
 bk_err_t pt_motor_go_pos(int pan, int tilt);
 bk_err_t pt_motor_self_check(void);
 bk_err_t pt_motor_stop(void);

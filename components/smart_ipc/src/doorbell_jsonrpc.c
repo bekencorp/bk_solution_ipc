@@ -46,6 +46,10 @@ static const db_rpc_entry_t s_rpc_table[] =
     /* image */
     { "doorbell.image.getNightVision",        doorbell_rpc_image_get_night_vision },
     { "doorbell.image.setNightVision",        doorbell_rpc_image_set_night_vision },
+    { "doorbell.image.getOsd",                doorbell_rpc_image_get_osd },
+    { "doorbell.image.setOsd",                doorbell_rpc_image_set_osd },
+    { "doorbell.image.getFlip",               doorbell_rpc_image_get_flip },
+    { "doorbell.image.setFlip",               doorbell_rpc_image_set_flip },
     /* playback */
     { "doorbell.playback.queryDays",          doorbell_rpc_playback_query_days },
     { "doorbell.playback.queryRange",         doorbell_rpc_playback_query_range },

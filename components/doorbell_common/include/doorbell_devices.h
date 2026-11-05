@@ -54,6 +54,10 @@ int doorbell_devices_init(void);
 int doorbell_camera_turn_on(camera_parameters_t *parameters);
 int doorbell_camera_turn_off(void);
 
+/* Timestamp OSD for the H264 encoder; start() retries until the RTC holds NTP time. */
+void doorbell_video_osd_start(void *encode_handle);
+void doorbell_video_osd_stop(void);
+
 /**
  * Attach/detach H264 to an ISP owned by the product project.
  * These APIs never open or close the ISP.

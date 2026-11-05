@@ -64,6 +64,7 @@ typedef struct {
 static pt_motor_ctx_t s_motor;
 static pt_motor_idle_cb_t s_idle_callback;
 static void *s_idle_user_data;
+static volatile bool s_view_flip;
 
 static int pt_motor_clamp(int value, int min, int max)
 {
@@ -452,6 +453,26 @@ bk_err_t pt_motor_move_steps(pt_motor_dir_t dir, uint32_t steps)
     s_motor.pulse_deadline_ms = rtos_get_time() + pulse_ms;
 
     return BK_OK;
+}
+
+void pt_motor_set_view_flip(bool flipped)
+{
+    s_view_flip = flipped;
+    LOGI("view flip -> %u\r\n", (unsigned int)flipped);
+}
+
+pt_motor_dir_t pt_motor_view_dir(pt_motor_dir_t dir)
+{
+    /* 180-degree view flip: opposite direction in the 8-way enum */
+    if (!s_view_flip) {
+        return dir;
+    }
+    return (pt_motor_dir_t)(((uint32_t)dir + 4u) % 8u);
+}
+
+bk_err_t pt_motor_view_move_steps(pt_motor_dir_t dir, uint32_t steps)
+{
+    return pt_motor_move_steps(pt_motor_view_dir(dir), steps);
 }
 
 bk_err_t pt_motor_self_check(void)

@@ -51,6 +51,10 @@ bk_err_t doorbell_rpc_ptz_set_follow(cJSON *params, cJSON *id);
 /* doorbell_rpc_image.c */
 bk_err_t doorbell_rpc_image_get_night_vision(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_image_set_night_vision(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_image_get_osd(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_image_set_osd(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_image_get_flip(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_image_set_flip(cJSON *params, cJSON *id);
 
 /* doorbell_rpc_playback.c */
 bk_err_t doorbell_rpc_playback_query_days(cJSON *params, cJSON *id);

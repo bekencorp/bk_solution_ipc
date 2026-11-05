@@ -60,8 +60,6 @@ int main(void)
     camera_board.mipi.sensor_max_width = 1920;
     camera_board.mipi.sensor_max_height = 1080;
     camera_board.mipi.sensor_fps = 20;
-    camera_board.mipi.hmirror = 0;
-    camera_board.mipi.vflip = 0;
     camera_board.isp.mp_enable = true;
     camera_board.isp.mp_flexa = true;
     camera_board.isp.mp_width = 1920;
@@ -69,6 +67,7 @@ int main(void)
     camera_board.isp.mp_format = BK_PIXEL_FORMAT_NV12;
     camera_board.isp.sp_enable = false;
     camera_board.isp.sp_flexa = false;
+    /* Sensor mounting baseline; the user flip switch is applied on top. */
     camera_board.mipi.hmirror = 1;
     camera_board.mipi.vflip = 0;
 

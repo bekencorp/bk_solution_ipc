@@ -46,6 +46,12 @@ typedef struct {
     ipc_device_ctrl_status_t (*get_night_vision)(ipc_night_vision_t *mode);
     ipc_device_ctrl_status_t (*set_night_vision)(ipc_night_vision_t mode,
                                                  ipc_night_vision_t *final_mode);
+    /* Timestamp watermark burned into the encoded video (live + recording). */
+    ipc_device_ctrl_status_t (*get_osd)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_osd)(bool enabled, bool *final_enabled);
+    /* 180-degree image flip (mirror + vflip); PTZ directions follow it. */
+    ipc_device_ctrl_status_t (*get_flip)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_flip)(bool enabled, bool *final_enabled);
     ipc_device_ctrl_status_t (*ptz_move)(ipc_ptz_direction_t direction,
                                          uint8_t speed,
                                          uint16_t duration_ms);

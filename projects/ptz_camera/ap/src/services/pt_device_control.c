@@ -5,6 +5,7 @@
 
 #include "ipc_device_control.h"
 #include "pt_capabilities.h"
+#include "pt_hardware_service.h"
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
 #include "pt_motor.h"
@@ -12,6 +13,9 @@
 #include "pt_playback_service.h"
 #include "pt_record_service.h"
 #include "pt_settings.h"
+#if CONFIG_VIDEO_OSD
+#include "video_osd.h"
+#endif
 
 #define TAG "pt_ctrl"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -237,6 +241,84 @@ static ipc_device_ctrl_status_t pt_device_control_set_night_vision(
     return pt_device_control_status(ret);
 }
 
+static ipc_device_ctrl_status_t pt_device_control_get_osd(bool *enabled)
+{
+    if (enabled == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    *enabled = pt_settings_get_u8(PT_SLOT_OSD_ENABLE) != 0;
+    LOGI("APP get osd: enabled=%u\r\n", (unsigned int)*enabled);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_osd(bool enabled,
+                                                          bool *final_enabled)
+{
+    bool current = pt_settings_get_u8(PT_SLOT_OSD_ENABLE) != 0;
+    bk_err_t ret;
+
+    if (current == enabled) {
+        if (final_enabled != NULL) {
+            *final_enabled = current;
+        }
+        LOGI("APP set osd: already %u\r\n", (unsigned int)current);
+        return IPC_DEVICE_CTRL_ALREADY;
+    }
+
+    ret = pt_settings_set_u8(PT_SLOT_OSD_ENABLE, enabled ? 1 : 0);
+#if CONFIG_VIDEO_OSD
+    if (ret == BK_OK) {
+        video_osd_set_draw_enabled(enabled);
+    }
+#endif
+    if (final_enabled != NULL) {
+        *final_enabled = pt_settings_get_u8(PT_SLOT_OSD_ENABLE) != 0;
+    }
+    LOGI("APP set osd: request=%u ret=%d final=%u\r\n",
+         (unsigned int)enabled, ret,
+         final_enabled != NULL ? (unsigned int)*final_enabled : 0);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_get_flip(bool *enabled)
+{
+    if (enabled == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    *enabled = pt_settings_get_u8(PT_SLOT_FLIP_ENABLE) != 0;
+    LOGI("APP get flip: enabled=%u\r\n", (unsigned int)*enabled);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_flip(bool enabled,
+                                                           bool *final_enabled)
+{
+    bool current = pt_settings_get_u8(PT_SLOT_FLIP_ENABLE) != 0;
+    bk_err_t ret;
+
+    if (current == enabled) {
+        if (final_enabled != NULL) {
+            *final_enabled = current;
+        }
+        LOGI("APP set flip: already %u\r\n", (unsigned int)current);
+        return IPC_DEVICE_CTRL_ALREADY;
+    }
+
+    ret = pt_settings_set_u8(PT_SLOT_FLIP_ENABLE, enabled ? 1 : 0);
+    if (ret == BK_OK) {
+        pt_hardware_service_view_flip_reload();
+        /* Directions were just inverted: drop the follow window and stop. */
+        pt_person_follow_stop();
+    }
+    if (final_enabled != NULL) {
+        *final_enabled = pt_settings_get_u8(PT_SLOT_FLIP_ENABLE) != 0;
+    }
+    LOGI("APP set flip: request=%u ret=%d final=%u\r\n",
+         (unsigned int)enabled, ret,
+         final_enabled != NULL ? (unsigned int)*final_enabled : 0);
+    return pt_device_control_status(ret);
+}
+
 static ipc_device_ctrl_status_t pt_device_control_get_alarm_sound(bool *enabled)
 {
     bk_err_t ret = pt_device_control_get_alarm_sound_enabled(enabled);
@@ -274,6 +356,7 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
     ipc_ptz_direction_t direction, uint8_t speed, uint16_t duration_ms)
 {
     pt_motor_dir_t motor_direction;
+    pt_motor_dir_t move_direction;
     pt_motor_pos_t pos;
     bool at_limit;
     bk_err_t ret;
@@ -294,17 +377,20 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
     default:
         return IPC_DEVICE_CTRL_INVALID_PARAM;
     }
+    /* Screen direction -> physical direction (flip aware); limits stay
+     * physical. */
+    move_direction = pt_motor_view_dir(motor_direction);
 
     ret = pt_motor_get_pos(&pos);
     if (ret != BK_OK) {
         LOGW("APP PTZ MOVE rejected: motor not ready ret=%d\r\n", ret);
         return pt_device_control_status(ret);
     }
-    at_limit = (direction == IPC_PTZ_DIR_UP &&
+    at_limit = (move_direction == PT_MOTOR_DIR_UP &&
                 pos.tilt >= PT_MOTOR_MAX_TILT_STEP) ||
-               (direction == IPC_PTZ_DIR_DOWN && pos.tilt <= 0) ||
-               (direction == IPC_PTZ_DIR_LEFT && pos.pan <= 0) ||
-               (direction == IPC_PTZ_DIR_RIGHT &&
+               (move_direction == PT_MOTOR_DIR_DOWN && pos.tilt <= 0) ||
+               (move_direction == PT_MOTOR_DIR_LEFT && pos.pan <= 0) ||
+               (move_direction == PT_MOTOR_DIR_RIGHT &&
                 pos.pan >= PT_MOTOR_MAX_PAN_STEP);
 
     if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
@@ -330,7 +416,7 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
     }
 
     s_control.manual_ptz_active = true;
-    ret = pt_motor_move(motor_direction);
+    ret = pt_motor_move(move_direction);
     if (ret == BK_OK) {
         if (s_control.duration_timer_initialized) {
             ret = rtos_oneshot_reload_timer_ex(
@@ -504,6 +590,10 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .set_smart_light = pt_device_control_set_smart,
     .get_night_vision = pt_device_control_get_night_vision,
     .set_night_vision = pt_device_control_set_night_vision,
+    .get_osd = pt_device_control_get_osd,
+    .set_osd = pt_device_control_set_osd,
+    .get_flip = pt_device_control_get_flip,
+    .set_flip = pt_device_control_set_flip,
     .ptz_move = pt_device_control_ptz_move,
     .ptz_stop = pt_device_control_ptz_stop,
     .ptz_home = pt_device_control_ptz_home,
@@ -559,6 +649,10 @@ bk_err_t pt_device_control_init(void)
     /* Follow switch is restored from the persisted config (default off); the other
      * switches are restored by their own services during init */
     pt_person_follow_set_enabled(pt_settings_get_u8(PT_SLOT_FOLLOW_ENABLE) != 0);
+#if CONFIG_VIDEO_OSD
+    /* Latch the watermark setting before the camera comes up. */
+    video_osd_set_draw_enabled(pt_settings_get_u8(PT_SLOT_OSD_ENABLE) != 0);
+#endif
     LOGI("device control ready; SMART=off alarm=off speed=fixed\r\n");
     return BK_OK;
 }

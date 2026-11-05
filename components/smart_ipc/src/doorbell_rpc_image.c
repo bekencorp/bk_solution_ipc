@@ -108,3 +108,137 @@ bk_err_t doorbell_rpc_image_set_night_vision(cJSON *params, cJSON *id)
     LOGD("night vision set: %s\r\n", db_night_vision_name(final_mode));
     return doorbell_rpc_send_result(id, result);
 }
+
+/* ---- image.osd ---- */
+
+/* doorbell.image.getOsd -> {"enabled": true} */
+bk_err_t doorbell_rpc_image_get_osd(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
+    bool enabled = false;
+    cJSON *result;
+
+    (void)params;
+
+    if (ops != NULL && ops->get_osd != NULL)
+    {
+        status = ops->get_osd(&enabled);
+    }
+    if (status != IPC_DEVICE_CTRL_OK)
+    {
+        return doorbell_rpc_send_ctrl_status(id, status, NULL);
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+    }
+    cJSON_AddBoolToObject(result, "enabled", enabled);
+    return doorbell_rpc_send_result(id, result);
+}
+
+/* doorbell.image.setOsd : params {"enabled": true} ->
+ * result {"enabled": true, "effective": "immediate"} */
+bk_err_t doorbell_rpc_image_set_osd(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    cJSON *enabled_item = params ? cJSON_GetObjectItem(params, "enabled") : NULL;
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
+    bool enabled;
+    bool final_enabled = false;
+    cJSON *result;
+
+    if (enabled_item == NULL || !cJSON_IsBool(enabled_item))
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Invalid enabled", NULL);
+    }
+    enabled = cJSON_IsTrue(enabled_item) ? true : false;
+
+    if (ops != NULL && ops->set_osd != NULL)
+    {
+        status = ops->set_osd(enabled, &final_enabled);
+    }
+    if (status != IPC_DEVICE_CTRL_OK && status != IPC_DEVICE_CTRL_ALREADY)
+    {
+        return doorbell_rpc_send_ctrl_status(id, status, NULL);
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+    }
+    cJSON_AddBoolToObject(result, "enabled", final_enabled);
+    cJSON_AddStringToObject(result, "effective", "immediate");
+    LOGD("osd set: %u\r\n", (unsigned int)final_enabled);
+    return doorbell_rpc_send_result(id, result);
+}
+
+/* ---- image.flip ---- */
+
+/* doorbell.image.getFlip -> {"enabled": false} */
+bk_err_t doorbell_rpc_image_get_flip(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
+    bool enabled = false;
+    cJSON *result;
+
+    (void)params;
+
+    if (ops != NULL && ops->get_flip != NULL)
+    {
+        status = ops->get_flip(&enabled);
+    }
+    if (status != IPC_DEVICE_CTRL_OK)
+    {
+        return doorbell_rpc_send_ctrl_status(id, status, NULL);
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+    }
+    cJSON_AddBoolToObject(result, "enabled", enabled);
+    return doorbell_rpc_send_result(id, result);
+}
+
+/* doorbell.image.setFlip : params {"enabled": true} ->
+ * result {"enabled": true, "effective": "immediate"} */
+bk_err_t doorbell_rpc_image_set_flip(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    cJSON *enabled_item = params ? cJSON_GetObjectItem(params, "enabled") : NULL;
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
+    bool enabled;
+    bool final_enabled = false;
+    cJSON *result;
+
+    if (enabled_item == NULL || !cJSON_IsBool(enabled_item))
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Invalid enabled", NULL);
+    }
+    enabled = cJSON_IsTrue(enabled_item) ? true : false;
+
+    if (ops != NULL && ops->set_flip != NULL)
+    {
+        status = ops->set_flip(enabled, &final_enabled);
+    }
+    if (status != IPC_DEVICE_CTRL_OK && status != IPC_DEVICE_CTRL_ALREADY)
+    {
+        return doorbell_rpc_send_ctrl_status(id, status, NULL);
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+    }
+    cJSON_AddBoolToObject(result, "enabled", final_enabled);
+    cJSON_AddStringToObject(result, "effective", "immediate");
+    LOGD("flip set: %u\r\n", (unsigned int)final_enabled);
+    return doorbell_rpc_send_result(id, result);
+}

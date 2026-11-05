@@ -56,6 +56,10 @@ int app_uvc_turn_off(uint8_t port_id);
 int app_camera_board_config_set(camera_board_config_t *config);
 camera_board_config_t *app_camera_board_config_get(void);
 
+/* Update sensor mirror/flip; applied at once when the sensor is running,
+ * otherwise only remembered for the next turn-on. */
+avdk_err_t app_camera_set_mirror_flip(bool hmirror, bool vflip);
+
 /**
  * @brief Vote MIPI camera AuxLDOs (1.8V iovdd + 1.2V dvdd) on/off.
  *

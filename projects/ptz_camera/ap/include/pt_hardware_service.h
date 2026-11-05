@@ -12,6 +12,8 @@ bk_err_t pt_hardware_service_init(void);
 bk_err_t pt_hardware_service_deinit(void);
 bk_err_t pt_hardware_service_handle(const pt_command_t *cmd);
 bool pt_hardware_service_camera_is_on(void);
+/* Re-apply the persisted flip switch to the sensor and the motor view. */
+void pt_hardware_service_view_flip_reload(void);
 
 #ifdef __cplusplus
 }

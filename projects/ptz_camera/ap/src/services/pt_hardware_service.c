@@ -20,6 +20,7 @@
 #include "doorbell_comm.h"
 #endif
 #include "pt_motor.h"
+#include "pt_settings.h"
 #include "pt_state_machine.h"
 
 #define TAG "pt_hw"
@@ -39,6 +40,10 @@
 #define PT_HARDWARE_RESET_KEY_LONG_PRESS_MS     (5000u)
 #define PT_HARDWARE_RESET_KEY_TASK_STACK        (2048u)
 #define PT_HARDWARE_RESET_KEY_STOP_WAIT_MS      (1000u)
+
+/* Sensor mounting baseline; a user flip inverts both axes (180 degrees). */
+#define PT_HARDWARE_BASE_HMIRROR                1
+#define PT_HARDWARE_BASE_VFLIP                  0
 
 typedef struct {
     bool initialized;
@@ -217,6 +222,27 @@ static void pt_hardware_service_config_camera_sp_nv12(uint16_t width,
     config->isp.sp_format = BK_PIXEL_FORMAT_NV12;
 }
 
+/* Mirror/flip plus motor view semantics. A user flip inverts the mounting
+ * baseline; QR provisioning always previews the baseline. */
+static void pt_hardware_service_view_flip_apply(bool use_user_cfg)
+{
+    bool flip = use_user_cfg && (pt_settings_get_u8(PT_SLOT_FLIP_ENABLE) != 0);
+    avdk_err_t ret;
+
+    ret = app_camera_set_mirror_flip(
+        (PT_HARDWARE_BASE_HMIRROR != 0) != flip,
+        (PT_HARDWARE_BASE_VFLIP != 0) != flip);
+    pt_motor_set_view_flip(flip);
+    LOGI("view flip=%u ret=%d\r\n", (unsigned int)flip, ret);
+}
+
+void pt_hardware_service_view_flip_reload(void)
+{
+    pt_hardware_service_view_flip_apply(
+        !(s_hardware_service.camera_on &&
+          s_hardware_service.camera_profile == PT_CAMERA_PROFILE_QR_PROVISION));
+}
+
 static bk_err_t pt_hardware_service_camera_turn_on_full(void)
 {
     camera_board_config_t *config = app_camera_board_config_get();
@@ -327,6 +353,10 @@ static bk_err_t pt_hardware_service_camera_turn_on(
     if (s_hardware_service.camera_on) {
         return BK_ERR_BUSY;
     }
+
+    /* Settle mirror/flip before the sensor starts, the ISP caches it. */
+    pt_hardware_service_view_flip_apply(
+        profile != PT_CAMERA_PROFILE_QR_PROVISION);
 
     if (profile == PT_CAMERA_PROFILE_QR_PROVISION) {
         ret = pt_hardware_service_camera_turn_on_sp_only();

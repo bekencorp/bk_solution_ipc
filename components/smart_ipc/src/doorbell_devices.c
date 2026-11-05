@@ -169,7 +169,7 @@ static void doorbell_video_osd_try(void)
     LOGI("time osd on, seed=%s\n", datetime);
 }
 
-static void doorbell_video_osd_start(void *encode_handle)
+void doorbell_video_osd_start(void *encode_handle)
 {
     if (encode_handle == NULL) {
         LOGW("skip time OSD: encoder is not ready\n");
@@ -180,7 +180,7 @@ static void doorbell_video_osd_start(void *encode_handle)
     doorbell_video_osd_try();
 }
 
-static void doorbell_video_osd_stop(void)
+void doorbell_video_osd_stop(void)
 {
     s_osd_pending_enc = NULL;
     s_osd_wait_logged = false;
