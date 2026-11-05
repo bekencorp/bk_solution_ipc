@@ -946,37 +946,89 @@ bk_err_t smart_ipc_h264_attach(void)
         return ret;
     }
 
-    ret = app_h264e_turn_on();
-    if (ret != BK_OK)
-    {
-        goto fail;
-    }
-    info->isp_handle = app_isp_handle_get();
-    info->encode_handle = app_h264_encode_handle_get();
-    if (info->isp_handle == NULL || info->encode_handle == NULL)
-    {
-        ret = BK_ERR_STATE;
-        goto fail;
-    }
-
-#if CONFIG_H264_QP_PRESET_QUALITY || CONFIG_H264_QP_PRESET_FIXED_QP || CONFIG_H264_QP_PRESET_BALANCED || CONFIG_H264_QP_PRESET_ANTI_STUTTER || CONFIG_H264_QP_PRESET_LAN_HD
-    ret = doorbell_apply_h264_qp_preset(info->encode_handle);
-    if (ret != BK_OK)
-    {
-        goto fail;
-    }
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    /*
+     * Session-level mode gate, mirroring doorbell_camera_turn_on(): this
+     * attach path is what actually builds the encoder pipeline for the
+     * ptz_camera project (state-machine start_monitoring calls it at boot),
+     * so the 3DNR selection must be latched here too. The flag is read once
+     * per attach so detach and the error rollback below always tear down
+     * whichever pipeline this session built.
+     */
+    s_session_3dnr = pt_3dnr_mode_enabled();
 #endif
 
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    if (s_session_3dnr)
+    {
+        /*
+         * 3DNR frame path: a project-local bring-up creates a frame-mode
+         * H264 encoder and a zero-copy temporal-NDR assembler (which takes
+         * over the MP channel), replacing the stock flexa encoder +
+         * flexa ISP->H264 bond below. Encoded frames still reach the hub
+         * through the shared encoded-data manager that h264_pump drains.
+         */
+        extern int pt_camera_frame_codec_bond_start(void);
+
+        info->isp_handle = app_isp_handle_get();
+        if (info->isp_handle == NULL)
+        {
+            LOGE("%s, app_isp_handle_get failed\n", __func__);
+            ret = BK_ERR_STATE;
+            goto fail;
+        }
+
+        ret = pt_camera_frame_codec_bond_start();
+        if (ret != BK_OK)
+        {
+            LOGE("%s, pt_camera_frame_codec_bond_start failed, ret = %d\n",
+                 __func__, ret);
+            goto fail;
+        }
+    }
+    else
+#endif
+    {
+        ret = app_h264e_turn_on();
+        if (ret != BK_OK)
+        {
+            goto fail;
+        }
+        info->isp_handle = app_isp_handle_get();
+        info->encode_handle = app_h264_encode_handle_get();
+        if (info->isp_handle == NULL || info->encode_handle == NULL)
+        {
+            ret = BK_ERR_STATE;
+            goto fail;
+        }
+
+#if CONFIG_H264_QP_PRESET_QUALITY || CONFIG_H264_QP_PRESET_FIXED_QP || CONFIG_H264_QP_PRESET_BALANCED || CONFIG_H264_QP_PRESET_ANTI_STUTTER || CONFIG_H264_QP_PRESET_LAN_HD
+        ret = doorbell_apply_h264_qp_preset(info->encode_handle);
+        if (ret != BK_OK)
+        {
+            goto fail;
+        }
+#endif
+    }
+
+    /* Shared by both modes: the pump drains the encoded-data manager into
+     * the hub, so downstream readers are pipeline-agnostic. */
     ret = doorbell_h264_hub_start();
     if (ret != BK_OK)
     {
         goto fail;
     }
-    ret = bk_flexa_isp_h264e_bond_start(
-        &info->h264e_bond, info->isp_handle, info->encode_handle);
-    if (ret != BK_OK)
+
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    if (!s_session_3dnr)
+#endif
     {
-        goto fail;
+        ret = bk_flexa_isp_h264e_bond_start(
+            &info->h264e_bond, info->isp_handle, info->encode_handle);
+        if (ret != BK_OK)
+        {
+            goto fail;
+        }
     }
 
 #ifdef CONFIG_MDS_SNAPSHOT
@@ -990,13 +1042,25 @@ bk_err_t smart_ipc_h264_attach(void)
     return BK_OK;
 
 fail:
-    if (info->h264e_bond != NULL)
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    if (s_session_3dnr)
     {
-        bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
-        info->h264e_bond = NULL;
+        extern int pt_camera_frame_codec_bond_stop(void);
+
+        doorbell_h264_hub_stop();
+        pt_camera_frame_codec_bond_stop();
     }
-    doorbell_h264_hub_stop();
-    (void)app_h264e_turn_off();
+    else
+#endif
+    {
+        if (info->h264e_bond != NULL)
+        {
+            bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
+            info->h264e_bond = NULL;
+        }
+        doorbell_h264_hub_stop();
+        (void)app_h264e_turn_off();
+    }
     info->isp_handle = NULL;
     info->encode_handle = NULL;
     info->video_enable = false;
@@ -1015,15 +1079,32 @@ bk_err_t smart_ipc_h264_detach(void)
 #if CONFIG_VIDEO_OSD
     doorbell_video_osd_stop();
 #endif
-    if (info->h264e_bond != NULL)
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    /* Tear down the pipeline this session latched at attach. */
+    if (s_session_3dnr)
     {
-        bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
+        extern int pt_camera_frame_codec_bond_stop(void);
+
+        doorbell_h264_hub_stop();
+        pt_camera_frame_codec_bond_stop();
+
+        info->isp_handle = NULL;
+        info->encode_handle = NULL;
         info->h264e_bond = NULL;
     }
-    doorbell_h264_hub_stop();
-    if (app_h264e_turn_off() != BK_OK)
+    else
+#endif
     {
-        ret = BK_FAIL;
+        if (info->h264e_bond != NULL)
+        {
+            bk_flexa_isp_h264e_bond_stop(info->h264e_bond);
+            info->h264e_bond = NULL;
+        }
+        doorbell_h264_hub_stop();
+        if (app_h264e_turn_off() != BK_OK)
+        {
+            ret = BK_FAIL;
+        }
     }
 #ifdef CONFIG_MDS_SNAPSHOT
     (void)bk_snapshot_sw_deinit();
@@ -1057,6 +1138,36 @@ int doorbell_video_transfer_turn_on(void)
         LOGE("%s: H264 source not ready!\n", __func__);
         return ret;
     }
+
+#if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
+    /*
+     * Apply a pending 3DNR pipeline-selection change before the first
+     * transfer reader opens: the flag may have been toggled (APK
+     * doorbell.image.set3dnr or CLI "pt_dnr mode on|off") while the
+     * boot-time pipeline kept running, and without this the new selection
+     * would only apply after a manual "pt_dnr restart" or a reboot. This
+     * is a safe point: the transfer is still off, so no transfer reader
+     * pins the hub ring. On failure return the error so the preview
+     * request fails explicitly instead of silently streaming the stale
+     * pipeline.
+     */
+    if (pt_3dnr_mode_enabled() != s_session_3dnr)
+    {
+        LOGI("%s: 3DNR selection changed, rebuilding pipeline\n", __func__);
+        ret = smart_ipc_h264_detach();
+        if (ret != BK_OK)
+        {
+            LOGE("%s: pipeline detach failed: %d\n", __func__, ret);
+            return ret;
+        }
+        ret = smart_ipc_h264_attach();
+        if (ret != BK_OK)
+        {
+            LOGE("%s: pipeline attach failed: %d\n", __func__, ret);
+            return ret;
+        }
+    }
+#endif
 
     ret = doorbell_devices_start(info->transfer_format);
     if (ret == BK_OK)

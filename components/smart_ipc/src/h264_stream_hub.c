@@ -99,7 +99,12 @@ bk_err_t h264_stream_hub_init(uint32_t capacity_bytes,
     os_memset(&s_hub, 0, sizeof(s_hub));
     s_hub.bytes = bk_frame_buffer_malloc(
         MEM_SLAB_HEAP_UNCODED, capacity_bytes);
-    s_hub.nodes = os_malloc(max_nodes * sizeof(*s_hub.nodes));
+    /* Allocate the node table from the PSRAM heap instead of os_malloc:
+     * the OS heap (SRAM) is nearly exhausted during camera attach because
+     * the flexa ring (138KB) plus the MQTT TLS handshake both allocate
+     * from it, which made this 10KB request fail with NO_MEM. The PSRAM
+     * heap keeps control structures out of the video frame-buffer slabs. */
+    s_hub.nodes = psram_malloc(max_nodes * sizeof(*s_hub.nodes));
     if (s_hub.bytes == NULL || s_hub.nodes == NULL)
     {
         if (s_hub.bytes != NULL)
@@ -108,7 +113,7 @@ bk_err_t h264_stream_hub_init(uint32_t capacity_bytes,
         }
         if (s_hub.nodes != NULL)
         {
-            os_free(s_hub.nodes);
+            psram_free(s_hub.nodes);
         }
         os_memset(&s_hub, 0, sizeof(s_hub));
         return BK_ERR_NO_MEM;
@@ -116,7 +121,7 @@ bk_err_t h264_stream_hub_init(uint32_t capacity_bytes,
     if (rtos_init_mutex(&s_hub.lock) != BK_OK)
     {
         bk_frame_buffer_free(s_hub.bytes);
-        os_free(s_hub.nodes);
+        psram_free(s_hub.nodes);
         os_memset(&s_hub, 0, sizeof(s_hub));
         return BK_FAIL;
     }
@@ -158,7 +163,7 @@ bk_err_t h264_stream_hub_deinit(void)
 
     (void)rtos_deinit_mutex(&s_hub.lock);
     bk_frame_buffer_free(s_hub.bytes);
-    os_free(s_hub.nodes);
+    psram_free(s_hub.nodes);
     os_memset(&s_hub, 0, sizeof(s_hub));
     return BK_OK;
 }
@@ -271,7 +276,10 @@ bk_err_t h264_stream_hub_reader_open(h264_stream_hub_reader_t *reader)
     {
         return BK_ERR_PARAM;
     }
-    new_reader = os_malloc(sizeof(*new_reader));
+    /* Reader context also comes from the PSRAM heap: it is opened from the
+     * transfer thread right after camera attach, still inside the TLS
+     * handshake window where the SRAM OS heap has no headroom. */
+    new_reader = psram_malloc(sizeof(*new_reader));
     if (new_reader == NULL)
     {
         return BK_ERR_NO_MEM;
@@ -280,13 +288,13 @@ bk_err_t h264_stream_hub_reader_open(h264_stream_hub_reader_t *reader)
 
     if (rtos_lock_mutex(&s_hub.lock) != BK_OK)
     {
-        os_free(new_reader);
+        psram_free(new_reader);
         return BK_FAIL;
     }
     if (!s_hub.initialized || s_hub.closing)
     {
         (void)rtos_unlock_mutex(&s_hub.lock);
-        os_free(new_reader);
+        psram_free(new_reader);
         return BK_ERR_STATE;
     }
     new_reader->generation = s_hub.generation;
@@ -347,7 +355,7 @@ void h264_stream_hub_reader_close(h264_stream_hub_reader_t reader)
         (void)rtos_unlock_mutex(&s_hub.lock);
     }
     reader->closed = true;
-    os_free(reader);
+    psram_free(reader);
 }
 
 static bk_err_t h264_hub_reader_try_acquire(
