@@ -1,10 +1,16 @@
 #include "pt_device_control.h"
 
 #include <components/log.h>
+#include <components/system.h>
 #include <os/os.h>
 
+#include "doorbell_audio_device.h"
+#include "doorbell_devices.h"
 #include "doorbell_jsonrpc.h"
+#include "doorbell_network_transfer.h"
 #include "ipc_device_control.h"
+#include "network_transfer.h"
+#include "prompt_tone.h"
 #include "pt_capabilities.h"
 #include "pt_hardware_service.h"
 #include "pt_light_service.h"
@@ -24,13 +30,20 @@
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
-#define PT_FOLLOW_RESUME_DELAY_MS (10000u)
-#define PT_FORMAT_THREAD_STACK      (6144U)
+#define PT_FOLLOW_RESUME_DELAY_MS    (10000u)
+#define PT_FORMAT_THREAD_STACK       (6144U)
+#define PT_REBOOT_THREAD_STACK       (6144U)
+#define PT_REBOOT_RESPONSE_DELAY_MS  (500U)
+#define PT_REBOOT_TIMEOUT_MS         (3000U)
 
 typedef struct {
     bool initialized;
     bool format_active;
     beken_thread_t format_thread;
+    bool reboot_pending;
+    bool reboot_timer_initialized;
+    beken_thread_t reboot_thread;
+    beken2_timer_t reboot_timer;
     bool manual_ptz_active;
     bool home_active;
     bool duration_timer_initialized;
@@ -790,6 +803,107 @@ static void pt_device_control_storage_format(void *params, void *id)
     (void)doorbell_rpc_send_result(json_id, result);
 }
 
+static void pt_device_control_reboot_timeout(void *larg, void *rarg)
+{
+    (void)larg;
+    (void)rarg;
+    bk_reboot();
+}
+
+static void pt_device_control_reboot_worker(void *arg)
+{
+    const char *service_name;
+    bk_err_t ret;
+
+    (void)arg;
+    ret = rtos_oneshot_reload_timer_ex(
+        &s_control.reboot_timer, PT_REBOOT_TIMEOUT_MS,
+        pt_device_control_reboot_timeout, NULL, NULL);
+    if (ret == BK_OK) {
+        ret = rtos_start_oneshot_timer(&s_control.reboot_timer);
+    }
+    if (ret != BK_OK) {
+        LOGE("start reboot watchdog failed ret=%d\r\n", ret);
+        bk_reboot();
+    }
+
+    /* 给 CTRL 应答留出发送时间，看门狗预算同时覆盖该延迟。 */
+    rtos_delay_milliseconds(PT_REBOOT_RESPONSE_DELAY_MS);
+    (void)doorbell_video_transfer_turn_off();
+    pt_playback_service_set_format_gate(true);
+    (void)pt_playback_service_stop();
+    (void)pt_record_service_set_format_gate(true);
+    (void)prompt_tone_stop();
+    (void)doorbell_audio_turn_off();
+
+    service_name = ntwk_trans_get_service_name();
+    if (service_name != NULL) {
+        (void)doorbell_bk_network_transfer_deinit((char *)service_name);
+    }
+
+    (void)rtos_stop_oneshot_timer(&s_control.reboot_timer);
+    LOGI("graceful shutdown complete, reboot\r\n");
+    bk_reboot();
+    rtos_delete_thread(NULL);
+}
+
+static void pt_device_control_reboot(void *params, void *id)
+{
+    cJSON *json_id = (cJSON *)id;
+    cJSON *result;
+    bk_err_t ret;
+
+    (void)params;
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        (void)doorbell_rpc_send_error(json_id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+        return;
+    }
+    cJSON_AddBoolToObject(result, "accepted", true);
+
+    if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
+        cJSON_Delete(result);
+        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
+        return;
+    }
+    if (s_control.reboot_pending) {
+        (void)rtos_unlock_mutex(&s_control.lock);
+        cJSON_Delete(result);
+        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_BUSY, NULL);
+        return;
+    }
+    if (!s_control.reboot_timer_initialized) {
+        ret = rtos_init_oneshot_timer(
+            &s_control.reboot_timer, PT_REBOOT_RESPONSE_DELAY_MS,
+            pt_device_control_reboot_timeout, NULL, NULL);
+        if (ret != BK_OK) {
+            (void)rtos_unlock_mutex(&s_control.lock);
+            cJSON_Delete(result);
+            (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
+            return;
+        }
+        s_control.reboot_timer_initialized = true;
+    }
+    s_control.reboot_pending = true;
+    (void)rtos_unlock_mutex(&s_control.lock);
+
+    /* 必须先应答，再异步关闭网络，禁止在 RPC 调用栈直接重启。 */
+    (void)doorbell_rpc_send_result(json_id, result);
+    ret = rtos_create_thread(&s_control.reboot_thread,
+                             BEKEN_DEFAULT_WORKER_PRIORITY,
+                             "pt_reboot",
+                             pt_device_control_reboot_worker,
+                             PT_REBOOT_THREAD_STACK,
+                             NULL);
+    if (ret != BK_OK) {
+        LOGE("create reboot worker failed ret=%d, use timer fallback\r\n", ret);
+        ret = rtos_start_oneshot_timer(&s_control.reboot_timer);
+        if (ret != BK_OK) {
+            LOGE("start reboot fallback timer failed ret=%d\r\n", ret);
+        }
+    }
+}
+
 static const ipc_device_control_ops_t s_ipc_control_ops = {
     .get_smart_light = pt_device_control_get_smart,
     .set_smart_light = pt_device_control_set_smart,
@@ -824,6 +938,7 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .playback_active = pt_playback_service_is_active,
     .storage_get_info = pt_device_control_storage_get_info,
     .storage_format = pt_device_control_storage_format,
+    .device_reboot = pt_device_control_reboot,
 };
 
 bk_err_t pt_device_control_init(void)

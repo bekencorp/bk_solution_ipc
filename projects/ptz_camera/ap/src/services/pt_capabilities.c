@@ -45,7 +45,7 @@ static const doorbell_capability_t s_capabilities[] = {
     { DOORBELL_CAP_ALARM_SOUND,          true,  NULL },
     { DOORBELL_CAP_LIGHT_CONTROL,        false, "{\"values\":[\"auto\",\"on\",\"off\"]}" },
     { DOORBELL_CAP_SPEAKER_VOLUME,       false, "{\"min\":0,\"max\":100,\"step\":10}" },
-    { DOORBELL_CAP_DEVICE_REBOOT,        false, NULL },
+    { DOORBELL_CAP_DEVICE_REBOOT,        true,  NULL },
     { DOORBELL_CAP_STORAGE_DOWNLOAD,     false, NULL },
     { DOORBELL_CAP_IMAGE_PRIVACY,        false, NULL },
 };
