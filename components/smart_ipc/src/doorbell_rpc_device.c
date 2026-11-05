@@ -186,3 +186,31 @@ bk_err_t doorbell_rpc_ptz_set_follow(cJSON *params, cJSON *id)
     const ipc_device_control_ops_t *ops = db_rpc_ops();
     return db_rpc_set_bool(params, id, ops ? ops->set_follow : NULL);
 }
+
+/* doorbell.storage.getInfo：由项目实现负责查询和应答。 */
+bk_err_t doorbell_rpc_storage_get_info(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = db_rpc_ops();
+
+    if (ops == NULL || ops->storage_get_info == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_NOT_SUPPORT,
+                                       "storage info not supported", NULL);
+    }
+    ops->storage_get_info(params, id);
+    return BK_OK;
+}
+
+/* doorbell.storage.format：由项目实现负责异步执行、应答和结果通知。 */
+bk_err_t doorbell_rpc_storage_format(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = db_rpc_ops();
+
+    if (ops == NULL || ops->storage_format == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_NOT_SUPPORT,
+                                       "storage format not supported", NULL);
+    }
+    ops->storage_format(params, id);
+    return BK_OK;
+}

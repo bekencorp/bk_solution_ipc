@@ -43,6 +43,9 @@ static const db_rpc_entry_t s_rpc_table[] =
     { "doorbell.ptz.home",                    doorbell_rpc_ptz_home },
     { "doorbell.ptz.getFollow",               doorbell_rpc_ptz_get_follow },
     { "doorbell.ptz.setFollow",               doorbell_rpc_ptz_set_follow },
+    /* storage */
+    { "doorbell.storage.getInfo",             doorbell_rpc_storage_get_info },
+    { "doorbell.storage.format",              doorbell_rpc_storage_format },
     /* image */
     { "doorbell.image.getNightVision",        doorbell_rpc_image_get_night_vision },
     { "doorbell.image.setNightVision",        doorbell_rpc_image_set_night_vision },

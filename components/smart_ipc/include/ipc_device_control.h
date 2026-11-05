@@ -97,6 +97,10 @@ typedef struct {
     /* Whether a playback session is active (used by doorbell.preview.start for
      * live-stream mutual exclusion). */
     bool (*playback_active)(void);
+    /* SD 卡状态、容量和格式化进度查询。 */
+    void (*storage_get_info)(void *params, void *id);
+    /* SD 卡格式化：实现负责异步执行、命令应答和结果通知。 */
+    void (*storage_format)(void *params, void *id);
 } ipc_device_control_ops_t;
 
 bk_err_t ipc_device_control_register(const ipc_device_control_ops_t *ops);
