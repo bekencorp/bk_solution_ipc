@@ -15,8 +15,12 @@
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
 #define PT_MOTOR_TICK_MS       2
-#define PT_MOTOR_PAN_DIV       3
-#define PT_MOTOR_TILT_DIV      3
+/* div=1 -> 2ms/step (500 steps/s), aligned with the customer T9 project's
+ * measured ~2.3ms/step (435 steps/s). The previous div=3 (6ms/step) yielded
+ * only 38% of T9's travel per pulse, making follow sluggish.
+ * Self-check keeps div=2 (4ms/step) for fast homing. */
+#define PT_MOTOR_PAN_DIV       1
+#define PT_MOTOR_TILT_DIV      1
 #define PT_MOTOR_SELF_CHECK_DIV 2
 
 /* Same pin map as the Tuya PTZ reference:
@@ -39,12 +43,22 @@ typedef struct {
     volatile bool self_check_fast;
     volatile bool completion_armed;
     volatile uint32_t command_generation;
+    /* Timed pulse stop (T9-style follow pulse: start directional move,
+     * stop on deadline) */
+    volatile bool pulse_active;
+    volatile uint32_t pulse_deadline_ms;
+    int pan_start;
+    int tilt_start;
     int pan;
     int tilt;
     int pan_goal;
     int tilt_goal;
     uint8_t pan_step_idx;
     uint8_t tilt_step_idx;
+    /* GPIO write dedup: only write when value changes to avoid
+     * unnecessary transition glitches */
+    uint8_t last_pan_val;
+    uint8_t last_tilt_val;
 } pt_motor_ctx_t;
 
 static pt_motor_ctx_t s_motor;
@@ -75,8 +89,16 @@ static void pt_motor_gpio_write_nibble(const gpio_id_t pins[4], uint8_t value)
 
 static void pt_motor_output(uint8_t pan_val, uint8_t tilt_val)
 {
-    pt_motor_gpio_write_nibble(s_tilt_pins, tilt_val);
-    pt_motor_gpio_write_nibble(s_pan_pins, pan_val);
+    /* GPIO dedup: only write on change to avoid transition glitches
+     * (aligned with T9 bk_motor.c practice) */
+    if (pan_val != s_motor.last_pan_val) {
+        pt_motor_gpio_write_nibble(s_pan_pins, pan_val);
+        s_motor.last_pan_val = pan_val;
+    }
+    if (tilt_val != s_motor.last_tilt_val) {
+        pt_motor_gpio_write_nibble(s_tilt_pins, tilt_val);
+        s_motor.last_tilt_val = tilt_val;
+    }
 }
 
 static void pt_motor_shutdown_outputs(void)
@@ -109,8 +131,20 @@ static void pt_motor_worker(void *arg)
             PT_MOTOR_SELF_CHECK_DIV : PT_MOTOR_TILT_DIV;
         uint8_t pan_val = 0;
         uint8_t tilt_val = 0;
+        bool pulse_timeout = false;
 
-        if (s_motor.pan_running && s_motor.pan != s_motor.pan_goal) {
+        /* Timed pulse deadline check (T9-style follow pulse):
+         * stop on expiry instead of counting to a step target */
+        if (s_motor.pulse_active) {
+            uint32_t now = rtos_get_time();
+            if ((int32_t)(now - s_motor.pulse_deadline_ms) >= 0) {
+                s_motor.pulse_active = false;
+                pulse_timeout = true;
+            }
+        }
+
+        if (s_motor.pan_running && !pulse_timeout &&
+            (s_motor.pan != s_motor.pan_goal || s_motor.pulse_active)) {
             if (++pan_tick >= pan_div) {
                 pan_tick = 0;
                 if (s_motor.pan_dir) {
@@ -126,7 +160,8 @@ static void pt_motor_worker(void *arg)
             s_motor.pan_running = 0;
         }
 
-        if (s_motor.tilt_running && s_motor.tilt != s_motor.tilt_goal) {
+        if (s_motor.tilt_running && !pulse_timeout &&
+            (s_motor.tilt != s_motor.tilt_goal || s_motor.pulse_active)) {
             if (++tilt_tick >= tilt_div) {
                 tilt_tick = 0;
                 if (s_motor.tilt_dir) {
@@ -142,9 +177,15 @@ static void pt_motor_worker(void *arg)
             s_motor.tilt_running = 0;
         }
 
-        pt_motor_output(pan_val, tilt_val);
-        if (!s_motor.pan_running && !s_motor.tilt_running) {
+        /* Output the current phase value while running; power off coils
+         * when stopped (dedup already suppresses redundant writes) */
+        if (s_motor.pan_running || s_motor.tilt_running) {
+            pt_motor_output(pan_val, tilt_val);
+        } else {
             pt_motor_shutdown_outputs();
+        }
+
+        if (!s_motor.pan_running && !s_motor.tilt_running) {
             if (was_running && s_motor.completion_armed &&
                 generation == s_motor.command_generation &&
                 s_idle_callback != NULL) {
@@ -226,6 +267,7 @@ bk_err_t pt_motor_stop(void)
 
     s_motor.command_generation++;
     s_motor.completion_armed = false;
+    s_motor.pulse_active = false;
     s_motor.pan_running = 0;
     s_motor.tilt_running = 0;
     s_motor.pan_goal = s_motor.pan;
@@ -306,6 +348,112 @@ bk_err_t pt_motor_move(pt_motor_dir_t dir)
     return pt_motor_go_pos(pan, tilt);
 }
 
+/* T9-style timed follow pulse: start a directional move (goal set to the
+ * direction limit) and stop on a timer deadline. The motor runs at a
+ * constant rate for the whole pulse so step spacing stays uniform,
+ * avoiding the abrupt final stop of step-target driven moves.
+ * Position integration still happens in the worker, so pan/tilt reflect
+ * the actual travel after the pulse ends. */
+bk_err_t pt_motor_move_steps(pt_motor_dir_t dir, uint32_t steps)
+{
+    int pan_target;
+    int tilt_target;
+    uint32_t pulse_ms;
+
+    if (!s_motor.inited) {
+        return BK_ERR_STATE;
+    }
+    if (steps == 0u) {
+        return BK_ERR_PARAM;
+    }
+
+    /* Convert steps to pulse duration (2ms/step) and set the
+     * direction goal to the limit position */
+    pulse_ms = steps * PT_MOTOR_TICK_MS;
+
+    switch (dir) {
+    case PT_MOTOR_DIR_UP:
+        pan_target = s_motor.pan;
+        tilt_target = PT_MOTOR_MAX_TILT_STEP;
+        s_motor.tilt_dir = 1;
+        s_motor.tilt_running = 1;
+        s_motor.tilt_goal = tilt_target;
+        break;
+    case PT_MOTOR_DIR_RIGHT_UP:
+        pan_target = PT_MOTOR_MAX_PAN_STEP;
+        tilt_target = PT_MOTOR_MAX_TILT_STEP;
+        s_motor.pan_dir = 1;
+        s_motor.pan_running = 1;
+        s_motor.pan_goal = pan_target;
+        s_motor.tilt_dir = 1;
+        s_motor.tilt_running = 1;
+        s_motor.tilt_goal = tilt_target;
+        break;
+    case PT_MOTOR_DIR_RIGHT:
+        pan_target = PT_MOTOR_MAX_PAN_STEP;
+        tilt_target = s_motor.tilt;
+        s_motor.pan_dir = 1;
+        s_motor.pan_running = 1;
+        s_motor.pan_goal = pan_target;
+        break;
+    case PT_MOTOR_DIR_RIGHT_DOWN:
+        pan_target = PT_MOTOR_MAX_PAN_STEP;
+        tilt_target = 0;
+        s_motor.pan_dir = 1;
+        s_motor.pan_running = 1;
+        s_motor.pan_goal = pan_target;
+        s_motor.tilt_dir = 0;
+        s_motor.tilt_running = 1;
+        s_motor.tilt_goal = tilt_target;
+        break;
+    case PT_MOTOR_DIR_DOWN:
+        pan_target = s_motor.pan;
+        tilt_target = 0;
+        s_motor.tilt_dir = 0;
+        s_motor.tilt_running = 1;
+        s_motor.tilt_goal = tilt_target;
+        break;
+    case PT_MOTOR_DIR_LEFT_DOWN:
+        pan_target = 0;
+        tilt_target = 0;
+        s_motor.pan_dir = 0;
+        s_motor.pan_running = 1;
+        s_motor.pan_goal = pan_target;
+        s_motor.tilt_dir = 0;
+        s_motor.tilt_running = 1;
+        s_motor.tilt_goal = tilt_target;
+        break;
+    case PT_MOTOR_DIR_LEFT:
+        pan_target = 0;
+        tilt_target = s_motor.tilt;
+        s_motor.pan_dir = 0;
+        s_motor.pan_running = 1;
+        s_motor.pan_goal = pan_target;
+        break;
+    case PT_MOTOR_DIR_LEFT_UP:
+        pan_target = 0;
+        tilt_target = PT_MOTOR_MAX_TILT_STEP;
+        s_motor.pan_dir = 0;
+        s_motor.pan_running = 1;
+        s_motor.pan_goal = pan_target;
+        s_motor.tilt_dir = 1;
+        s_motor.tilt_running = 1;
+        s_motor.tilt_goal = tilt_target;
+        break;
+    default:
+        return BK_ERR_PARAM;
+    }
+
+    /* Start the timed pulse: the worker stops it on the deadline,
+     * independent of reaching the step goal */
+    s_motor.command_generation++;
+    s_motor.completion_armed = false;
+    s_motor.pulse_active = true;
+    s_motor.pulse_deadline_ms = rtos_get_time() + pulse_ms;
+
+    return BK_OK;
+}
+
 bk_err_t pt_motor_self_check(void)
 {
     if (!s_motor.inited) {
@@ -358,7 +506,7 @@ void pt_motor_set_self_check_fast(bool enabled)
 {
     s_motor.self_check_fast = enabled;
     LOGI("self-check speed -> %s\r\n",
-         enabled ? "fast (4ms/step)" : "normal (6ms/step)");
+         enabled ? "fast (4ms/step)" : "normal (2ms/step)");
 }
 
 void pt_motor_register_idle_callback(pt_motor_idle_cb_t callback,

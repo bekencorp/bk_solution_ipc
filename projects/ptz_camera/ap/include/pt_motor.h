@@ -38,6 +38,7 @@ typedef void (*pt_motor_idle_cb_t)(void *user_data);
 bk_err_t pt_motor_init(void);
 bk_err_t pt_motor_deinit(void);
 bk_err_t pt_motor_move(pt_motor_dir_t dir);
+bk_err_t pt_motor_move_steps(pt_motor_dir_t dir, uint32_t steps);
 bk_err_t pt_motor_go_pos(int pan, int tilt);
 bk_err_t pt_motor_self_check(void);
 bk_err_t pt_motor_stop(void);

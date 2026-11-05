@@ -15,6 +15,7 @@
 #include "app_camera.h"
 #include "device_cloud.h"
 #include "prompt_tone.h"
+#include "pt_motor.h"
 #include "pt_person_detect.h"
 #include "pt_person_follow.h"
 #include "pt_state_machine.h"
@@ -35,13 +36,43 @@
 #define PT_MONITOR_VIDEO_HEIGHT     (1080u)
 #define PT_MONITOR_FRAME_BYTES      (PT_MONITOR_FRAME_WIDTH * PT_MONITOR_FRAME_HEIGHT * 3u / 2u)
 #define PT_MONITOR_GRAY_BYTES       (PT_MONITOR_FRAME_WIDTH * PT_MONITOR_FRAME_HEIGHT)
-#define PT_MONITOR_DIFF_THRESHOLD   (64u)
-#define PT_MONITOR_COUNT_THRESHOLD  (128u)
-#define PT_MONITOR_MOTION_REARM_MS  (8000)
 #define PT_MONITOR_JPEG_QUALITY     (5u)
 #define PT_MONITOR_REBASE_READS     (10u)
 #define PT_MONITOR_COUNT_BYTES      \
     ((PT_MONITOR_FRAME_WIDTH / MOTION_DETECT_GROUP_PIXELS) * PT_MONITOR_FRAME_HEIGHT)
+
+/* ---- Mode A (motion follow, default): frame-diff scheduling and
+ * follow criteria. One motion_detect_compare_gray call feeds two
+ * consumers: the follow path every comparison (200ms) and the cloud
+ * alarm path sampled once per second. Thresholds use the customer
+ * project's middle profile (diff=40 / block_min=56). ---- */
+#define PT_MONITOR_COMPARE_TICKS    (2u)    /* compare period 2 x 100ms = 200ms */
+#define PT_MONITOR_CLOUD_SAMPLES    (5u)    /* cloud alarm sample = 5 compares = 1s */
+#define PT_MONITOR_DIFF_THRESHOLD   (40u)
+#define PT_MONITOR_COUNT_THRESHOLD  (128u)
+#define PT_MONITOR_TRACK_BLOCK_MIN  (56u)   /* follow criteria: max_block_count threshold */
+
+/* ---- Cloud alarm multi-layer debounce (state machine replacing
+ * the original 8s rearm latch) ---- */
+#define PT_MONITOR_MOTION_CONFIRM_SAMPLES       (2u)     /* 2s consecutive moving -> DETECTED */
+#define PT_MONITOR_MOTION_STOP_HOLD_SAMPLES     (5u)     /* 5s consecutive still -> CLEARED */
+#define PT_MONITOR_MOTION_EVENT_MIN_INTERVAL_MS (10000u) /* min interval between opposite events */
+
+/* ---- Self-interference gating ---- */
+#define PT_MONITOR_MOTOR_SETTLE_MS   (500u)  /* image settle tail after motor stops */
+
+/* Person box OSD overlay debug switch: drawing boxes consumes GPU/PSRAM
+ * bandwidth and lowers the streaming frame rate. Disabled by default;
+ * enable manually (set to 1 or override via -D on the build command
+ * line) only when tuning requires visual inspection of detections. */
+#ifndef PT_MONITOR_OSD_BOXES
+#define PT_MONITOR_OSD_BOXES 0
+#endif
+
+typedef enum {
+    PT_MOTION_STATE_IDLE = 0,
+    PT_MOTION_STATE_ACTIVE,
+} pt_motion_state_t;
 
 typedef struct {
     bool initialized;
@@ -53,11 +84,19 @@ typedef struct {
     uint8_t *previous_gray;
     uint8_t *motion_counts;
     bool previous_gray_valid;
-    bool motion_detected;
-    bool motion_event_reported;
     volatile bool image_change_active;
     volatile uint32_t rebase_reads_left;
-    uint32_t last_motion_ms;
+    /* Mode A scheduling counters */
+    uint32_t tick_count;
+    uint32_t cloud_sample_count;
+    /* Cloud alarm multi-layer debounce state machine */
+    pt_motion_state_t motion_state;
+    uint32_t motion_confirm_samples;
+    uint32_t motion_still_samples;
+    uint32_t motion_last_event_ms;
+    uint32_t motion_active_since_ms;
+    /* Self-interference gating: settle tail after motor stops */
+    uint32_t motor_settle_until_ms;
     bk_jpeg_encode_ctlr_handle_t jpeg_handle;
     volatile uint32_t jpeg_result;
     volatile uint32_t jpeg_size;
@@ -68,6 +107,8 @@ typedef struct {
 static pt_monitor_service_ctx_t s_monitor_service;
 static volatile bool s_person_runtime_enabled;
 static volatile bool s_alarm_sound_enabled;
+static volatile bool s_motion_reset_needed;
+static bool s_person_load_failed;
 
 static void *pt_monitor_service_jpeg_outbuf_malloc(uint32_t size, void *args)
 {
@@ -218,11 +259,12 @@ static void pt_monitor_service_release_buffers(void)
         s_monitor_service.motion_counts = NULL;
     }
     s_monitor_service.previous_gray_valid = false;
-    s_monitor_service.motion_detected = false;
-    s_monitor_service.motion_event_reported = false;
+    s_monitor_service.motion_state = PT_MOTION_STATE_IDLE;
+    s_monitor_service.motion_confirm_samples = 0;
+    s_monitor_service.motion_still_samples = 0;
+    s_monitor_service.cloud_sample_count = 0;
     s_monitor_service.image_change_active = false;
     s_monitor_service.rebase_reads_left = 0;
-    s_monitor_service.last_motion_ms = 0;
 }
 
 static bk_err_t pt_monitor_service_read_sp_frame(void)
@@ -390,25 +432,147 @@ static void pt_monitor_service_report_motion_state(bool moving)
     }
 }
 
-static void pt_monitor_service_disable_motion_alarm(void)
+/* Reset the cloud alarm state on mode switch/stop: if ACTIVE, emit one
+ * extra CLEARED (clears the light linkage) */
+static void pt_monitor_service_reset_motion_alarm(void)
 {
-    if (s_monitor_service.motion_event_reported) {
+    if (s_monitor_service.motion_state == PT_MOTION_STATE_ACTIVE) {
         pt_monitor_service_report_motion_state(false);
     }
+    s_monitor_service.motion_state = PT_MOTION_STATE_IDLE;
+    s_monitor_service.motion_confirm_samples = 0;
+    s_monitor_service.motion_still_samples = 0;
     s_monitor_service.previous_gray_valid = false;
-    s_monitor_service.motion_detected = false;
-    s_monitor_service.motion_event_reported = false;
-    s_monitor_service.last_motion_ms = 0;
     if (s_monitor_service.motion_counts != NULL) {
         os_memset(s_monitor_service.motion_counts, 0,
                   PT_MONITOR_COUNT_BYTES);
     }
 }
 
+/* Cloud alarm multi-layer debounce state machine (moving sampled once
+ * per second):
+ * IDLE  : CONFIRM_SAMPLES(2s) consecutive moving and >= 10s since the
+ *         last event -> DETECTED + JPEG
+ * ACTIVE: STOP_HOLD_SAMPLES(5s) consecutive still and >= 10s since
+ *         DETECTED -> CLEARED
+ * While gated (motor turning / day-night switch) no sampling happens
+ * and the counters stay frozen. */
+static void pt_monitor_service_motion_sample(
+    bool moving,
+    const motion_detect_result_t *result)
+{
+    uint32_t now_ms = rtos_get_time();
+
+    if (s_monitor_service.motion_state == PT_MOTION_STATE_IDLE) {
+        if (!moving) {
+            s_monitor_service.motion_confirm_samples = 0;
+            return;
+        }
+        s_monitor_service.motion_confirm_samples++;
+        if (s_monitor_service.motion_confirm_samples >=
+                PT_MONITOR_MOTION_CONFIRM_SAMPLES &&
+            (now_ms - s_monitor_service.motion_last_event_ms) >=
+                PT_MONITOR_MOTION_EVENT_MIN_INTERVAL_MS) {
+            s_monitor_service.motion_confirm_samples = 0;
+            s_monitor_service.motion_still_samples = 0;
+            s_monitor_service.motion_state = PT_MOTION_STATE_ACTIVE;
+            s_monitor_service.motion_active_since_ms = now_ms;
+            s_monitor_service.motion_last_event_ms = now_ms;
+            LOGI("motion DETECTED (confirmed) total=%u count=%u\r\n",
+                 result ? (unsigned int)result->total_count : 0u,
+                 result ? (unsigned int)result->max_block_count : 0u);
+            pt_monitor_service_report_motion_state(true);
+            (void)pt_monitor_service_post_motion_event(result);
+        }
+        return;
+    }
+
+    /* PT_MOTION_STATE_ACTIVE */
+    if (moving) {
+        s_monitor_service.motion_still_samples = 0;
+        return;
+    }
+    s_monitor_service.motion_still_samples++;
+    if (s_monitor_service.motion_still_samples >=
+            PT_MONITOR_MOTION_STOP_HOLD_SAMPLES &&
+        (now_ms - s_monitor_service.motion_active_since_ms) >=
+            PT_MONITOR_MOTION_EVENT_MIN_INTERVAL_MS) {
+        s_monitor_service.motion_still_samples = 0;
+        s_monitor_service.motion_state = PT_MOTION_STATE_IDLE;
+        s_monitor_service.motion_last_event_ms = now_ms;
+        LOGI("motion CLEARED (still hold expired)\r\n");
+        pt_monitor_service_report_motion_state(false);
+    }
+}
+
+/* Weighted centroid over the 3 row/column band counts, output in Q7
+ * coordinates (0..512, center 256) */
+static void pt_monitor_service_motion_centroid(
+    const motion_detect_result_t *result,
+    uint32_t *cx_q7,
+    uint32_t *cy_q7)
+{
+    static const uint32_t band_center[3] = {85u, 256u, 427u};
+    uint32_t row_sum;
+    uint32_t col_sum;
+
+    *cx_q7 = 256u;
+    *cy_q7 = 256u;
+    if (result == NULL) {
+        return;
+    }
+
+    row_sum = result->row_counts[0] + result->row_counts[1] +
+              result->row_counts[2];
+    col_sum = result->col_counts[0] + result->col_counts[1] +
+              result->col_counts[2];
+    if (row_sum == 0u || col_sum == 0u) {
+        return;
+    }
+
+    *cy_q7 = (result->row_counts[0] * band_center[0] +
+              result->row_counts[1] * band_center[1] +
+              result->row_counts[2] * band_center[2]) / row_sum;
+    *cx_q7 = (result->col_counts[0] * band_center[0] +
+              result->col_counts[1] * band_center[1] +
+              result->col_counts[2] * band_center[2]) / col_sum;
+}
+
+/* NPU model lazy load (mode B): executed in the monitor thread context
+ * to avoid thread-safety issues of calling the allocator from the IPC
+ * thread; on failure only warns once and never blocks the loop. */
+static bk_err_t pt_monitor_service_ensure_person_ready(void)
+{
+    bk_err_t ret;
+
+    if (s_person_load_failed) {
+        return BK_FAIL;
+    }
+    if (!pt_person_detect_is_inited()) {
+        ret = pt_person_detect_init();
+        if (ret != BK_OK) {
+            LOGE("person detect lazy init failed: %d\r\n", ret);
+            s_person_load_failed = true;
+            return ret;
+        }
+        LOGI("person detect model loaded (lazy)\r\n");
+    }
+    if (!pt_person_detect_is_enabled()) {
+        ret = pt_person_detect_set_enabled(true);
+        if (ret != BK_OK) {
+            LOGE("person detect enable failed: %d\r\n", ret);
+            return ret;
+        }
+    }
+    return BK_OK;
+}
+
 static void pt_monitor_service_run_person_detect(const uint8_t *gray)
 {
     pt_person_detect_result_t person_result = {0};
+#if PT_MONITOR_OSD_BOXES
     video_osd_box_t osd_boxes[PT_PERSON_DETECT_MAX_BOXES];
+#endif
     bk_err_t ret;
 
     if (!pt_person_detect_is_enabled() || gray == NULL) {
@@ -431,6 +595,7 @@ static void pt_monitor_service_run_person_detect(const uint8_t *gray)
          person_result.count > 0 ?
              (int)(person_result.boxes[0].score * 1000.0f) : 0);
 
+#if PT_MONITOR_OSD_BOXES
     for (uint32_t i = 0; i < person_result.count; i++) {
         osd_boxes[i].x = person_result.boxes[i].x;
         osd_boxes[i].y = person_result.boxes[i].y;
@@ -442,165 +607,195 @@ static void pt_monitor_service_run_person_detect(const uint8_t *gray)
     (void)video_osd_boxes_update(osd_boxes, person_result.count,
                                  person_result.width, person_result.height,
                                  PT_MONITOR_VIDEO_WIDTH, PT_MONITOR_VIDEO_HEIGHT);
+#endif
     pt_person_follow_update(&person_result);
+}
+
+/* Mode B (person follow): NPU inference + follow (~5Hz, current
+ * library behavior semantics kept) */
+static void pt_monitor_service_task_person(void)
+{
+    if (s_motion_reset_needed) {
+        pt_monitor_service_reset_motion_alarm();
+        s_motion_reset_needed = false;
+    }
+
+    if (pt_monitor_service_ensure_person_ready() != BK_OK) {
+        pt_person_follow_stop();
+        return;
+    }
+
+    if (pt_monitor_service_read_sp_frame() == BK_OK) {
+        pt_monitor_service_run_person_detect(s_monitor_service.frame);
+    } else {
+        pt_person_follow_stop();
+    }
+}
+
+/* Mode A (motion follow, default): frame-diff motion detection, one
+ * comparison shared by follow and cloud alarm */
+static void pt_monitor_service_task_motion(void)
+{
+    const uint8_t *current_y = s_monitor_service.frame;
+    motion_detect_config_t config = {
+        .width = PT_MONITOR_FRAME_WIDTH,
+        .height = PT_MONITOR_FRAME_HEIGHT,
+        .diff_threshold = PT_MONITOR_DIFF_THRESHOLD,
+        .count_threshold = PT_MONITOR_COUNT_THRESHOLD,
+    };
+    motion_detect_result_t result = {0};
+    pt_motor_pos_t motor_pos;
+    uint32_t now_ms;
+    bool motor_running;
+    int cmp_ret;
+
+    if (s_motion_reset_needed) {
+        pt_monitor_service_reset_motion_alarm();
+        s_motion_reset_needed = false;
+    }
+
+    /* Unload the NPU model after leaving mode B, freeing ~2.8MB PSRAM */
+    if (pt_person_detect_is_inited()) {
+        (void)pt_person_detect_set_enabled(false);
+        (void)pt_person_detect_deinit();
+        LOGI("person detect unloaded, motion-only mode\r\n");
+    }
+
+    s_monitor_service.tick_count++;
+    if ((s_monitor_service.tick_count % PT_MONITOR_COMPARE_TICKS) != 0u) {
+        return;
+    }
+
+    if (pt_monitor_service_read_sp_frame() != BK_OK) {
+        s_monitor_service.previous_gray_valid = false;
+        pt_person_follow_stop();
+        return;
+    }
+
+    /* Self-interference gating: day-night switch / motor running (manual
+       or follow pulse) / post-motor settle tail / follow pulse settle
+       tail. While gated the reference frame keeps refreshing (the first
+       compare after release is immediately valid), cloud alarm counters
+       stay frozen and the follow window is cleared. */
+    now_ms = rtos_get_time();
+    motor_running = (pt_motor_get_pos(&motor_pos) == BK_OK) &&
+                    (motor_pos.pan_running || motor_pos.tilt_running);
+    if (motor_running) {
+        s_monitor_service.motor_settle_until_ms =
+            now_ms + PT_MONITOR_MOTOR_SETTLE_MS;
+    }
+    if (s_monitor_service.image_change_active ||
+        s_monitor_service.rebase_reads_left > 0u ||
+        motor_running ||
+        (int32_t)(now_ms - s_monitor_service.motor_settle_until_ms) < 0 ||
+        pt_person_follow_in_settle()) {
+        if (s_monitor_service.rebase_reads_left > 0u) {
+            s_monitor_service.rebase_reads_left--;
+        }
+        if (s_monitor_service.image_change_active) {
+            s_monitor_service.previous_gray_valid = false;
+        } else {
+            os_memcpy(s_monitor_service.previous_gray,
+                      current_y,
+                      PT_MONITOR_GRAY_BYTES);
+            s_monitor_service.previous_gray_valid = true;
+        }
+        pt_person_follow_suspend();
+        return;
+    }
+
+    if (!s_monitor_service.previous_gray_valid) {
+        os_memcpy(s_monitor_service.previous_gray,
+                  current_y,
+                  PT_MONITOR_GRAY_BYTES);
+        s_monitor_service.previous_gray_valid = true;
+        return;
+    }
+
+    cmp_ret = motion_detect_compare_gray(&config,
+                                         current_y,
+                                         s_monitor_service.previous_gray,
+                                         s_monitor_service.motion_counts,
+                                         &result);
+    if (cmp_ret != MOTION_DETECT_OK) {
+        LOGE("motion detect failed: %d\r\n", cmp_ret);
+        return;
+    }
+
+    /* Refresh the reference frame unconditionally: detection compares
+       two frames 200ms apart */
+    os_memcpy(s_monitor_service.previous_gray,
+              current_y,
+              PT_MONITOR_GRAY_BYTES);
+
+    /* Follow path: every comparison (200ms). Instead of the whole-frame
+       moving flag it watches max_block_count so distant small targets
+       still trigger; the centroid comes from the 3 row/column bands */
+    if (result.max_block_count > PT_MONITOR_TRACK_BLOCK_MIN) {
+        uint32_t cx_q7;
+        uint32_t cy_q7;
+
+        pt_monitor_service_motion_centroid(&result, &cx_q7, &cy_q7);
+        pt_person_follow_update_motion(cx_q7, cy_q7, true);
+    } else {
+        pt_person_follow_update_motion(0u, 0u, false);
+    }
+
+    /* Cloud alarm path: sampled once per PT_MONITOR_CLOUD_SAMPLES
+       comparisons (1s) */
+    s_monitor_service.cloud_sample_count++;
+    if (s_monitor_service.cloud_sample_count >= PT_MONITOR_CLOUD_SAMPLES) {
+        s_monitor_service.cloud_sample_count = 0u;
+        pt_monitor_service_motion_sample(result.moving != 0u, &result);
+    }
 }
 
 static void pt_monitor_service_task(void *arg)
 {
-    bk_err_t ret;
-
     (void)arg;
 
     s_monitor_service.monitor_running = true;
-
-    if (!pt_person_detect_is_inited()) {
-        ret = pt_person_detect_init();
-        if (ret != BK_OK) {
-            LOGE("person detect init failed: %d\r\n", ret);
-            goto out;
-        }
-    }
-    ret = pt_person_detect_set_enabled(true);
-    if (ret != BK_OK) {
-        LOGE("person detect enable failed: %d\r\n", ret);
-        goto out;
-    }
 
     if (pt_monitor_service_prepare_buffers() != BK_OK) {
         LOGE("prepare monitor buffers failed\r\n");
         goto out;
     }
 
+    /* Warm-up: read several frames to stabilize the ISP; mode B warms
+       up inference in parallel, mode A builds the frame-diff reference */
     for (int i = 0; i < 10; i++) {
         if (pt_monitor_service_read_sp_frame() != BK_OK) {
             rtos_delay_milliseconds(PT_MONITOR_LOOP_INTERVAL_MS);
             continue;
         }
         if (s_person_runtime_enabled) {
-            pt_monitor_service_run_person_detect(s_monitor_service.frame);
+            if (pt_monitor_service_ensure_person_ready() == BK_OK) {
+                pt_monitor_service_run_person_detect(s_monitor_service.frame);
+            }
+        } else {
+            os_memcpy(s_monitor_service.previous_gray,
+                      s_monitor_service.frame,
+                      PT_MONITOR_GRAY_BYTES);
+            s_monitor_service.previous_gray_valid = true;
         }
     }
 
     while (!s_monitor_service.stop_request) {
-        const uint8_t *current_y = s_monitor_service.frame;
-        bk_err_t read_ret;
-        motion_detect_config_t config = {
-            .width = PT_MONITOR_FRAME_WIDTH,
-            .height = PT_MONITOR_FRAME_HEIGHT,
-            .diff_threshold = PT_MONITOR_DIFF_THRESHOLD,
-            .count_threshold = PT_MONITOR_COUNT_THRESHOLD,
-        };
-        motion_detect_result_t result = {0};
-
         pt_monitor_service_upload_pending();
-        read_ret = pt_monitor_service_read_sp_frame();
-
-        if (read_ret == BK_OK) {
-            if (s_person_runtime_enabled) {
-                pt_monitor_service_run_person_detect(current_y);
-            } else {
-                video_osd_boxes_clear();
-                pt_person_follow_stop();
-            }
-        } else {
-            pt_person_follow_stop();
-        }
 
         if (s_person_runtime_enabled) {
-            pt_monitor_service_disable_motion_alarm();
-            rtos_delay_milliseconds(PT_MONITOR_LOOP_INTERVAL_MS);
-            continue;
-        }
-
-        if (s_monitor_service.image_change_active) {
-            s_monitor_service.previous_gray_valid = false;
-            s_monitor_service.motion_detected = false;
-            os_memset(s_monitor_service.motion_counts, 0,
-                      PT_MONITOR_COUNT_BYTES);
-            rtos_delay_milliseconds(PT_MONITOR_LOOP_INTERVAL_MS);
-            continue;
-        }
-
-        if (s_monitor_service.rebase_reads_left > 0U) {
-            s_monitor_service.rebase_reads_left--;
-            s_monitor_service.motion_detected = false;
-            if (s_monitor_service.motion_event_reported) {
-                s_monitor_service.last_motion_ms = rtos_get_time();
-            }
-            os_memset(s_monitor_service.motion_counts, 0,
-                      PT_MONITOR_COUNT_BYTES);
-            if (read_ret == BK_OK) {
-                os_memcpy(s_monitor_service.previous_gray,
-                          current_y,
-                          PT_MONITOR_GRAY_BYTES);
-                s_monitor_service.previous_gray_valid = true;
-            } else {
-                s_monitor_service.previous_gray_valid = false;
-            }
-            rtos_delay_milliseconds(PT_MONITOR_LOOP_INTERVAL_MS);
-            continue;
-        }
-
-        if (read_ret != BK_OK) {
-            rtos_delay_milliseconds(PT_MONITOR_LOOP_INTERVAL_MS);
-            continue;
-        }
-
-        if (!s_monitor_service.previous_gray_valid) {
-            os_memcpy(s_monitor_service.previous_gray,
-                      current_y,
-                      PT_MONITOR_GRAY_BYTES);
-            s_monitor_service.previous_gray_valid = true;
-            s_monitor_service.motion_detected = false;
-            rtos_delay_milliseconds(PT_MONITOR_LOOP_INTERVAL_MS);
-            continue;
-        }
-
-        int ret = motion_detect_compare_gray(&config,
-                                             current_y,
-                                             s_monitor_service.previous_gray,
-                                             s_monitor_service.motion_counts,
-                                             &result);
-        if (ret != MOTION_DETECT_OK) {
-            LOGE("motion detect failed: %d\r\n", ret);
-            rtos_delay_milliseconds(PT_MONITOR_LOOP_INTERVAL_MS);
-            continue;
-        }
-
-        bool moving = result.moving != 0;
-        uint32_t now_ms = rtos_get_time();
-
-        if (moving) {
-            LOGI("motion detected total=%u count=%u\r\n",
-                 (unsigned int)result.total_count,
-                 (unsigned int)result.max_block_count);
-
-            if (!s_monitor_service.motion_event_reported) {
-                pt_monitor_service_report_motion_state(true);
-                s_monitor_service.motion_event_reported = true;
-                (void)pt_monitor_service_post_motion_event(&result);
-            }
-            s_monitor_service.last_motion_ms = now_ms;
+            pt_monitor_service_task_person();
         } else {
-            if (s_monitor_service.motion_event_reported &&
-                (now_ms - s_monitor_service.last_motion_ms) >=
-                    PT_MONITOR_MOTION_REARM_MS) {
-                s_monitor_service.motion_event_reported = false;
-                s_monitor_service.last_motion_ms = 0;
-                pt_monitor_service_report_motion_state(false);
-            }
+            pt_monitor_service_task_motion();
         }
-
-        os_memcpy(s_monitor_service.previous_gray,
-                  current_y,
-                  PT_MONITOR_GRAY_BYTES);
-        s_monitor_service.motion_detected = moving;
         rtos_delay_milliseconds(PT_MONITOR_LOOP_INTERVAL_MS);
     }
 
 out:
     pt_person_follow_stop();
+#if PT_MONITOR_OSD_BOXES
     video_osd_boxes_clear();
+#endif
     s_monitor_service.monitor_running = false;
     if (s_monitor_service.exit_sem != NULL) {
         (void)rtos_set_semaphore(&s_monitor_service.exit_sem);
@@ -632,10 +827,16 @@ static bk_err_t pt_monitor_service_start(void)
     }
 
     s_monitor_service.stop_request = false;
-    s_monitor_service.motion_event_reported = false;
+    s_monitor_service.motion_state = PT_MOTION_STATE_IDLE;
+    s_monitor_service.motion_confirm_samples = 0;
+    s_monitor_service.motion_still_samples = 0;
+    s_monitor_service.motion_last_event_ms = rtos_get_time();
+    s_monitor_service.motion_active_since_ms = 0;
+    s_monitor_service.cloud_sample_count = 0;
+    s_monitor_service.tick_count = 0;
+    s_monitor_service.motor_settle_until_ms = 0;
     s_monitor_service.image_change_active = false;
     s_monitor_service.rebase_reads_left = 0;
-    s_monitor_service.last_motion_ms = 0;
     if (s_monitor_service.exit_sem != NULL) {
         (void)rtos_deinit_semaphore(&s_monitor_service.exit_sem);
     }
@@ -772,13 +973,30 @@ bk_err_t pt_monitor_service_set_person_enabled(bool enabled)
     }
 
     s_person_runtime_enabled = enabled;
-    LOGI("person detection/follow -> %s\r\n",
-         enabled ? "enabled" : "disabled");
+    /* Mode switch: the cloud alarm state is reset by the monitor thread
+     * (an extra CLEARED is emitted if ACTIVE) */
+    s_motion_reset_needed = true;
+    /* Stop follow at the switch instant: the target source changes
+     * (frame-diff centroid <-> NPU box center) */
+    pt_person_follow_stop();
+
     if (enabled) {
-        pt_monitor_service_disable_motion_alarm();
+        s_person_load_failed = false;
+        LOGI("person mode -> enabled (NPU model lazy-load, "
+             "motion follow -> person follow)\r\n");
     } else {
-        pt_person_follow_stop();
+        LOGI("person mode -> disabled (NPU model lazy-unload, "
+             "motion follow active)\r\n");
+#if PT_MONITOR_OSD_BOXES
         video_osd_boxes_clear();
+#endif
+        /* Unload directly when the monitor task is not running;
+         * otherwise the monitor loop lazy-unloads it */
+        if (!pt_monitor_service_is_running() &&
+            pt_person_detect_is_inited()) {
+            (void)pt_person_detect_set_enabled(false);
+            (void)pt_person_detect_deinit();
+        }
     }
     return BK_OK;
 }

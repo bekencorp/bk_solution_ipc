@@ -15,7 +15,7 @@
 /*
  * Line-interrupt temporal 3DNR frame assembler for pt_camera_frame.
  *
- * See docs/行中断3DNR_200W_20fps_设计方案.md. The ISP MP channel runs in flexa
+ * See the line-interrupt 3DNR 200W 20fps design document. The ISP MP channel runs in flexa
  * (line) mode, so it writes into a small SRAM ring of buf_cnt 16-line segments
  * instead of whole PSRAM frames. Every 16-line interrupt takes the segment that
  * just completed and blends it against the retained history frame:
