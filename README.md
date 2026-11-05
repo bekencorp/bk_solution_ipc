@@ -30,6 +30,7 @@ This solution uses a **maintenance branch + release tag** model:
 
 For development and production, pick the highest `release/v4.0.1.x` tag. Use the `release/v4.0.1` branch only when you need the latest features or are contributing to development.
 
+<!-- readme-get-started:code -->
 ## Get the Code
 
 The BK7259 IPC solution and Armino SMP SDK are published on GitHub, Gitee, and GitLab. Choose a mirror based on your network and access.
@@ -68,8 +69,7 @@ git clone --branch release/v4.0.1.7 https://github.com/bekencorp/bk_avdk_smp.git
 git clone --branch release/v4.0.1.7 https://github.com/bekencorp/bk_solution_ipc.git
 ```
 
-See [Armino SMP Get Started](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/en/v4.0.1/get-started/index.html) for more details.
-
+<!-- readme-get-started:env -->
 ## Build Environment Setup
 
 Armino SMP supports local and Docker builds. Choose one of the following for your platform.
@@ -90,10 +90,11 @@ Download and install [Armino Bash](https://dl.bekencorp.com/tools/arminosdk/Wind
 
 ### Docker
 
-Docker image: [`bekencorp/armino-idk`](https://hub.docker.com/r/bekencorp/armino-idk/tags). Use tag `1.5` or newer. Supports Windows, Linux, and macOS.
+Docker image: [bekencorp/armino-idk](https://hub.docker.com/r/bekencorp/armino-idk/tags). Use tag `1.5` or newer. Supports Windows, Linux, and macOS.
 
-For detailed setup steps, see [Armino SMP Get Started: Environment Setup and Build](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/en/v4.0.1/get-started/index.html).
+For detailed setup steps, see [Environment Deployment and Compilation](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/en/v4.0.1/get-started/index.html#smp-get-started-env).
 
+<!-- readme-get-started:build -->
 ## Build a Project
 
 Using the `ipc` project (`projects/ipc`) as an example, point `SDK_DIR` at the Armino SMP SDK and build locally:
@@ -119,6 +120,7 @@ projects/ipc/build/bk7259/ipc/package/all-app.bin
 
 For other projects, replace the path and `PROJECT` value with the matching `projects/<name>`.
 
+<!-- readme-get-started:flash -->
 ## Flash Firmware
 
 You can flash firmware using either method below:
@@ -128,17 +130,19 @@ You can flash firmware using either method below:
 
 Select the `all-app.bin` built in the previous section.
 
-For detailed flashing steps, see [Armino SMP Get Started](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/en/v4.0.1/get-started/index.html).
+For the detailed flashing process, see [Burn Code](https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7259/en/v4.0.1/get-started/index.html#smp-get-started-flash).
 
 ## Reference Projects
-
-| Project | Main Features | Details |
-| --- | --- | --- |
-| [ipc](../projects/ipc/) | Headless IPC camera: SC3336 2304×1296 capture, H.264 streaming, BLE provisioning, two-way audio, low-power keepalive. | [Detailed description and usage guide](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/projects/ipc/index.html) |
-| [aov](../projects/aov/) | AOV low-power IPC: CP/AP state machine, motion detection and event wake (WIP). | [Detailed description and usage guide](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/projects/aov/index.html) |
-| [isp_h264_tuning](../projects/isp_h264_tuning/) | PC-side image tuning: Wi-Fi preview of ISP raw frames and H.264 encoded streams. | [Detailed description and usage guide](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/projects/isp_h264_tuning/index.html) |
-
-For project selection and differences, see the online [Example Projects](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/projects/index.html) page.
+The following reference projects are listed; click a name for details.<!-- readme-projects:begin -->
+- [aov](/projects/aov/)
+- [ipc](/projects/ipc/)
+- [isp_h264_tuning](/projects/isp_h264_tuning/)
+- [isp_h264_tuning_3dnr](/projects/isp_h264_tuning_3dnr/)
+- [pt_camera](/projects/pt_camera/)
+- [pt_camera_frame](/projects/pt_camera_frame/)
+- [ptz_camera_200W](/projects/ptz_camera_200W/)
+<!-- readme-projects:end -->
+For the applicable scenarios and differences of each project, see the [reference projects](https://docs.bekencorp.com/arminodoc/bk_ipc/bk7259/en/v4.0.1/projects/index.html) page in the online documentation.
 
 ## BEKEN Resources
 
