@@ -21,13 +21,13 @@ extern "C" {
 /**
  * @brief Project-local frame-mode codec + NDR bond bring-up.
  *
- * Called by doorbell_camera_turn_on() when 3DNR mode is enabled: creates a
- * frame-mode H264 encoder fed by the line-interrupt 3DNR assembler, which
- * takes over the ISP MP channel.
+ * Called by doorbell_camera_turn_on() and smart_ipc_h264_attach() when 3DNR
+ * mode is enabled: creates a frame-mode H264 encoder fed by the line-interrupt
+ * 3DNR assembler, which takes over the ISP MP channel.
  *
- * The name is fixed by components/smart_ipc/src/doorbell_devices.c, which
- * declares and calls it from its CONFIG_PTZ_CAMERA_3DNR_SUPPORT branch. Do not
- * rename it to match this project.
+ * The names are fixed by components/smart_ipc/src/doorbell_devices.c, which
+ * declares and calls them from its CONFIG_PTZ_CAMERA_3DNR_SUPPORT branches. Do
+ * not rename them to match this project.
  *
  * Call after the MP camera has been turned on in flexa (line) mode.
  *

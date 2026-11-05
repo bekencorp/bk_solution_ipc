@@ -22,11 +22,16 @@
  * encoder therefore runs in frame mode. Everything downstream of the encoder
  * (encoded-data manager, doorbell transfer, OSD) is identical for both modes.
  *
- * Mode selection is session-level: doorbell_camera_turn_on() reads
- * pt_3dnr_mode_enabled() once per camera turn-on and latches it, so the
- * pipeline built for a session is also the one torn down for it. The flag is
- * RAM-only (like every other APK setting in this project) and resets to
- * disabled (stock flexa path) on reboot.
+ * Mode selection is session-level: doorbell_camera_turn_on() and
+ * smart_ipc_h264_attach() read pt_3dnr_mode_enabled() once per camera
+ * session and latch it, so the pipeline built for a session is also the
+ * one torn down for it. In this project the live build path is
+ * smart_ipc_h264_attach() (state-machine start_monitoring);
+ * doorbell_video_transfer_turn_on() detects a pending selection change
+ * and rebuilds the pipeline before the first transfer reader opens, so
+ * toggling the flag then opening the preview applies the new mode. The
+ * flag is RAM-only (like every other APK setting in this project) and
+ * resets to disabled (stock flexa path) on reboot.
  *
  * Day/night and IR-cut control are not handled here: pt_light_service does
  * that.
