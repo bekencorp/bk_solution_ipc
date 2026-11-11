@@ -20,6 +20,7 @@
 #define AUDIO_FRAME_PUMP_FRAME_BYTES  (640U)
 #define AUDIO_FRAME_PUMP_FRAME_SAMPLES (AUDIO_FRAME_PUMP_FRAME_BYTES / 2U)
 #define AUDIO_FRAME_PUMP_STACK        (4096U)
+#define AUDIO_FRAME_PUMP_STOP_TIMEOUT_MS (2000U)
 
 #if CONFIG_DOORBELL_AUDIO_SHARED_CAPTURE
 
@@ -185,10 +186,51 @@ bk_err_t audio_frame_pump_start(void)
     LOGI("started\n");
     return BK_OK;
 }
+
+bk_err_t audio_frame_pump_stop(void)
+{
+    if (s_pump.thread == NULL)
+    {
+        return BK_OK;
+    }
+
+    s_pump.stop_requested = true;
+    if (rtos_get_semaphore(&s_pump.stopped_sem,
+                           AUDIO_FRAME_PUMP_STOP_TIMEOUT_MS) != BK_OK)
+    {
+        /* Keep the resources for a later retry instead of freeing them under
+         * the still running capture thread. */
+        LOGE("stop timeout\n");
+        return BK_ERR_TIMEOUT;
+    }
+
+    if (s_pump.record != NULL)
+    {
+        (void)audio_record_close(s_pump.record);
+        (void)audio_record_destroy(s_pump.record);
+        s_pump.record = NULL;
+    }
+    (void)audio_stream_hub_deinit();
+    if (s_pump.stopped_sem != NULL)
+    {
+        (void)rtos_deinit_semaphore(&s_pump.stopped_sem);
+        s_pump.stopped_sem = NULL;
+    }
+    s_pump.stop_requested = false;
+
+    LOGI("stopped\n");
+    return BK_OK;
+}
 #else
 bk_err_t audio_frame_pump_start(void)
 {
     /* Always-on capture is disabled for this project. */
     return BK_ERR_STATE;
+}
+
+bk_err_t audio_frame_pump_stop(void)
+{
+    /* Nothing to stop when always-on capture is disabled. */
+    return BK_OK;
 }
 #endif /* CONFIG_DOORBELL_AUDIO_SHARED_CAPTURE */

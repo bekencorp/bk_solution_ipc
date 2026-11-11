@@ -23,6 +23,7 @@
 #include "doorbell_comm.h"
 #endif
 #include "pt_motor.h"
+#include "pt_ptz_session.h"
 #include "pt_settings.h"
 #include "pt_state_machine.h"
 
@@ -225,18 +226,22 @@ static void pt_hardware_service_config_camera_sp_nv12(uint16_t width,
     config->isp.sp_format = BK_PIXEL_FORMAT_NV12;
 }
 
-/* Mirror/flip plus motor view semantics. A user flip inverts the mounting
- * baseline; QR provisioning always previews the baseline. */
+/* Image orientation plus motor view semantics. The user mode offsets the
+ * mounting baseline; QR provisioning always previews the baseline. */
 static void pt_hardware_service_view_flip_apply(bool use_user_cfg)
 {
-    bool flip = use_user_cfg && (pt_settings_get_u8(PT_SLOT_FLIP_ENABLE) != 0);
+    pt_view_mode_t mode = use_user_cfg
+        ? pt_view_mode_from_u8(pt_settings_get_u8(PT_SLOT_FLIP_ENABLE))
+        : PT_VIEW_MODE_OFF;
+    bool hmirror = (PT_HARDWARE_BASE_HMIRROR != 0) ^ (mode != PT_VIEW_MODE_OFF);
+    bool vflip = (PT_HARDWARE_BASE_VFLIP != 0) ^ (mode == PT_VIEW_MODE_FLIP_180);
     avdk_err_t ret;
 
-    ret = app_camera_set_mirror_flip(
-        (PT_HARDWARE_BASE_HMIRROR != 0) != flip,
-        (PT_HARDWARE_BASE_VFLIP != 0) != flip);
-    pt_motor_set_view_flip(flip);
-    LOGI("view flip=%u ret=%d\r\n", (unsigned int)flip, ret);
+    ret = app_camera_set_mirror_flip(hmirror, vflip);
+    pt_motor_set_view_mode(mode);
+    LOGI("view mode=%u hmirror=%u vflip=%u ret=%d\r\n",
+         (unsigned int)mode, (unsigned int)hmirror,
+         (unsigned int)vflip, ret);
 }
 
 void pt_hardware_service_view_flip_reload(void)
@@ -447,6 +452,11 @@ static bk_err_t pt_hardware_service_camera_turn_off(void)
 {
     int ret = BK_OK;
 
+#if defined(CONFIG_INTEGRATION_DOORBELL)
+    /* Capture must never outlive the sensor (privacy mode relies on this). */
+    (void)audio_frame_pump_stop();
+#endif
+
     if (app_isp_handle_get() != NULL) {
         ret = app_isp_camera_turn_off();
         if (ret != BK_OK) {
@@ -512,6 +522,10 @@ static bk_err_t pt_hardware_service_boot_init(const pt_command_t *cmd)
     }
 
     ret = pt_hardware_service_motor_self_check();
+
+    /* Start the PTZ arbitration layer only after the zero point has been
+     * rebuilt, so a persisted cruise can never fight the boot self-check. */
+    (void)pt_ptz_session_init();
 
 #if defined(CONFIG_INTEGRATION_DOORBELL)
     /*

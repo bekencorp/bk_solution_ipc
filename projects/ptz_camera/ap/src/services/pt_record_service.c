@@ -1,7 +1,9 @@
 #include "pt_record_service.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 
 #include <components/log.h>
 #include <driver/aon_rtc.h>
@@ -30,6 +32,8 @@
 /* Do not open a new segment when less than this value remains until midnight, avoiding extremely short segments that cross days. */
 #define PT_RECORD_MIN_SEG_MS           2000U
 #define PT_RECORD_DAY_MS               (86400ULL * 1000ULL)
+/* Upper bound of utc_start values accepted by one delete request. */
+#define PT_RECORD_DELETE_CLIPS_MAX     300U
 
 typedef struct {
     bool initialized;
@@ -42,6 +46,12 @@ typedef struct {
     bool recording;
     bool mode_changed;
     volatile bool segment_due;
+    /* Master record switch (PT_SLOT_RECORD_ENABLE), independent of mode. */
+    bool record_enable;
+    /* Clip delete: request is queued and run serially in reevaluate on pt_state. */
+    volatile bool delete_pending;
+    uint32_t delete_count;
+    uint32_t *delete_utc;       /* PSRAM copy of utc_start values, owned here */
     ipc_record_mode_t mode;
     ipc_record_mode_t active_mode;
     uint64_t motion_start_aon_ms;
@@ -102,6 +112,27 @@ static bool pt_record_rtc_is_valid(void)
     utc = (int64_t)tv.tv_sec -
           (int64_t)CONFIG_RTC_NTP_TIMEZONE * 3600LL;
     return utc >= PT_RECORD_MIN_VALID_UTC;
+}
+
+static uint32_t pt_record_utc_to_day(uint64_t utc)
+{
+    time_t sec = (time_t)utc;
+    struct tm tm = {0};
+
+    if (gmtime_r(&sec, &tm) == NULL) {
+        return 0U;
+    }
+    return (uint32_t)(tm.tm_year + 1900) * 10000U +
+           (uint32_t)(tm.tm_mon + 1) * 100U + (uint32_t)tm.tm_mday;
+}
+
+/* Ascending sort so that the clips of one day form a contiguous run. */
+static int pt_record_utc_cmp(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+
+    return (x < y) ? -1 : ((x > y) ? 1 : 0);
 }
 
 static void pt_record_rtc_timer_cb(void *larg, void *rarg)
@@ -552,6 +583,8 @@ bk_err_t pt_record_service_init(void)
     s_record.mode = pt_settings_get_u8(PT_SLOT_RECORD_MODE)
                         ? IPC_RECORD_MODE_CONTINUOUS
                         : IPC_RECORD_MODE_EVENT;
+    /* Enabled by default; the slot default is 1 in pt_settings. */
+    s_record.record_enable = pt_settings_get_u8(PT_SLOT_RECORD_ENABLE) != 0U;
     ret = rtos_init_mutex(&s_record.lock);
     if (ret != BK_OK) {
         return ret;
@@ -594,6 +627,10 @@ bk_err_t pt_record_service_deinit(void)
         (void)rtos_unlock_mutex(&s_record.lock);
     }
     (void)pt_sd_storage_service_deinit();
+    if (s_record.delete_utc != NULL) {
+        psram_free(s_record.delete_utc);
+        s_record.delete_utc = NULL;
+    }
     (void)rtos_deinit_mutex(&s_record.lock);
     os_memset(&s_record, 0, sizeof(s_record));
     return BK_OK;
@@ -655,10 +692,26 @@ void pt_record_service_request_reevaluate(void)
     pt_record_post_reevaluate();
 }
 
+/* Only place deciding recording: off when disabled. */
+static bool pt_record_should_record_locked(void)
+{
+    return s_record.working &&
+           !s_record.format_gate &&
+           s_record.source_ready &&
+           pt_sd_storage_is_ready() &&
+           s_record.time_ready_latched &&
+           s_record.record_enable &&
+           (s_record.mode == IPC_RECORD_MODE_CONTINUOUS ||
+            s_record.motion_active);
+}
+
 bk_err_t pt_record_service_reevaluate(void)
 {
     bool should_record;
     bool restart;
+    bool do_delete = false;
+    uint32_t delete_count = 0U;
+    uint32_t *delete_utc = NULL;
     bk_err_t ret = BK_OK;
 
     if (!s_record.initialized ||
@@ -673,14 +726,15 @@ bk_err_t pt_record_service_reevaluate(void)
             pt_record_start_rtc_timer_locked();
         }
     }
-    should_record =
-        s_record.working &&
-        !s_record.format_gate &&
-        s_record.source_ready &&
-        pt_sd_storage_is_ready() &&
-        s_record.time_ready_latched &&
-        (s_record.mode == IPC_RECORD_MODE_CONTINUOUS ||
-         s_record.motion_active);
+    if (s_record.delete_pending) {
+        s_record.delete_pending = false;
+        do_delete = true;
+        delete_count = s_record.delete_count;
+        delete_utc = s_record.delete_utc;
+        s_record.delete_utc = NULL;
+        s_record.delete_count = 0U;
+    }
+    should_record = pt_record_should_record_locked();
     restart = s_record.recording &&
               (s_record.segment_due || s_record.mode_changed);
     /* Time-sync fallback: split the segment immediately once the local day has advanced,
@@ -699,6 +753,34 @@ bk_err_t pt_record_service_reevaluate(void)
         ret = pt_record_stop_locked(pt_sd_storage_is_ready());
     }
     s_record.mode_changed = false;
+    if (do_delete) {
+        uint32_t deleted = 0U;
+        uint32_t i = 0U;
+
+        /* Clip delete only touches finalized files; recording keeps running.
+         * Release the lock so get/set is not blocked during the SD writes. */
+        (void)rtos_unlock_mutex(&s_record.lock);
+        qsort(delete_utc, delete_count, sizeof(uint32_t), pt_record_utc_cmp);
+        /* One SD pass per day: utc_start implies the day directory/index. */
+        while (i < delete_count) {
+            uint32_t day = pt_record_utc_to_day((uint64_t)delete_utc[i]);
+            uint32_t run = 1U;
+            uint32_t removed = 0U;
+
+            while (i + run < delete_count &&
+                   pt_record_utc_to_day((uint64_t)delete_utc[i + run]) == day) {
+                run++;
+            }
+            (void)pt_sd_storage_delete_clips(day, &delete_utc[i], run,
+                                             &removed);
+            deleted += removed;
+            i += run;
+        }
+        psram_free(delete_utc);
+        (void)rtos_lock_mutex(&s_record.lock);
+        LOGI("delete clips: req=%u done=%u\n", (unsigned int)delete_count,
+             (unsigned int)deleted);
+    }
     if (should_record && !s_record.recording) {
         ret = pt_record_start_locked();
     }
@@ -783,4 +865,115 @@ ipc_device_ctrl_status_t pt_record_service_set_mode(
                              (mode == IPC_RECORD_MODE_CONTINUOUS) ? 1 : 0);
     pt_record_post_reevaluate();
     return status;
+}
+
+ipc_device_ctrl_status_t pt_record_service_get_enable(bool *enabled)
+{
+    if (enabled == NULL || !s_record.initialized) {
+        return IPC_DEVICE_CTRL_NOT_READY;
+    }
+    if (rtos_lock_mutex(&s_record.lock) != BK_OK) {
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    *enabled = s_record.record_enable;
+    (void)rtos_unlock_mutex(&s_record.lock);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+ipc_device_ctrl_status_t pt_record_service_set_enable(bool enabled,
+                                                      bool *final_enabled)
+{
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_OK;
+
+    if (final_enabled == NULL || !s_record.initialized) {
+        return IPC_DEVICE_CTRL_NOT_READY;
+    }
+    if (rtos_lock_mutex(&s_record.lock) != BK_OK) {
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    if (s_record.record_enable == enabled) {
+        status = IPC_DEVICE_CTRL_ALREADY;
+    } else {
+        s_record.record_enable = enabled;
+    }
+    *final_enabled = s_record.record_enable;
+    (void)rtos_unlock_mutex(&s_record.lock);
+    (void)pt_settings_set_u8(PT_SLOT_RECORD_ENABLE, enabled ? 1U : 0U);
+    pt_record_post_reevaluate();
+    return status;
+}
+
+ipc_device_ctrl_status_t pt_record_service_delete_clips(const uint32_t *utc_list,
+                                                         uint32_t count,
+                                                         uint32_t *out_count)
+{
+    struct timeval tv = {0};
+    uint32_t today;
+    uint32_t *copy;
+    uint32_t i;
+
+    if (!s_record.initialized) {
+        return IPC_DEVICE_CTRL_NOT_READY;
+    }
+    if (utc_list == NULL || count == 0U ||
+        count > PT_RECORD_DELETE_CLIPS_MAX) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    if (bk_rtc_gettimeofday(&tv, NULL) != BK_OK ||
+        !pt_record_rtc_is_valid()) {
+        return IPC_DEVICE_CTRL_NOT_READY;
+    }
+    today = pt_record_utc_to_day((uint64_t)tv.tv_sec);
+    if (today == 0U) {
+        return IPC_DEVICE_CTRL_NOT_READY;
+    }
+    copy = (uint32_t *)psram_malloc((size_t)count * sizeof(uint32_t));
+    if (copy == NULL) {
+        return IPC_DEVICE_CTRL_ERROR;
+    }
+    os_memcpy(copy, utc_list, (size_t)count * sizeof(uint32_t));
+    qsort(copy, count, sizeof(uint32_t), pt_record_utc_cmp);
+
+    for (i = 0U; i < count; ) {
+        uint32_t day = pt_record_utc_to_day((uint64_t)copy[i]);
+        uint32_t run = 1U;
+
+        /* Reject future days only; today is allowed (finalized clips). */
+        if (day == 0U || day > today) {
+            psram_free(copy);
+            return IPC_DEVICE_CTRL_INVALID_PARAM;
+        }
+        while (i + run < count &&
+               pt_record_utc_to_day((uint64_t)copy[i + run]) == day) {
+            run++;
+        }
+        /* A clip held open by playback cannot be removed; the APP must stop
+         * playback first (pause keeps the file open). */
+        if (pt_sd_storage_clips_referenced(day, &copy[i], run)) {
+            psram_free(copy);
+            return IPC_DEVICE_CTRL_BUSY;
+        }
+        i += run;
+    }
+
+    if (rtos_lock_mutex(&s_record.lock) != BK_OK) {
+        psram_free(copy);
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    if (s_record.delete_pending || s_record.delete_utc != NULL) {
+        (void)rtos_unlock_mutex(&s_record.lock);
+        psram_free(copy);
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    s_record.delete_count = count;
+    s_record.delete_utc = copy;
+    s_record.delete_pending = true;
+    (void)rtos_unlock_mutex(&s_record.lock);
+
+    if (out_count != NULL) {
+        *out_count = count;
+    }
+    LOGI("delete clips requested: count=%u\n", (unsigned int)count);
+    pt_record_post_reevaluate();
+    return IPC_DEVICE_CTRL_OK;
 }

@@ -2,6 +2,7 @@
 
 #include <components/log.h>
 #include <components/system.h>
+#include <os/mem.h>
 #include <os/os.h>
 
 #include "doorbell_audio_device.h"
@@ -18,6 +19,8 @@
 #include "pt_motor.h"
 #include "pt_person_follow.h"
 #include "pt_playback_service.h"
+#include "pt_privacy_service.h"
+#include "pt_ptz_session.h"
 #include "pt_record_service.h"
 #include "pt_sd_storage_service.h"
 #include "pt_settings.h"
@@ -133,6 +136,7 @@ static void pt_device_control_duration_timer(void *larg, void *rarg)
         (void)pt_motor_stop();
         LOGI("manual PTZ stopped: duration expired\r\n");
         pt_device_control_start_resume_locked();
+        pt_ptz_session_manual_end();
     }
     (void)rtos_unlock_mutex(&s_control.lock);
 }
@@ -155,6 +159,7 @@ static void pt_device_control_motor_idle(void *user_data)
                                      "software limit reached");
         s_control.home_active = false;
         pt_device_control_start_resume_locked();
+        pt_ptz_session_manual_end();
     }
     (void)rtos_unlock_mutex(&s_control.lock);
 }
@@ -177,6 +182,16 @@ bk_err_t pt_device_control_set_alarm_sound_enabled(bool enabled)
 bk_err_t pt_device_control_get_alarm_sound_enabled(bool *enabled)
 {
     return pt_monitor_service_get_alarm_sound_enabled(enabled);
+}
+
+bk_err_t pt_device_control_set_motion_enabled(bool enabled)
+{
+    return pt_monitor_service_set_motion_enabled(enabled);
+}
+
+bk_err_t pt_device_control_get_motion_enabled(bool *enabled)
+{
+    return pt_monitor_service_get_motion_enabled(enabled);
 }
 
 static ipc_device_ctrl_status_t pt_device_control_get_smart(bool *enabled)
@@ -212,34 +227,43 @@ static ipc_device_ctrl_status_t pt_device_control_set_smart(
     return pt_device_control_status(ret);
 }
 
+/* The light service only lives while the pipeline runs; fall back to the
+ * persisted value so config reads stay valid in privacy mode. */
+static pt_night_vision_t pt_device_control_night_vision_current(void)
+{
+    pt_night_vision_t mode = PT_NIGHT_VISION_AUTO;
+
+    if (pt_light_service_get_night_vision(&mode) != BK_OK) {
+        mode = (pt_night_vision_t)pt_settings_get_u8(PT_SLOT_NIGHT_VISION);
+        if (mode > PT_NIGHT_VISION_OFF) {
+            mode = PT_NIGHT_VISION_AUTO;
+        }
+    }
+    return mode;
+}
+
 static ipc_device_ctrl_status_t pt_device_control_get_night_vision(
     ipc_night_vision_t *mode)
 {
-    pt_night_vision_t current = PT_NIGHT_VISION_AUTO;
-    bk_err_t ret;
-
     if (mode == NULL) {
         return IPC_DEVICE_CTRL_INVALID_PARAM;
     }
-    ret = pt_light_service_get_night_vision(&current);
-    if (ret == BK_OK) {
-        *mode = (ipc_night_vision_t)current;
-    }
-    LOGI("APP get night vision: ret=%d mode=%d\r\n", ret, (int)current);
-    return pt_device_control_status(ret);
+    *mode = (ipc_night_vision_t)pt_device_control_night_vision_current();
+    LOGI("APP get night vision: mode=%d\r\n", (int)*mode);
+    return IPC_DEVICE_CTRL_OK;
 }
 
 static ipc_device_ctrl_status_t pt_device_control_set_night_vision(
     ipc_night_vision_t mode, ipc_night_vision_t *final_mode)
 {
-    pt_night_vision_t current = PT_NIGHT_VISION_AUTO;
+    pt_night_vision_t current;
     bk_err_t ret;
 
     if (mode > IPC_NIGHT_VISION_OFF) {
         return IPC_DEVICE_CTRL_INVALID_PARAM;
     }
-    if (pt_light_service_get_night_vision(&current) == BK_OK &&
-        (ipc_night_vision_t)current == mode) {
+    current = pt_device_control_night_vision_current();
+    if ((ipc_night_vision_t)current == mode) {
         if (final_mode != NULL) {
             *final_mode = mode;
         }
@@ -248,11 +272,14 @@ static ipc_device_ctrl_status_t pt_device_control_set_night_vision(
     }
 
     ret = pt_light_service_set_night_vision((pt_night_vision_t)mode);
-    if (ret == BK_OK) {
-        ret = pt_light_service_get_night_vision(&current);
+    if (ret != BK_OK && !pt_hardware_service_camera_is_on()) {
+        /* Pipeline stopped (for example privacy): keep the preference and
+         * apply it on the next turn-on. A failure while running is real. */
+        ret = pt_settings_set_u8(PT_SLOT_NIGHT_VISION, (uint8_t)mode);
     }
     if (final_mode != NULL) {
-        *final_mode = (ipc_night_vision_t)current;
+        *final_mode = (ipc_night_vision_t)
+            pt_device_control_night_vision_current();
     }
     LOGI("APP set night vision: request=%d ret=%d final=%d\r\n",
          (int)mode, ret, (int)current);
@@ -298,42 +325,54 @@ static ipc_device_ctrl_status_t pt_device_control_set_osd(bool enabled,
     return pt_device_control_status(ret);
 }
 
-static ipc_device_ctrl_status_t pt_device_control_get_flip(bool *enabled)
+static ipc_device_ctrl_status_t pt_device_control_get_flip(ipc_image_flip_t *mode)
 {
-    if (enabled == NULL) {
+    if (mode == NULL) {
         return IPC_DEVICE_CTRL_INVALID_PARAM;
     }
-    *enabled = pt_settings_get_u8(PT_SLOT_FLIP_ENABLE) != 0;
-    LOGI("APP get flip: enabled=%u\r\n", (unsigned int)*enabled);
+    *mode = (ipc_image_flip_t)pt_view_mode_from_u8(
+        pt_settings_get_u8(PT_SLOT_FLIP_ENABLE));
+    LOGI("APP get flip: mode=%d\r\n", (int)*mode);
     return IPC_DEVICE_CTRL_OK;
 }
 
-static ipc_device_ctrl_status_t pt_device_control_set_flip(bool enabled,
-                                                           bool *final_enabled)
+static ipc_device_ctrl_status_t pt_device_control_set_flip(
+    ipc_image_flip_t mode, ipc_image_flip_t *final_mode)
 {
-    bool current = pt_settings_get_u8(PT_SLOT_FLIP_ENABLE) != 0;
+    ipc_image_flip_t current = (ipc_image_flip_t)pt_view_mode_from_u8(
+        pt_settings_get_u8(PT_SLOT_FLIP_ENABLE));
     bk_err_t ret;
 
-    if (current == enabled) {
-        if (final_enabled != NULL) {
-            *final_enabled = current;
+    if ((uint32_t)mode > (uint32_t)IPC_IMAGE_FLIP_MIRROR) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    if (current == mode) {
+        if (final_mode != NULL) {
+            *final_mode = current;
         }
-        LOGI("APP set flip: already %u\r\n", (unsigned int)current);
+        LOGI("APP set flip: already %d\r\n", (int)current);
         return IPC_DEVICE_CTRL_ALREADY;
     }
 
-    ret = pt_settings_set_u8(PT_SLOT_FLIP_ENABLE, enabled ? 1 : 0);
+    /* Remapping directions while a motor owner is moving would corrupt the
+     * in-flight step sequence. */
+    if (!pt_ptz_session_can_follow()) {
+        LOGW("APP set flip rejected: PTZ busy\r\n");
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+
+    ret = pt_settings_set_u8(PT_SLOT_FLIP_ENABLE, (uint8_t)mode);
     if (ret == BK_OK) {
         pt_hardware_service_view_flip_reload();
-        /* Directions were just inverted: drop the follow window and stop. */
+        /* Image orientation changed: drop the follow window and stop. */
         pt_person_follow_stop();
     }
-    if (final_enabled != NULL) {
-        *final_enabled = pt_settings_get_u8(PT_SLOT_FLIP_ENABLE) != 0;
+    if (final_mode != NULL) {
+        *final_mode = (ipc_image_flip_t)pt_view_mode_from_u8(
+            pt_settings_get_u8(PT_SLOT_FLIP_ENABLE));
     }
-    LOGI("APP set flip: request=%u ret=%d final=%u\r\n",
-         (unsigned int)enabled, ret,
-         final_enabled != NULL ? (unsigned int)*final_enabled : 0);
+    LOGI("APP set flip: request=%d ret=%d final=%d\r\n",
+         (int)mode, ret, final_mode != NULL ? (int)*final_mode : -1);
     return pt_device_control_status(ret);
 }
 
@@ -379,6 +418,43 @@ static ipc_device_ctrl_status_t pt_device_control_set_anti_flicker(
     return pt_device_control_status(ret);
 }
 
+static ipc_device_ctrl_status_t pt_device_control_get_privacy(bool *enabled)
+{
+    if (enabled == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    *enabled = pt_privacy_service_is_enabled();
+    LOGI("APP get privacy: enabled=%u\r\n", (unsigned int)*enabled);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_privacy(
+    bool enabled, bool *final_enabled)
+{
+    bk_err_t ret;
+
+    if (enabled && pt_playback_service_is_active()) {
+        /* Playback owns the video channel and is not available in privacy. */
+        pt_playback_service_stop();
+    }
+
+    ret = pt_privacy_service_set(enabled);
+    if (final_enabled != NULL) {
+        *final_enabled = pt_privacy_service_is_enabled();
+    }
+    LOGI("APP set privacy: request=%u ret=%d final=%u\r\n",
+         (unsigned int)enabled, ret,
+         final_enabled != NULL ? (unsigned int)*final_enabled : 0);
+    return pt_device_control_status(ret);
+}
+
+/* Privacy keeps the mechanism idle: motion commands are accepted but not
+ * executed, while PTZ stop always stays available. */
+static bool pt_device_control_motion_blocked(void)
+{
+    return pt_privacy_service_is_enabled();
+}
+
 static ipc_device_ctrl_status_t pt_device_control_get_alarm_sound(bool *enabled)
 {
     bk_err_t ret = pt_device_control_get_alarm_sound_enabled(enabled);
@@ -407,6 +483,41 @@ static ipc_device_ctrl_status_t pt_device_control_set_alarm_sound(
         ret = pt_device_control_get_alarm_sound_enabled(final_enabled);
     }
     LOGI("APP set alarm sound: request=%u ret=%d final=%u\r\n",
+         (unsigned int)enabled, ret,
+         final_enabled != NULL ? (unsigned int)*final_enabled : 0);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_get_motion(bool *enabled)
+{
+    bk_err_t ret = pt_device_control_get_motion_enabled(enabled);
+
+    LOGI("APP get motion detection: ret=%d enabled=%u\r\n",
+         ret, enabled != NULL ? (unsigned int)*enabled : 0);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_motion(
+    bool enabled, bool *final_enabled)
+{
+    bool current = false;
+    bk_err_t ret;
+
+    if (pt_device_control_get_motion_enabled(&current) == BK_OK &&
+        current == enabled) {
+        if (final_enabled != NULL) {
+            *final_enabled = current;
+        }
+        LOGI("APP set motion detection: already %u\r\n",
+             (unsigned int)current);
+        return IPC_DEVICE_CTRL_ALREADY;
+    }
+
+    ret = pt_device_control_set_motion_enabled(enabled);
+    if (ret == BK_OK && final_enabled != NULL) {
+        ret = pt_device_control_get_motion_enabled(final_enabled);
+    }
+    LOGI("APP set motion detection: request=%u ret=%d final=%u\r\n",
          (unsigned int)enabled, ret,
          final_enabled != NULL ? (unsigned int)*final_enabled : 0);
     return pt_device_control_status(ret);
@@ -441,9 +552,22 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
      * physical. */
     move_direction = pt_motor_view_dir(motor_direction);
 
+    if (pt_device_control_motion_blocked()) {
+        LOGI("APP PTZ MOVE ignored: privacy mode\r\n");
+        return IPC_DEVICE_CTRL_OK;
+    }
+
+    /* Manual PTZ is a session owner: anything else holding the mechanism is
+     * answered BUSY instead of being preempted. */
+    if (pt_ptz_session_manual_begin() != BK_OK) {
+        LOGW("APP PTZ MOVE rejected: busy\r\n");
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+
     ret = pt_motor_get_pos(&pos);
     if (ret != BK_OK) {
         LOGW("APP PTZ MOVE rejected: motor not ready ret=%d\r\n", ret);
+        pt_ptz_session_manual_end();
         return pt_device_control_status(ret);
     }
     at_limit = (move_direction == PT_MOTOR_DIR_UP &&
@@ -454,6 +578,7 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
                 pos.pan >= PT_MOTOR_MAX_PAN_STEP);
 
     if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
+        pt_ptz_session_manual_end();
         return IPC_DEVICE_CTRL_BUSY;
     }
     if (s_control.resume_timer_initialized &&
@@ -472,6 +597,7 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
              direction, speed);
         pt_device_control_start_resume_locked();
         (void)rtos_unlock_mutex(&s_control.lock);
+        pt_ptz_session_manual_end();
         return IPC_DEVICE_CTRL_ALREADY;
     }
 
@@ -498,11 +624,14 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
         (void)pt_motor_stop();
         pt_device_control_start_resume_locked();
         LOGE("APP PTZ MOVE failed: ret=%d\r\n", ret);
-    } else {
-        LOGI("APP PTZ MOVE: direction=%u requested_speed=%u "
-             "actual_speed=FIXED duration=%u\r\n",
-             direction, speed, duration_ms);
+        (void)rtos_unlock_mutex(&s_control.lock);
+        pt_ptz_session_manual_end();
+        return pt_device_control_status(ret);
     }
+
+    LOGI("APP PTZ MOVE: direction=%u requested_speed=%u "
+         "actual_speed=FIXED duration=%u\r\n",
+         direction, speed, duration_ms);
     (void)rtos_unlock_mutex(&s_control.lock);
     return pt_device_control_status(ret);
 }
@@ -510,13 +639,27 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
 static ipc_device_ctrl_status_t pt_device_control_ptz_home(void)
 {
     pt_motor_pos_t pos;
-    bk_err_t ret = pt_motor_get_pos(&pos);
+    bk_err_t ret;
 
+    if (pt_device_control_motion_blocked()) {
+        LOGI("APP PTZ HOME ignored: privacy mode\r\n");
+        return IPC_DEVICE_CTRL_OK;
+    }
+
+    /* Home is a manual move: same session owner and the same BUSY answer. */
+    if (pt_ptz_session_manual_begin() != BK_OK) {
+        LOGW("APP PTZ HOME rejected: busy\r\n");
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+
+    ret = pt_motor_get_pos(&pos);
     if (ret != BK_OK) {
         LOGW("APP PTZ HOME rejected: motor not ready ret=%d\r\n", ret);
+        pt_ptz_session_manual_end();
         return pt_device_control_status(ret);
     }
     if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
+        pt_ptz_session_manual_end();
         return IPC_DEVICE_CTRL_BUSY;
     }
 
@@ -539,6 +682,7 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_home(void)
         LOGI("APP PTZ HOME: already at home position\r\n");
         pt_device_control_start_resume_locked();
         (void)rtos_unlock_mutex(&s_control.lock);
+        pt_ptz_session_manual_end();
         return IPC_DEVICE_CTRL_ALREADY;
     }
 
@@ -557,6 +701,11 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_home(void)
              pos.tilt, PT_MOTOR_DEFAULT_TILT_STEP);
     }
     (void)rtos_unlock_mutex(&s_control.lock);
+
+    /* On success the session is released by the motor-idle callback. */
+    if (ret != BK_OK) {
+        pt_ptz_session_manual_end();
+    }
     return pt_device_control_status(ret);
 }
 
@@ -564,12 +713,19 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_stop(void)
 {
     bk_err_t ret;
 
+    /* Preset / cruise / calibration own the mechanism: a stop from the APP must
+     * not silently abort the running sequence. */
+    if (pt_ptz_session_is_busy()) {
+        LOGW("APP PTZ STOP rejected: busy\r\n");
+        return IPC_DEVICE_CTRL_BUSY;
+    }
     if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
         return IPC_DEVICE_CTRL_BUSY;
     }
     if (!s_control.manual_ptz_active) {
         LOGI("APP PTZ STOP: already stopped\r\n");
         (void)rtos_unlock_mutex(&s_control.lock);
+        pt_ptz_session_manual_end();
         return IPC_DEVICE_CTRL_ALREADY;
     }
 
@@ -583,6 +739,166 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_stop(void)
     LOGI("APP PTZ STOP: ret=%d\r\n", ret);
     pt_device_control_start_resume_locked();
     (void)rtos_unlock_mutex(&s_control.lock);
+    pt_ptz_session_manual_end();
+    return pt_device_control_status(ret);
+}
+
+/* ---- PTZ preset points ---- */
+
+static ipc_device_ctrl_status_t pt_device_control_ptz_get_presets(
+    ipc_ptz_preset_t *presets, uint8_t *count)
+{
+    pt_preset_t preset;
+    uint8_t capacity;
+    uint8_t i;
+
+    if (presets == NULL || count == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+
+    capacity = (*count > IPC_PTZ_PRESET_MAX) ? IPC_PTZ_PRESET_MAX : *count;
+    os_memset(presets, 0, sizeof(*presets) * capacity);
+    for (i = 0u; i < capacity; i++) {
+        if (pt_settings_get_preset(i, &preset) != BK_OK || preset.used == 0u) {
+            continue;
+        }
+        presets[i].used = 1u;
+        presets[i].pan = preset.pan;
+        presets[i].tilt = preset.tilt;
+    }
+    *count = capacity;
+    LOGI("APP get presets: slots=%u\r\n", capacity);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_ptz_set_preset(
+    uint8_t index, ipc_ptz_preset_t *saved)
+{
+    pt_preset_t preset;
+    bk_err_t ret;
+
+    if (saved == NULL || index >= IPC_PTZ_PRESET_MAX) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+
+    ret = pt_ptz_session_preset_save(index, &preset);
+    if (ret == BK_OK) {
+        saved->used = preset.used;
+        saved->pan = preset.pan;
+        saved->tilt = preset.tilt;
+    }
+    LOGI("APP set preset %u: ret=%d\r\n", index, ret);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_ptz_delete_preset(
+    uint8_t index)
+{
+    bk_err_t ret;
+
+    if (index >= IPC_PTZ_PRESET_MAX) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+
+    ret = pt_ptz_session_preset_delete(index);
+    LOGI("APP delete preset %u: ret=%d\r\n", index, ret);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_ptz_goto_preset(
+    uint8_t index)
+{
+    bk_err_t ret;
+
+    if (index >= IPC_PTZ_PRESET_MAX) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    if (pt_device_control_motion_blocked()) {
+        LOGI("APP goto preset %u ignored: privacy mode\r\n", index);
+        return IPC_DEVICE_CTRL_OK;
+    }
+
+    ret = pt_ptz_session_preset_goto(index);
+    LOGI("APP goto preset %u: ret=%d\r\n", index, ret);
+    return pt_device_control_status(ret);
+}
+
+/* ---- PTZ cruise ---- */
+
+static ipc_device_ctrl_status_t pt_device_control_ptz_get_cruise(
+    bool *enabled, uint8_t *mode,
+    uint16_t windows[IPC_PTZ_CRUISE_WINDOW_MAX][2])
+{
+    pt_cruise_t cruise;
+    uint8_t i;
+
+    if (enabled == NULL || mode == NULL || windows == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+
+    os_memset(windows, 0, sizeof(*windows) * IPC_PTZ_CRUISE_WINDOW_MAX);
+    pt_ptz_session_cruise_get(enabled, mode, &cruise);
+    for (i = 0u; i < IPC_PTZ_CRUISE_WINDOW_MAX && i < PT_CRUISE_WIN_NUM; i++) {
+        windows[i][0] = cruise.win[i][0];
+        windows[i][1] = cruise.win[i][1];
+    }
+    LOGI("APP get cruise: enabled=%u mode=%u\r\n",
+         *enabled ? 1u : 0u, *mode);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_ptz_set_cruise(
+    bool enabled, uint8_t mode,
+    const uint16_t windows[IPC_PTZ_CRUISE_WINDOW_MAX][2])
+{
+    pt_cruise_t cruise;
+    bk_err_t ret;
+    uint8_t i;
+
+    if (windows == NULL || mode > PT_PTZ_CRUISE_MODE_PRESET) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    if (enabled && pt_device_control_motion_blocked()) {
+        /* Accept the switch without starting the cruise; disabling still
+         * works so the stored schedule can be edited. */
+        LOGI("APP set cruise enabled ignored: privacy mode\r\n");
+        return IPC_DEVICE_CTRL_OK;
+    }
+
+    if (enabled) {
+        os_memset(&cruise, 0, sizeof(cruise));
+        for (i = 0u; i < PT_CRUISE_WIN_NUM && i < IPC_PTZ_CRUISE_WINDOW_MAX;
+             i++) {
+            cruise.win[i][0] = windows[i][0];
+            cruise.win[i][1] = windows[i][1];
+        }
+    } else {
+        /* Disabling only flips the switch: the stored mode and schedule are
+         * kept so a later enable does not need the APP to resend them. */
+        (void)pt_settings_get_cruise(&cruise);
+        mode = pt_settings_get_u8(PT_SLOT_CRUISE_MODE);
+        if (mode > PT_PTZ_CRUISE_MODE_PRESET) {
+            mode = PT_PTZ_CRUISE_MODE_PANORAMA;
+        }
+    }
+
+    ret = pt_ptz_session_cruise_configure(enabled, mode, &cruise);
+    LOGI("APP set cruise: enabled=%u mode=%u ret=%d\r\n",
+         enabled ? 1u : 0u, mode, ret);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_ptz_calibrate(void)
+{
+    bk_err_t ret;
+
+    if (pt_device_control_motion_blocked()) {
+        LOGI("APP calibrate ignored: privacy mode\r\n");
+        return IPC_DEVICE_CTRL_OK;
+    }
+
+    ret = pt_ptz_session_calibrate();
+    LOGI("APP calibrate: ret=%d\r\n", ret);
     return pt_device_control_status(ret);
 }
 
@@ -600,6 +916,16 @@ static ipc_device_ctrl_status_t pt_device_control_set_follow(bool enabled,
                                                              bool *final_enabled)
 {
     bool current = pt_person_follow_get_enabled();
+
+    if (enabled && pt_device_control_motion_blocked()) {
+        /* No frames while privacy is on: keep the switch off and report the
+         * current value. Disabling stays available. */
+        if (final_enabled != NULL) {
+            *final_enabled = current;
+        }
+        LOGI("APP set follow ignored: privacy mode\r\n");
+        return IPC_DEVICE_CTRL_OK;
+    }
 
     if (current == enabled) {
         if (final_enabled != NULL) {
@@ -641,6 +967,7 @@ static void pt_device_control_disconnected(void)
         (void)pt_motor_stop();
         LOGI("manual PTZ stopped: CMD disconnected\r\n");
         pt_device_control_start_resume_locked();
+        pt_ptz_session_manual_end();
     }
     (void)rtos_unlock_mutex(&s_control.lock);
 }
@@ -915,15 +1242,30 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .set_flip = pt_device_control_set_flip,
     .get_anti_flicker = pt_device_control_get_anti_flicker,
     .set_anti_flicker = pt_device_control_set_anti_flicker,
+    .get_privacy = pt_device_control_get_privacy,
+    .set_privacy = pt_device_control_set_privacy,
+    .privacy_enabled = pt_privacy_service_is_enabled,
     .ptz_move = pt_device_control_ptz_move,
     .ptz_stop = pt_device_control_ptz_stop,
     .ptz_home = pt_device_control_ptz_home,
+    .ptz_get_presets = pt_device_control_ptz_get_presets,
+    .ptz_set_preset = pt_device_control_ptz_set_preset,
+    .ptz_delete_preset = pt_device_control_ptz_delete_preset,
+    .ptz_goto_preset = pt_device_control_ptz_goto_preset,
+    .ptz_get_cruise = pt_device_control_ptz_get_cruise,
+    .ptz_set_cruise = pt_device_control_ptz_set_cruise,
+    .ptz_calibrate = pt_device_control_ptz_calibrate,
     .get_follow = pt_device_control_get_follow,
     .set_follow = pt_device_control_set_follow,
     .get_alarm_sound = pt_device_control_get_alarm_sound,
     .set_alarm_sound = pt_device_control_set_alarm_sound,
+    .get_motion_detection = pt_device_control_get_motion,
+    .set_motion_detection = pt_device_control_set_motion,
     .get_record_mode = pt_record_service_get_mode,
     .set_record_mode = pt_record_service_set_mode,
+    .get_record_enable = pt_record_service_get_enable,
+    .set_record_enable = pt_record_service_set_enable,
+    .delete_record_clips = pt_record_service_delete_clips,
     .cmd_disconnected = pt_device_control_disconnected,
     .playback_query_days = pt_playback_service_cmd_query_days,
     .playback_query_range = pt_playback_service_cmd_query_range,

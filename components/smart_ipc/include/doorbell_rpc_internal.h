@@ -20,6 +20,9 @@ typedef struct
 /* true while a playback session holds the VIDEO channel. */
 bool doorbell_rpc_playback_active(void);
 
+/* true while image privacy mode forbids live/recorded video. */
+bool doorbell_rpc_privacy_enabled(void);
+
 /* ---- domain handlers ---- */
 
 /* doorbell_rpc_core.c */
@@ -27,6 +30,9 @@ bk_err_t doorbell_rpc_service_set_type(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_misc_ping(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_record_get_mode(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_record_set_mode(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_record_get_enable(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_record_set_enable(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_storage_delete_clips(cJSON *params, cJSON *id);
 
 /* doorbell_rpc_preview.c */
 bk_err_t doorbell_rpc_preview_start(cJSON *params, cJSON *id);
@@ -49,6 +55,15 @@ bk_err_t doorbell_rpc_ptz_get_follow(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_ptz_set_follow(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_storage_get_info(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_storage_format(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_ptz_get_presets(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_ptz_set_preset(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_ptz_delete_preset(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_ptz_goto_preset(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_ptz_get_cruise(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_ptz_set_cruise(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_ptz_calibrate(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_motion_get_detection(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_motion_set_detection(cJSON *params, cJSON *id);
 
 /* doorbell_rpc_system.c */
 bk_err_t doorbell_rpc_device_reboot(cJSON *params, cJSON *id);
@@ -62,6 +77,8 @@ bk_err_t doorbell_rpc_image_get_flip(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_image_set_flip(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_image_get_anti_flicker(cJSON *params, cJSON *id);
 bk_err_t doorbell_rpc_image_set_anti_flicker(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_image_get_privacy(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_image_set_privacy(cJSON *params, cJSON *id);
 
 /* doorbell_rpc_playback.c */
 bk_err_t doorbell_rpc_playback_query_days(cJSON *params, cJSON *id);

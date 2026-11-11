@@ -25,6 +25,7 @@ This document covers only features that are currently integrated and observable 
 - **Automatic day/night switching**: switches between daytime color and nighttime IR modes according to ISP luminance;
 - **Smart illumination**: switches to white light when motion is detected at night and returns to IR mode after motion clears;
 - **Alarm sound**: can play an alarm tone after a motion snapshot is uploaded successfully;
+- **Image privacy mode**: `doorbell.image.setPrivacy` stops the siren, finalizes the current recording, stops the microphone pump, and powers off the camera; the control channel stays online so the client can disable privacy again;
 - **Configuration reset**: clears the saved device-cloud profile and reboots when the reset key is held for five seconds;
 - **Network connectivity**: supports Wi-Fi and Ethernet DHCP.
 
@@ -216,9 +217,13 @@ The project receives client commands through the `smart_ipc` device-control inte
 - Querying and enabling/disabling alarm sound;
 - Querying and enabling/disabling 3DNR (see Section 3.5);
 - Querying and enabling/disabling automatic motion tracking;
+- Querying and setting image privacy (`doorbell.image.getPrivacy` / `setPrivacy`);
+- Configuring image settings (OSD, night vision, flip, anti-flicker) while privacy is on; they are persisted and applied when the pipeline restarts;
 - Moving the PTZ up, down, left, or right;
 - Stopping the PTZ;
 - Returning the PTZ to the default center position.
+
+While privacy is on, live preview, two-way audio, playback commands (except `playback.stop` / `getStatus`), and clip deletion are rejected with `-32006`. Motion commands for the PTZ are accepted but not executed; `ptz.stop` always works. The privacy flag is persisted across reboots and cleared by unregistering or resetting the device.
 
 The motor speed is currently fixed by the firmware. The `speed` field in a client command is logged but does not change the actual stepping speed. Directional movement stops when it reaches a software limit or the requested duration expires.
 
@@ -330,6 +335,7 @@ Useful log tags include:
 - `pt_motor`: motor initialization and speed mode;
 - `pt_light`: luminance, day/night mode, IR-CUT, and illumination state;
 - `pt_ctrl`: client device-control commands;
+- `pt_privacy`: privacy mode transitions and persisted state;
 - `pt_dnr_line`: 3DNR line assembly, alpha evaluation, and frame publishing;
 - `ptz-frame`: 3DNR encoder bring-up and the session mode flag.
 

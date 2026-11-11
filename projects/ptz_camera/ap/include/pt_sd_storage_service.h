@@ -46,7 +46,7 @@ typedef struct {
 typedef void (*pt_sd_status_callback_t)(pt_sd_status_t status, void *user_data);
 typedef void (*pt_sd_format_progress_cb_t)(uint8_t progress, void *user_data);
 
-/* 回放查询返回的单段信息，duration 为内容时长（秒）。 */
+/* Finalized segment for playback queries; duration_s is content length. */
 typedef struct {
     uint32_t utc_start;
     uint32_t duration_s;
@@ -79,45 +79,55 @@ bk_err_t pt_sd_storage_finalize_record(const char *part_path,
 void pt_sd_storage_abort_record(const char *part_path);
 bk_err_t pt_sd_storage_ensure_record_space(void);
 
-/* ---- SD 卡回放：索引查询与文件引用锁 ---- */
+/*
+ * Delete finalized segments of one day (YYYYMMDD) by utc_start. Only entries of
+ * that day index are considered; unknown utc_start values are ignored, so the
+ * call is idempotent. Clips held by playback are skipped. The index is rewritten
+ * and the day disappears from query_days() once its last clip is gone. Recording
+ * is not affected; an open .part is never touched.
+ */
+bk_err_t pt_sd_storage_delete_clips(uint32_t day, const uint32_t *utc_list,
+                                    uint32_t count, uint32_t *out_deleted);
 
 /*
- * 收集有录像的日期（YYYYMMDD 整数），升序去重。最多写入 max_days 个，
- * *out_count 返回实际写入个数（≤ max_days）；缓冲区不足被截断时返回
- * BK_ERR_NO_MEM，调用方可扩容重试。
+ * Whether any of the requested clips is currently held open by playback.
+ * A held clip cannot be removed; the caller should reject the request with
+ * BUSY and let the APP stop playback first (pause keeps the file open).
+ */
+bool pt_sd_storage_clips_referenced(uint32_t day, const uint32_t *utc_list,
+                                    uint32_t count);
+
+/* ---- Playback: index queries and file references ---- */
+
+/*
+ * List days (YYYYMMDD) with recordings, ascending.
+ * Returns BK_ERR_NO_MEM when the result is truncated by max_days.
  */
 bk_err_t pt_sd_storage_query_days(uint32_t *days, size_t max_days,
                                   size_t *out_count);
 
 /*
- * 收集与 [begin_utc, end_utc] 有交集的已 finalize 录像段 utc_start，升序。
- * 索引按天分片，只读取窗口覆盖到的日期（通常 1 天，最多 2 天）。
- * 写入 utc_list 最多 max_count 个，*out_count 返回实际写入个数；缓冲区
- * 不足被截断时返回 BK_ERR_NO_MEM，调用方可扩容重试。
+ * Collect utc_start of finalized segments overlapping [begin_utc, end_utc],
+ * ascending. Reads only the day indexes covered by the window (1-2 days).
+ * Returns BK_ERR_NO_MEM when the result is truncated by max_count.
  */
 bk_err_t pt_sd_storage_query_utc_list(uint64_t begin_utc, uint64_t end_utc,
                                       uint32_t *utc_list, size_t max_count,
                                       size_t *out_count);
 
-/*
- * 同 pt_sd_storage_query_utc_list，但同时返回每段内容时长与录像模式。
- * 用于回放时间轴一次性拿到 utc_start/duration/mode 三元组。
- */
+/* Same as query_utc_list, plus duration and record mode per segment. */
 bk_err_t pt_sd_storage_query_seg_list(uint64_t begin_utc, uint64_t end_utc,
                                       pt_sd_seg_info_t *list, size_t max_count,
                                       size_t *out_count);
 
-/*
- * 按 utc_start 精确定位一个已 finalize 段，返回其完整路径与 mode。
- * 未找到返回 BK_ERR_NOT_FOUND。
- */
+/* Find a finalized segment by utc_start. Returns BK_ERR_NOT_FOUND if absent. */
 bk_err_t pt_sd_storage_find_segment(uint64_t utc_start,
                                     char *path, size_t path_size,
                                     pt_record_file_mode_t *mode);
 
 /*
- * 文件引用锁：回放打开某段期间持有，避免其被空间回收（GC）删除。
- * 同一时刻仅支持一个被引用文件（回放为单会话）。
+ * Playback file reference: keeps a segment from being deleted by GC while
+ * playback holds it. Only one reference at a time (single playback session).
  */
 void pt_sd_storage_acquire_file(const char *path);
 void pt_sd_storage_release_file(const char *path);

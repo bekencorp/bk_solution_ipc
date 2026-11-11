@@ -35,11 +35,11 @@
 #define PT_RTC_MIN_VALID_EPOCH           1704067200LL
 #define PT_RECORD_INDEX_NAME             "index.dat"
 #define PT_RECORD_INDEX_TMP_NAME         "index.tmp"
-/* 索引首行版本头。不匹配时视为损坏，只重建当天索引（旧数据不兼容）。 */
+/* Index version header; a mismatch means corrupted and that day is rebuilt. */
 #define PT_RECORD_INDEX_HEADER           "#ptrec1"
-/* 单天索引重建时最多纳入的文件数（超出截断，限制 PSRAM 占用）。 */
+/* Max files per day index rebuild (limits PSRAM usage). */
 #define PT_SD_DAY_FILE_MAX               1024U
-/* 空间回收时批量重写索引的受影响天数上限。 */
+/* Max affected days rewritten in one GC batch. */
 #define PT_SD_GC_DAY_MAX                 8U
 #define PT_RECORD_NAME_MAX               40U
 #define PT_RECORD_SEGMENT_RESERVE_BYTES  (170ULL * 1024ULL * 1024ULL)
@@ -68,7 +68,7 @@ typedef struct {
     pt_sd_format_request_t *format_request;
     /* 回放引用锁：被回放打开的文件路径（fs_lock 保护），GC 不删除它。 */
     char ref_path[PT_RECORD_MAX_PATH];
-    /* 已确认存在有效索引的日期（YYYYMMDD，0 表示未知）。 */
+    /* Day with a validated index (YYYYMMDD, 0 = unknown). */
     uint32_t index_valid_day;
 } pt_sd_storage_ctx_t;
 
@@ -94,10 +94,9 @@ static uint8_t pt_sd_present_cb(void)
 }
 
 /*
- * 录像文件名格式：<YYYYMMDDHHMMSS>_<cont|evt>_<NNNNN>.mp4（14 位到秒）。
- * 文件名时间 == utc_start（本地墙钟秒，与现有 gmtime_r 格式化语义一致）。
- * 仅接受本机命名规则的文件；解析失败返回 false（外部拷入文件直接跳过，
- * 不写 utc=0）。
+ * Record file name: <YYYYMMDDHHMMSS>_<cont|evt>_<NNNNN>.mp4 (second precision).
+ * The name time equals utc_start (wall clock, same as gmtime_r output).
+ * Only locally named files are accepted; parse failure returns false.
  */
 static bool pt_sd_parse_record_name(const char *name, uint64_t *utc_start,
                                     pt_record_file_mode_t *mode)
@@ -150,7 +149,7 @@ static bool pt_sd_parse_record_name(const char *name, uint64_t *utc_start,
     tm.tm_min = field[4];
     tm.tm_sec = field[5];
     tm.tm_isdst = 0;
-    /* 本工程未配置 TZ，mktime 与 gmtime_r 互为逆运算（均不加时区偏移）。 */
+    /* No TZ configured: mktime and gmtime_r are inverses (no offset). */
     sec = mktime(&tm);
     if (sec == (time_t)-1) {
         return false;
@@ -195,7 +194,7 @@ typedef struct {
     size_t pos;
 } pt_sd_line_reader_t;
 
-/* 逐行读取；文件末尾无 '\n' 的半行（可能被并发追加截断）直接丢弃。 */
+/* Read line by line; drop a trailing line without '\n' (partial append). */
 static bool pt_sd_line_next(pt_sd_line_reader_t *r, char *out, size_t out_size)
 {
     size_t o = 0U;
@@ -230,13 +229,14 @@ static bool pt_sd_line_next(pt_sd_line_reader_t *r, char *out, size_t out_size)
     }
 }
 
-/* ---------------- 按天索引 ---------------- */
+/* ---------------- Per-day index ---------------- */
 
 /*
- * 索引按天分片：<record>/<YYYYMMDD>/index.dat，首行为版本头，后续每行：
+ * Index is split per day: <record>/<YYYYMMDD>/index.dat. The first line is the
+ * version header, each following line is:
  *   utc_start,mode,duration_ms,event_group_id,file_size,basename
- * 只保存 basename，完整路径由日期目录拼出。查询某一窗口时只读取覆盖到的
- * 日期（通常 1 天，最多 2 天），不再全卡遍历。
+ * Only basenames are stored; full paths are built from the day directory.
+ * A query reads only the covered day indexes (1-2 days), never the whole card.
  */
 typedef struct {
     uint64_t utc_start;
@@ -301,7 +301,7 @@ static bool pt_sd_day_file_path(uint32_t day, const char *file,
     return len > 0 && (size_t)len < size;
 }
 
-/* 仅校验版本头，用于快速判断某天索引是否可用。 */
+/* Validate the version header only, for a quick per-day check. */
 static bool pt_sd_index_header_ok(uint32_t day)
 {
     pt_sd_line_reader_t r = {0};
@@ -325,8 +325,8 @@ static bool pt_sd_index_header_ok(uint32_t day)
 }
 
 /*
- * 遍历某天索引（调用者须持有 fs_lock）。返回 false 表示索引缺失或版本头
- * 不匹配，调用方应按损坏处理并重建该天。
+ * Walk one day index (caller holds fs_lock). Returns false if the index is
+ * missing or the header mismatches; the caller should rebuild that day.
  */
 static bool pt_sd_index_read_day(uint32_t day, pt_sd_index_entry_cb_t cb,
                                  void *user_data)
@@ -425,8 +425,8 @@ typedef struct {
     uint64_t end_ms;
 } pt_sd_seg_ctx_t;
 
-/* 重叠判定：段 [utc, utc+duration) 与窗口 [begin, end] 有交集即命中；
- * duration 为 0（未知）时按一个点处理。 */
+/* Overlap test: [utc, utc+duration) intersects [begin, end]. A zero duration
+ * (unknown) is treated as a single point. */
 static bool pt_sd_collect_utc_cb(const pt_sd_index_entry_t *entry,
                                  void *user_data)
 {
@@ -588,8 +588,8 @@ static bk_err_t pt_sd_write_all(int fd, const void *data, size_t size)
 }
 
 /*
- * 文件/索引操作的专用锁：串行化录像线程与存储任务对同一批文件的
- * 操作（索引更新、目录扫描、GC、mount/unmount），避免交叉破坏。
+ * Lock for file/index operations: serializes the record thread and the storage
+ * task (index updates, dir scans, GC, mount/unmount).
  */
 static void pt_sd_fs_lock(void)
 {
@@ -602,8 +602,8 @@ static void pt_sd_fs_unlock(void)
 }
 
 /*
- * 追加一条索引记录。索引文件缺失时先补写版本头，避免产生无头文件。
- * 调用者需持有 fs_lock。
+ * Append one index entry. Write the header first if the index file is missing.
+ * Caller must hold fs_lock.
  */
 static bk_err_t pt_sd_index_append(uint32_t day,
                                    const pt_sd_index_entry_t *entry)
@@ -647,7 +647,7 @@ static bk_err_t pt_sd_index_append(uint32_t day,
     return BK_OK;
 }
 
-/* 只清理某天目录下的 .part/.tmp，不做全卡递归。 */
+/* Remove only .part/.tmp under one day directory, no full scan. */
 static void pt_sd_cleanup_day_parts(uint32_t day)
 {
     char dir_path[PT_RECORD_MAX_PATH];
@@ -705,7 +705,7 @@ static int pt_sd_day_file_cmp(const void *a, const void *b)
     return strcmp(x->name, y->name);
 }
 
-/* 合并旧索引：仅保留文件仍存在的条目，并沿用其时长等元数据。 */
+/* Merge the old index: keep entries whose file still exists, with metadata. */
 static bool pt_sd_rebuild_merge_cb(const pt_sd_index_entry_t *entry,
                                    void *user_data)
 {
@@ -722,7 +722,7 @@ static bool pt_sd_rebuild_merge_cb(const pt_sd_index_entry_t *entry,
             continue;
         }
         if (file->kept) {
-            return true;            /* 重复条目直接丢弃 */
+            return true;            /* Drop duplicate entries. */
         }
         file->kept = true;
         out = *entry;
@@ -735,13 +735,13 @@ static bool pt_sd_rebuild_merge_cb(const pt_sd_index_entry_t *entry,
         ctx->written++;
         return true;
     }
-    return true;                    /* 文件已被删除：丢弃该条目 */
+    return true;                    /* File gone: drop this entry. */
 }
 
 /*
- * 重建某天索引：保留旧条目中仍存在文件的元数据，补齐目录里缺失的条目
- * （时长未知记 0）。调用者需持有 fs_lock。
- * skip_name 指定的文件不写入，由调用方（finalize）随后追加权威条目。
+ * Rebuild one day index: keep metadata of surviving entries and add files not
+ * yet indexed (unknown duration recorded as 0). Caller must hold fs_lock.
+ * skip_name is excluded; the caller (finalize) appends it afterwards.
  */
 static bk_err_t pt_sd_rebuild_day(uint32_t day, const char *skip_name)
 {
@@ -841,7 +841,7 @@ static bk_err_t pt_sd_rebuild_day(uint32_t day, const char *skip_name)
     (void)fsync(fd);
     close(fd);
     fd = -1;
-    /* 本平台 FatFS 的 rename 不支持覆盖，先删旧索引再改名。 */
+    /* FatFS rename cannot overwrite here: remove the old index first. */
     (void)unlink(index_path);
     if (ctx.written == 0U) {
         (void)unlink(tmp_path);
@@ -852,7 +852,7 @@ static bk_err_t pt_sd_rebuild_day(uint32_t day, const char *skip_name)
         return BK_FAIL;
     }
     if (s_storage.index_valid_day == day) {
-        s_storage.index_valid_day = 0U;     /* 下次 finalize 重新校验 */
+        s_storage.index_valid_day = 0U;     /* Revalidate on next finalize. */
     }
     LOGI("rebuild day %u: %u entries\n", (unsigned int)day,
          (unsigned int)ctx.written);
@@ -870,8 +870,8 @@ fail:
 }
 
 /*
- * 确保某天索引可用：缺失或版本头不匹配时只重建该天。
- * skip_name 语义见 pt_sd_rebuild_day。
+ * Ensure one day index is usable: rebuild that day only if missing or the
+ * header mismatches. See pt_sd_rebuild_day for skip_name.
  */
 static bool pt_sd_index_ensure_day(uint32_t day, const char *skip_name)
 {
@@ -925,7 +925,7 @@ static bool pt_sd_find_oldest_mp4(char *oldest, size_t oldest_size,
                     (int)sizeof(file_path)) {
                 continue;
             }
-            /* 正在被回放引用的文件不参与回收（文件引用锁）。 */
+            /* Skip files referenced by playback (file reference lock). */
             if (s_storage.ref_path[0] != '\0' &&
                 strcmp(file_path, s_storage.ref_path) == 0) {
                 continue;
@@ -944,7 +944,7 @@ static bool pt_sd_find_oldest_mp4(char *oldest, size_t oldest_size,
     return found;
 }
 
-/* 单日事件录像段数上限，超出后删除最旧的事件段；连续录像不参与计数。 */
+/* Max event segments per day; oldest are pruned first. Continuous mode is not counted. */
 #define PT_SD_EVENT_MAX_PER_DAY   500U
 
 typedef struct {
@@ -995,8 +995,8 @@ static int pt_sd_prune_cmp(const void *a, const void *b)
            ((x->utc_start > y->utc_start) ? 1 : 0);
 }
 
-/* 当天事件段超过上限时删除最旧的若干段，并重写当天索引。
- * 调用方必须已持有 fs 锁。 */
+/* Prune the oldest event segments when a day exceeds the limit, then rewrite
+ * that day index. Caller must hold fs_lock. */
 static void pt_sd_prune_events_locked(uint32_t day)
 {
     pt_sd_prune_ctx_t ctx = {0};
@@ -1038,7 +1038,7 @@ static void pt_sd_prune_events_locked(uint32_t day)
     (void)pt_sd_rebuild_day(day, NULL);
 }
 
-/* 把受影响的日期批量重写索引，避免每删一个文件就全量重建。 */
+/* Rewrite indexes of affected days in one batch instead of per file. */
 static void pt_sd_gc_flush_days(uint32_t *days, size_t *count)
 {
     size_t i;
@@ -1162,7 +1162,7 @@ bk_err_t pt_sd_storage_make_record_path(pt_record_file_mode_t mode,
     if (bk_rtc_gettimeofday(&tv, NULL) != BK_OK) {
         return BK_ERR_STATE;
     }
-    /* RTC 存的是本地墙钟，gmtime_r 直接格式化即为本地时间 */
+    /* RTC holds wall clock; gmtime_r formats it directly. */
     if ((int64_t)tv.tv_sec < PT_RTC_MIN_VALID_EPOCH ||
         gmtime_r(&tv.tv_sec, &local_tm) == NULL) {
         return BK_ERR_STATE;
@@ -1192,7 +1192,7 @@ bk_err_t pt_sd_storage_make_record_path(pt_record_file_mode_t mode,
     if (len <= 0 || (size_t)len >= part_path_size) {
         return BK_ERR_NO_MEM;
     }
-    *utc_start = (uint64_t)tv.tv_sec;   /* 本地墙钟秒，与文件名一致 */
+    *utc_start = (uint64_t)tv.tv_sec;   /* Wall clock seconds, matching file name. */
     return BK_OK;
 }
 
@@ -1230,7 +1230,7 @@ bk_err_t pt_sd_storage_finalize_record(const char *part_path,
         pt_sd_fs_unlock();
         return BK_FAIL;
     }
-    /* 当天索引缺失/损坏时先重建（排除本文件，随后追加权威条目）。 */
+    /* Rebuild the day index if missing/corrupted (exclude this file). */
     if (s_storage.index_valid_day != day) {
         if (!pt_sd_index_ensure_day(day, name)) {
             LOGE("finalize: ensure index failed day=%u\n", (unsigned int)day);
@@ -1255,7 +1255,7 @@ bk_err_t pt_sd_storage_finalize_record(const char *part_path,
              (int)ret, final_path);
         s_storage.index_valid_day = 0U;
     } else if (mode == PT_RECORD_FILE_EVENT) {
-        /* 单日事件段超过上限后淘汰最旧，避免事件密集时无限膨胀。 */
+        /* Prune oldest event segments when the daily limit is exceeded. */
         pt_sd_prune_events_locked(day);
     }
     pt_sd_fs_unlock();
@@ -1271,9 +1271,211 @@ void pt_sd_storage_abort_record(const char *part_path)
     }
 }
 
+/* Playback holds one path at a time; compare it against a resolved clip path. */
+static bool pt_sd_path_is_referenced_locked(const char *path)
+{
+    return s_storage.ref_path[0] != '\0' &&
+           strcmp(s_storage.ref_path, path) == 0;
+}
+
+typedef struct {
+    uint32_t day;
+    const uint32_t *utc;
+    uint32_t count;
+    bool found;
+} pt_sd_ref_ctx_t;
+
+/* Stop at the first requested clip that playback currently holds open. */
+static bool pt_sd_ref_clip_cb(const pt_sd_index_entry_t *entry, void *user_data)
+{
+    pt_sd_ref_ctx_t *ctx = (pt_sd_ref_ctx_t *)user_data;
+    char path[PT_RECORD_MAX_PATH];
+    uint32_t i;
+
+    for (i = 0U; i < ctx->count; i++) {
+        if (ctx->utc[i] != (uint32_t)entry->utc_start) {
+            continue;
+        }
+        if (pt_sd_day_file_path(ctx->day, entry->name, path, sizeof(path)) &&
+            pt_sd_path_is_referenced_locked(path)) {
+            ctx->found = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pt_sd_storage_clips_referenced(uint32_t day, const uint32_t *utc_list,
+                                    uint32_t count)
+{
+    pt_sd_ref_ctx_t ctx = {0};
+
+    if (utc_list == NULL || count == 0U || !pt_sd_storage_is_ready()) {
+        return false;
+    }
+    ctx.day = day;
+    ctx.utc = utc_list;
+    ctx.count = count;
+    pt_sd_fs_lock();
+    (void)pt_sd_index_read_day(day, pt_sd_ref_clip_cb, &ctx);
+    pt_sd_fs_unlock();
+    return ctx.found;
+}
+
+typedef struct {
+    uint32_t day;
+    const uint32_t *utc;
+    uint32_t count;
+    uint32_t deleted;
+    uint32_t kept;
+    int fd;
+    bool write_error;
+} pt_sd_delete_ctx_t;
+
 /*
- * 挂载成功后只做两件事：清理今天/昨天的残留 .part/.tmp，确保当天索引存在。
- * 不做全卡遍历；旧版本数据不兼容、不迁移，由空间回收自然淘汰。
+ * Copy one index entry unless it is a delete target that was removed. Targets
+ * are unlinked while the replacement index is written; a clip held by playback
+ * or a failed unlink keeps its entry, so the old index remains authoritative.
+ */
+static bool pt_sd_delete_clip_cb(const pt_sd_index_entry_t *entry,
+                                 void *user_data)
+{
+    pt_sd_delete_ctx_t *ctx = (pt_sd_delete_ctx_t *)user_data;
+    char path[PT_RECORD_MAX_PATH];
+    char line[320];
+    size_t len;
+    bool drop = false;
+    uint32_t i;
+
+    for (i = 0U; i < ctx->count; i++) {
+        if (ctx->utc[i] == (uint32_t)entry->utc_start) {
+            drop = true;
+            break;
+        }
+    }
+    if (drop) {
+        if (!pt_sd_day_file_path(ctx->day, entry->name, path, sizeof(path)) ||
+            pt_sd_path_is_referenced_locked(path) ||
+            unlink(path) != BK_OK) {
+            drop = false;
+        } else {
+            ctx->deleted++;
+        }
+    }
+    if (drop) {
+        return true;
+    }
+    len = pt_sd_entry_format(line, sizeof(line), entry);
+    if (len == 0U || pt_sd_write_all(ctx->fd, line, len) != BK_OK) {
+        ctx->write_error = true;
+        return false;
+    }
+    ctx->kept++;
+    return true;
+}
+
+/*
+ * Delete finalized clips of one day by utc_start.
+ * The index is rewritten into index.tmp while target files are unlinked, then
+ * the index is replaced. A clip held by playback or a failed unlink keeps its
+ * entry, so the rewritten index stays consistent with the files on disk. Once
+ * the last clip of the day is gone the index (and the empty day directory) is
+ * removed, so query_days() stops reporting that day.
+ */
+bk_err_t pt_sd_storage_delete_clips(uint32_t day, const uint32_t *utc_list,
+                                    uint32_t count, uint32_t *out_deleted)
+{
+    char day_dir[PT_RECORD_MAX_PATH];
+    char tmp_path[PT_RECORD_MAX_PATH];
+    char index_path[PT_RECORD_MAX_PATH];
+    pt_sd_delete_ctx_t ctx = {0};
+    char line[320];
+    size_t len;
+    int fd;
+    bool header_ok;
+
+    if (out_deleted != NULL) {
+        *out_deleted = 0U;
+    }
+    if (utc_list == NULL || count == 0U) {
+        return BK_ERR_PARAM;
+    }
+    if (!pt_sd_day_dir_path(day, day_dir, sizeof(day_dir)) ||
+        !pt_sd_day_file_path(day, PT_RECORD_INDEX_TMP_NAME, tmp_path,
+                             sizeof(tmp_path)) ||
+        !pt_sd_day_file_path(day, PT_RECORD_INDEX_NAME, index_path,
+                             sizeof(index_path))) {
+        return BK_ERR_PARAM;
+    }
+    if (!pt_sd_storage_is_ready()) {
+        return BK_ERR_STATE;
+    }
+
+    pt_sd_fs_lock();
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) {
+        pt_sd_fs_unlock();
+        return BK_FAIL;
+    }
+    len = (size_t)snprintf(line, sizeof(line), "%s\n", PT_RECORD_INDEX_HEADER);
+    if (pt_sd_write_all(fd, line, len) != BK_OK) {
+        close(fd);
+        (void)unlink(tmp_path);
+        pt_sd_fs_unlock();
+        return BK_FAIL;
+    }
+    ctx.day = day;
+    ctx.utc = utc_list;
+    ctx.count = count;
+    ctx.fd = fd;
+    header_ok = pt_sd_index_read_day(day, pt_sd_delete_clip_cb, &ctx);
+    if (!header_ok || ctx.write_error) {
+        close(fd);
+        (void)unlink(tmp_path);
+        pt_sd_fs_unlock();
+        return header_ok ? BK_FAIL : BK_ERR_NOT_FOUND;
+    }
+    (void)fsync(fd);
+    close(fd);
+
+    if (ctx.deleted == 0U) {
+        /* Nothing matched: keep the index untouched. */
+        (void)unlink(tmp_path);
+        pt_sd_fs_unlock();
+        return BK_OK;
+    }
+    /* FatFS rename cannot overwrite here: remove the old index first. */
+    (void)unlink(index_path);
+    if (ctx.kept == 0U) {
+        /* Last clip of the day: drop the index so query_days() hides the day.
+         * rmdir fails harmlessly while a .part is still being written. */
+        (void)unlink(tmp_path);
+        (void)rmdir(day_dir);
+    } else if (rename(tmp_path, index_path) != BK_OK) {
+        LOGE("delete clips day %u: rename failed\n", (unsigned int)day);
+        (void)unlink(tmp_path);
+        if (s_storage.index_valid_day == day) {
+            s_storage.index_valid_day = 0U;
+        }
+        pt_sd_fs_unlock();
+        return BK_FAIL;
+    }
+    if (s_storage.index_valid_day == day) {
+        s_storage.index_valid_day = 0U;     /* Revalidate on next finalize. */
+    }
+    pt_sd_fs_unlock();
+
+    if (out_deleted != NULL) {
+        *out_deleted = ctx.deleted;
+    }
+    LOGI("delete clips day %u: %u/%u removed\n", (unsigned int)day,
+         (unsigned int)ctx.deleted, (unsigned int)count);
+    return BK_OK;
+}
+
+/*
+ * After mount: clean today's/yesterday's leftover .part/.tmp and ensure the day
+ * index exists. No full scan; old data is dropped by GC over time.
  */
 static void pt_sd_on_mount_index_locked(void)
 {
@@ -1644,9 +1846,9 @@ void pt_sd_storage_register_callback(pt_sd_status_callback_t callback,
     }
 }
 
-/* ---- SD 卡回放：索引查询与文件引用锁 ---- */
+/* ---- Playback: index queries and file references ---- */
 
-/* 枚举各天目录下的索引文件，得到有录像的日期（升序）。 */
+/* Enumerate day indexes to list days with recordings, ascending. */
 bk_err_t pt_sd_storage_query_days(uint32_t *days, size_t max_days,
                                   size_t *out_count)
 {
@@ -1687,8 +1889,8 @@ bk_err_t pt_sd_storage_query_days(uint32_t *days, size_t max_days,
 }
 
 /*
- * 收集与 [begin_utc, end_utc] 有交集的已 finalize 段 utc_start（升序）。
- * 只读取窗口覆盖到的日期索引（最多 2 天）。
+ * Collect utc_start of finalized segments overlapping [begin_utc, end_utc],
+ * ascending. Reads only the day indexes covered by the window (max 2 days).
  */
 bk_err_t pt_sd_storage_query_utc_list(uint64_t begin_utc, uint64_t end_utc,
                                       uint32_t *utc_list, size_t max_count,
@@ -1728,8 +1930,8 @@ bk_err_t pt_sd_storage_query_utc_list(uint64_t begin_utc, uint64_t end_utc,
 }
 
 /*
- * 同 pt_sd_storage_query_utc_list，额外带上每段内容时长与录像模式。
- * 索引按天分片，只读取窗口覆盖到的日期（最多 4 次跨天）。
+ * Same as pt_sd_storage_query_utc_list, plus duration and mode per segment.
+ * Reads only the covered day indexes (at most 4 day boundaries).
  */
 bk_err_t pt_sd_storage_query_seg_list(uint64_t begin_utc, uint64_t end_utc,
                                       pt_sd_seg_info_t *list, size_t max_count,

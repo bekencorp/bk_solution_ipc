@@ -17,6 +17,7 @@
 #include "prompt_tone.h"
 #include "pt_motor.h"
 #include "pt_person_follow.h"
+#include "pt_ptz_session.h"
 #include "pt_settings.h"
 #include "pt_state_machine.h"
 
@@ -95,6 +96,8 @@ typedef struct {
 
 static pt_monitor_service_ctx_t s_monitor_service;
 static volatile bool s_alarm_sound_enabled;
+/* Cloud alarm switch: off only stops JPEG upload and siren */
+static volatile bool s_motion_enabled;
 
 static void *pt_monitor_service_jpeg_outbuf_malloc(uint32_t size, void *args)
 {
@@ -318,7 +321,8 @@ static void pt_monitor_service_upload_done(
          jpeg_frame,
          jpeg_frame ? (unsigned int)jpeg_frame->length : 0);
 
-    if (result == BK_OK && s_alarm_sound_enabled) {
+    /* Re-check the switch so an in-flight upload cannot fire the siren */
+    if (result == BK_OK && s_motion_enabled && s_alarm_sound_enabled) {
         bk_err_t tone_ret = prompt_tone_play(PROMPT_TONE_SIREN);
         if (tone_ret != BK_OK) {
             LOGW("play alarm prompt tone failed: %d\r\n", tone_ret);
@@ -361,6 +365,14 @@ static void pt_monitor_service_upload_pending(void)
         return;
     }
 
+    /* Drop the deferred image when the switch is off */
+    if (!s_motion_enabled) {
+        bk_frame_buffer_free(s_monitor_service.pending_upload_frame);
+        s_monitor_service.pending_upload_frame = NULL;
+        LOGI("motion detection disabled, drop deferred jpeg\r\n");
+        return;
+    }
+
     if (!device_cloud_is_online()) {
         return;
     }
@@ -377,6 +389,11 @@ static bk_err_t pt_monitor_service_post_motion_event(const motion_detect_result_
     frame_buffer_t *jpeg_frame = NULL;
     uint32_t jpeg_size = 0;
     bk_err_t ret;
+
+    /* Only the cloud path; local recording/light/follow are unaffected */
+    if (!s_motion_enabled) {
+        return BK_OK;
+    }
 
     if (s_monitor_service.pending_upload_frame != NULL) {
         LOGI("motion upload already pending, coalesce event\r\n");
@@ -549,6 +566,8 @@ static void pt_monitor_service_task_motion(void)
     if (s_monitor_service.image_change_active ||
         s_monitor_service.rebase_reads_left > 0u ||
         motor_running ||
+        pt_ptz_session_is_calibrating() ||
+        pt_ptz_session_is_cruising() ||
         (int32_t)(now_ms - s_monitor_service.motor_settle_until_ms) < 0 ||
         pt_person_follow_in_settle()) {
         if (s_monitor_service.rebase_reads_left > 0u) {
@@ -759,7 +778,11 @@ bk_err_t pt_monitor_service_init(void)
     s_monitor_service.initialized = true;
     /* Alarm-sound link switch is restored from the persisted config, default off */
     s_alarm_sound_enabled = pt_settings_get_u8(PT_SLOT_ALARM_SOUND) != 0;
-    LOGI("init, alarm sound=%u\r\n", s_alarm_sound_enabled ? 1u : 0u);
+    /* Motion detection switch, default on */
+    s_motion_enabled = pt_settings_get_u8(PT_SLOT_MOTION_ENABLE) != 0;
+    LOGI("init, motion=%u alarm sound=%u\r\n",
+         s_motion_enabled ? 1u : 0u,
+         s_alarm_sound_enabled ? 1u : 0u);
     return BK_OK;
 }
 
@@ -839,6 +862,33 @@ bk_err_t pt_monitor_service_get_alarm_sound_enabled(bool *enabled)
         return BK_ERR_STATE;
     }
     *enabled = s_alarm_sound_enabled;
+    return BK_OK;
+}
+
+bk_err_t pt_monitor_service_set_motion_enabled(bool enabled)
+{
+    if (!s_monitor_service.initialized) {
+        return BK_ERR_STATE;
+    }
+    if (s_motion_enabled == enabled) {
+        return BK_OK;
+    }
+
+    s_motion_enabled = enabled;
+    (void)pt_settings_set_u8(PT_SLOT_MOTION_ENABLE, enabled ? 1 : 0);
+    LOGI("motion detection -> %s\r\n", enabled ? "enabled" : "disabled");
+    return BK_OK;
+}
+
+bk_err_t pt_monitor_service_get_motion_enabled(bool *enabled)
+{
+    if (enabled == NULL) {
+        return BK_ERR_PARAM;
+    }
+    if (!s_monitor_service.initialized) {
+        return BK_ERR_STATE;
+    }
+    *enabled = s_motion_enabled;
     return BK_OK;
 }
 

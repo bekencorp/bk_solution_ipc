@@ -24,6 +24,13 @@ typedef enum {
     PT_MOTOR_DIR_LEFT_UP,
 } pt_motor_dir_t;
 
+/* Image orientation: off, 180-degree flip or left-right mirror. */
+typedef enum {
+    PT_VIEW_MODE_OFF = 0,
+    PT_VIEW_MODE_FLIP_180 = 1,
+    PT_VIEW_MODE_MIRROR = 2,
+} pt_view_mode_t;
+
 typedef struct {
     int pan;
     int tilt;
@@ -39,9 +46,10 @@ bk_err_t pt_motor_init(void);
 bk_err_t pt_motor_deinit(void);
 bk_err_t pt_motor_move(pt_motor_dir_t dir);
 bk_err_t pt_motor_move_steps(pt_motor_dir_t dir, uint32_t steps);
-/* View-flip helpers: callers pass screen directions, the physical motor
- * direction is inverted here when the image is flipped 180 degrees. */
-void pt_motor_set_view_flip(bool flipped);
+/* View-orientation helpers: callers pass screen directions, the physical
+ * motor direction is remapped according to the image orientation. */
+pt_view_mode_t pt_view_mode_from_u8(uint8_t value);
+void pt_motor_set_view_mode(pt_view_mode_t mode);
 pt_motor_dir_t pt_motor_view_dir(pt_motor_dir_t dir);
 bk_err_t pt_motor_view_move_steps(pt_motor_dir_t dir, uint32_t steps);
 bk_err_t pt_motor_go_pos(int pan, int tilt);

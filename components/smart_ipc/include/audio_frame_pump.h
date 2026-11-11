@@ -13,6 +13,12 @@ extern "C" {
  */
 bk_err_t audio_frame_pump_start(void);
 
+/*
+ * Stop the microphone capture and release the record/hub resources. Called
+ * when the camera turns off (for example image privacy mode). Idempotent.
+ */
+bk_err_t audio_frame_pump_stop(void);
+
 #ifdef __cplusplus
 }
 #endif

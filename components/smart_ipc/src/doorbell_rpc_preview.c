@@ -24,7 +24,11 @@ bk_err_t doorbell_rpc_preview_start(cJSON *params, cJSON *id)
 
     (void)params;
 
-    if (doorbell_preview_is_on())
+    if (doorbell_rpc_privacy_enabled())
+    {
+        status = IPC_DEVICE_CTRL_PRIVACY;
+    }
+    else if (doorbell_preview_is_on())
     {
         status = IPC_DEVICE_CTRL_ALREADY;
     }

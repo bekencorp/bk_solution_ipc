@@ -23,7 +23,9 @@ extern "C" {
 #define DOORBELL_CAP_STORAGE_INFO           9
 #define DOORBELL_CAP_STORAGE_FORMAT         10
 #define DOORBELL_CAP_STORAGE_EJECT          11
-#define DOORBELL_CAP_STORAGE_DELETE_BY_DAY  12
+/* ID kept from the retired delete-by-day capability; the bit now means
+ * "storage clip delete" (doorbell.storage.deleteClips). */
+#define DOORBELL_CAP_STORAGE_DELETE_CLIP    12
 #define DOORBELL_CAP_PTZ_MOVE               13
 #define DOORBELL_CAP_PTZ_FOLLOW             14
 #define DOORBELL_CAP_PTZ_PRESET             15
@@ -42,9 +44,10 @@ extern "C" {
 #define DOORBELL_CAP_DEVICE_REBOOT          28
 #define DOORBELL_CAP_STORAGE_DOWNLOAD       29
 #define DOORBELL_CAP_IMAGE_PRIVACY          30
+#define DOORBELL_CAP_PTZ_CALIBRATION        31
 
 /* bitmap is a string[]; each word holds 32 entries: bit = (ID-1) % 32,
- * word = (ID-1) / 32. Only 1 word (30 entries) is used today; 4 words
+ * word = (ID-1) / 32. Only 1 word (31 entries) is used today; 4 words
  * (128 entries) are reserved so future capabilities only append IDs without
  * changing the protocol. */
 #define DOORBELL_CAP_MAX_WORD_COUNT         4

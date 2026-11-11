@@ -16,6 +16,7 @@ typedef enum {
     IPC_DEVICE_CTRL_INVALID_PARAM = 4,
     IPC_DEVICE_CTRL_BUSY = 5,
     IPC_DEVICE_CTRL_NOT_READY = 6,
+    IPC_DEVICE_CTRL_PRIVACY = 7,
 } ipc_device_ctrl_status_t;
 
 typedef enum {
@@ -44,6 +45,24 @@ typedef enum {
     IPC_ANTI_FLICKER_60HZ = 2,
 } ipc_anti_flicker_t;
 
+/* Values match the persisted protocol enum stored in PT_SLOT_FLIP_ENABLE */
+typedef enum {
+    IPC_IMAGE_FLIP_OFF = 0,
+    IPC_IMAGE_FLIP_180 = 1,
+    IPC_IMAGE_FLIP_MIRROR = 2,
+} ipc_image_flip_t;
+
+#define IPC_PTZ_PRESET_MAX          4
+#define IPC_PTZ_CRUISE_WINDOW_MAX   4
+
+/* Preset slot snapshot. Coordinates live on the device only; the APP just
+ * passes the slot index and never caches pan/tilt. */
+typedef struct {
+    uint8_t  used;   /* 0 empty / 1 stored */
+    uint16_t pan;    /* motor pan steps, 0..4050 */
+    uint16_t tilt;   /* motor tilt steps, 0..1100 */
+} ipc_ptz_preset_t;
+
 typedef struct {
     ipc_device_ctrl_status_t (*get_smart_light)(bool *enabled);
     ipc_device_ctrl_status_t (*set_smart_light)(bool enabled,
@@ -56,18 +75,46 @@ typedef struct {
     /* Timestamp watermark burned into the encoded video (live + recording). */
     ipc_device_ctrl_status_t (*get_osd)(bool *enabled);
     ipc_device_ctrl_status_t (*set_osd)(bool enabled, bool *final_enabled);
-    /* 180-degree image flip (mirror + vflip); PTZ directions follow it. */
-    ipc_device_ctrl_status_t (*get_flip)(bool *enabled);
-    ipc_device_ctrl_status_t (*set_flip)(bool enabled, bool *final_enabled);
+    /* Image orientation: off, 180-degree flip or left-right mirror.
+     * PTZ directions follow the selected mode. */
+    ipc_device_ctrl_status_t (*get_flip)(ipc_image_flip_t *mode);
+    ipc_device_ctrl_status_t (*set_flip)(ipc_image_flip_t mode,
+                                         ipc_image_flip_t *final_mode);
     /* AE anti-flicker frequency; takes effect on the running ISP. */
     ipc_device_ctrl_status_t (*get_anti_flicker)(ipc_anti_flicker_t *mode);
     ipc_device_ctrl_status_t (*set_anti_flicker)(ipc_anti_flicker_t mode,
                                                  ipc_anti_flicker_t *final_mode);
+    /* Image privacy: sensor, encoder and microphone are off while it is on. */
+    ipc_device_ctrl_status_t (*get_privacy)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_privacy)(bool enabled,
+                                            bool *final_enabled);
+    /* Live preview, two-way audio and playback are rejected while privacy is
+     * on. */
+    bool (*privacy_enabled)(void);
     ipc_device_ctrl_status_t (*ptz_move)(ipc_ptz_direction_t direction,
                                          uint8_t speed,
                                          uint16_t duration_ms);
     ipc_device_ctrl_status_t (*ptz_stop)(void);
     ipc_device_ctrl_status_t (*ptz_home)(void);
+    /* Preset points: device-owned coordinates, APP only uses the slot index. */
+    ipc_device_ctrl_status_t (*ptz_get_presets)(ipc_ptz_preset_t *presets,
+                                                uint8_t *count);
+    ipc_device_ctrl_status_t (*ptz_set_preset)(uint8_t index,
+                                               ipc_ptz_preset_t *saved);
+    ipc_device_ctrl_status_t (*ptz_delete_preset)(uint8_t index);
+    /* Asynchronous, result is accepted before the motor starts. */
+    ipc_device_ctrl_status_t (*ptz_goto_preset)(uint8_t index);
+    /* Cruise: windows are local time of day in minutes (0..1439); an all-zero
+     * list means all day. mode: 0 panorama / 1 preset. */
+    ipc_device_ctrl_status_t (*ptz_get_cruise)(
+        bool *enabled, uint8_t *mode,
+        uint16_t windows[IPC_PTZ_CRUISE_WINDOW_MAX][2]);
+    ipc_device_ctrl_status_t (*ptz_set_cruise)(
+        bool enabled, uint8_t mode,
+        const uint16_t windows[IPC_PTZ_CRUISE_WINDOW_MAX][2]);
+    /* Asynchronous: rebuilds the zero point, then returns to the saved
+     * position. No status query by design. */
+    ipc_device_ctrl_status_t (*ptz_calibrate)(void);
     /* Master switch for auto-follow. Disabling it stops the motor immediately
      * and clears the follow state. */
     ipc_device_ctrl_status_t (*get_follow)(bool *enabled);
@@ -79,6 +126,15 @@ typedef struct {
     ipc_device_ctrl_status_t (*get_record_mode)(ipc_record_mode_t *mode);
     ipc_device_ctrl_status_t (*set_record_mode)(ipc_record_mode_t mode,
                                                 ipc_record_mode_t *final_mode);
+    /* Master record switch (doorbell.record.getEnable / setEnable). */
+    ipc_device_ctrl_status_t (*get_record_enable)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_record_enable)(bool enabled,
+                                                  bool *final_enabled);
+    /* Asynchronous delete of finalized clips. utc_list holds utc_start values;
+     * the day of each clip is derived from its timestamp. Returns once accepted. */
+    ipc_device_ctrl_status_t (*delete_record_clips)(const uint32_t *utc_list,
+                                                     uint32_t count,
+                                                     uint32_t *out_count);
     void (*cmd_disconnected)(void);
     /* Playback: one entry per command. params/id are the cJSON handles of the
      * JSON-RPC request (see doorbell_jsonrpc.h); the implementation is
@@ -103,6 +159,10 @@ typedef struct {
     void (*storage_format)(void *params, void *id);
     /* 设备重启：实现负责应答和异步优雅关机。 */
     void (*device_reboot)(void *params, void *id);
+    /* Motion detection cloud-alarm switch; off keeps local record/follow */
+    ipc_device_ctrl_status_t (*get_motion_detection)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_motion_detection)(bool enabled,
+                                                     bool *final_enabled);
 } ipc_device_control_ops_t;
 
 bk_err_t ipc_device_control_register(const ipc_device_control_ops_t *ops);

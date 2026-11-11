@@ -12,6 +12,8 @@ bk_err_t pt_device_control_set_smart_enabled(bool enabled);
 bk_err_t pt_device_control_get_smart_enabled(bool *enabled);
 bk_err_t pt_device_control_set_alarm_sound_enabled(bool enabled);
 bk_err_t pt_device_control_get_alarm_sound_enabled(bool *enabled);
+bk_err_t pt_device_control_set_motion_enabled(bool enabled);
+bk_err_t pt_device_control_get_motion_enabled(bool *enabled);
 
 #ifdef __cplusplus
 }

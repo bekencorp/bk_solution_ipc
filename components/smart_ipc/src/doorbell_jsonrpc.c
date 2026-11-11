@@ -26,6 +26,10 @@ static const db_rpc_entry_t s_rpc_table[] =
     { "doorbell.misc.ping",                   doorbell_rpc_misc_ping },
     { "doorbell.record.getMode",              doorbell_rpc_record_get_mode },
     { "doorbell.record.setMode",              doorbell_rpc_record_set_mode },
+    { "doorbell.record.getEnable",            doorbell_rpc_record_get_enable },
+    { "doorbell.record.setEnable",            doorbell_rpc_record_set_enable },
+    /* storage */
+    { "doorbell.storage.deleteClips",         doorbell_rpc_storage_delete_clips },
     /* preview */
     { "doorbell.preview.start",               doorbell_rpc_preview_start },
     { "doorbell.preview.stop",                doorbell_rpc_preview_stop },
@@ -43,6 +47,16 @@ static const db_rpc_entry_t s_rpc_table[] =
     { "doorbell.ptz.home",                    doorbell_rpc_ptz_home },
     { "doorbell.ptz.getFollow",               doorbell_rpc_ptz_get_follow },
     { "doorbell.ptz.setFollow",               doorbell_rpc_ptz_set_follow },
+    { "doorbell.ptz.getPresets",              doorbell_rpc_ptz_get_presets },
+    { "doorbell.ptz.setPreset",               doorbell_rpc_ptz_set_preset },
+    { "doorbell.ptz.deletePreset",            doorbell_rpc_ptz_delete_preset },
+    { "doorbell.ptz.gotoPreset",              doorbell_rpc_ptz_goto_preset },
+    { "doorbell.ptz.getCruise",               doorbell_rpc_ptz_get_cruise },
+    { "doorbell.ptz.setCruise",               doorbell_rpc_ptz_set_cruise },
+    { "doorbell.ptz.calibrate",               doorbell_rpc_ptz_calibrate },
+    /* motion detection */
+    { "doorbell.motion.getDetection",         doorbell_rpc_motion_get_detection },
+    { "doorbell.motion.setDetection",         doorbell_rpc_motion_set_detection },
     /* storage */
     { "doorbell.storage.getInfo",             doorbell_rpc_storage_get_info },
     { "doorbell.storage.format",              doorbell_rpc_storage_format },
@@ -57,6 +71,8 @@ static const db_rpc_entry_t s_rpc_table[] =
     { "doorbell.image.setFlip",               doorbell_rpc_image_set_flip },
     { "doorbell.image.getAntiFlicker",        doorbell_rpc_image_get_anti_flicker },
     { "doorbell.image.setAntiFlicker",        doorbell_rpc_image_set_anti_flicker },
+    { "doorbell.image.getPrivacy",            doorbell_rpc_image_get_privacy },
+    { "doorbell.image.setPrivacy",            doorbell_rpc_image_set_privacy },
     /* playback */
     { "doorbell.playback.queryDays",          doorbell_rpc_playback_query_days },
     { "doorbell.playback.queryRange",         doorbell_rpc_playback_query_range },
@@ -271,6 +287,11 @@ bk_err_t doorbell_rpc_send_ctrl_status(cJSON *id,
             message = "not ready";
             break;
 
+        case IPC_DEVICE_CTRL_PRIVACY:
+            code = DB_RPC_ERR_PRIVACY;
+            message = "privacy mode";
+            break;
+
         case IPC_DEVICE_CTRL_ERROR:
         default:
             code = DB_RPC_ERR_INTERNAL;
@@ -340,6 +361,10 @@ void doorbell_jsonrpc_handle_cmd(const char *json, uint32_t length)
         LOGE("%s: empty json\n", __func__);
         return;
     }
+
+    /* Log incoming JSON so APP requests (including malformed ones) can be
+     * matched against the TX responses on the serial console. */
+    LOGI("RX: %s\n", json);
 
     root = cJSON_Parse(json);
     if (root == NULL)

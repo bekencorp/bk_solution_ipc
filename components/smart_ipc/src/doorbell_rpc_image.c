@@ -75,6 +75,39 @@ static bool db_parse_anti_flicker(const char *text, ipc_anti_flicker_t *mode)
     return false;
 }
 
+static const char *db_image_flip_name(ipc_image_flip_t mode)
+{
+    switch (mode)
+    {
+    case IPC_IMAGE_FLIP_180:
+        return "flip180";
+    case IPC_IMAGE_FLIP_MIRROR:
+        return "mirror";
+    default:
+        return "off";
+    }
+}
+
+static bool db_parse_image_flip(const char *text, ipc_image_flip_t *mode)
+{
+    if (os_strcmp(text, "off") == 0)
+    {
+        *mode = IPC_IMAGE_FLIP_OFF;
+        return true;
+    }
+    if (os_strcmp(text, "flip180") == 0)
+    {
+        *mode = IPC_IMAGE_FLIP_180;
+        return true;
+    }
+    if (os_strcmp(text, "mirror") == 0)
+    {
+        *mode = IPC_IMAGE_FLIP_MIRROR;
+        return true;
+    }
+    return false;
+}
+
 /* ---- image.nightVision ---- */
 
 /* doorbell.image.getNightVision -> {"mode": "auto"} */
@@ -211,19 +244,19 @@ bk_err_t doorbell_rpc_image_set_osd(cJSON *params, cJSON *id)
 
 /* ---- image.flip ---- */
 
-/* doorbell.image.getFlip -> {"enabled": false} */
+/* doorbell.image.getFlip -> {"mode": "off"} */
 bk_err_t doorbell_rpc_image_get_flip(cJSON *params, cJSON *id)
 {
     const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
     ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
-    bool enabled = false;
+    ipc_image_flip_t mode = IPC_IMAGE_FLIP_OFF;
     cJSON *result;
 
     (void)params;
 
     if (ops != NULL && ops->get_flip != NULL)
     {
-        status = ops->get_flip(&enabled);
+        status = ops->get_flip(&mode);
     }
     if (status != IPC_DEVICE_CTRL_OK)
     {
@@ -235,30 +268,30 @@ bk_err_t doorbell_rpc_image_get_flip(cJSON *params, cJSON *id)
     {
         return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
     }
-    cJSON_AddBoolToObject(result, "enabled", enabled);
+    cJSON_AddStringToObject(result, "mode", db_image_flip_name(mode));
     return doorbell_rpc_send_result(id, result);
 }
 
-/* doorbell.image.setFlip : params {"enabled": true} ->
- * result {"enabled": true, "effective": "immediate"} */
+/* doorbell.image.setFlip : params {"mode": "mirror"} ->
+ * result {"mode": "mirror", "effective": "immediate"} */
 bk_err_t doorbell_rpc_image_set_flip(cJSON *params, cJSON *id)
 {
     const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
-    cJSON *enabled_item = params ? cJSON_GetObjectItem(params, "enabled") : NULL;
+    cJSON *mode_item = params ? cJSON_GetObjectItem(params, "mode") : NULL;
     ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
-    bool enabled;
-    bool final_enabled = false;
+    ipc_image_flip_t mode = IPC_IMAGE_FLIP_OFF;
+    ipc_image_flip_t final_mode = IPC_IMAGE_FLIP_OFF;
     cJSON *result;
 
-    if (enabled_item == NULL || !cJSON_IsBool(enabled_item))
+    if (mode_item == NULL || !cJSON_IsString(mode_item) ||
+        !db_parse_image_flip(mode_item->valuestring, &mode))
     {
-        return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Invalid enabled", NULL);
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Invalid mode", NULL);
     }
-    enabled = cJSON_IsTrue(enabled_item) ? true : false;
 
     if (ops != NULL && ops->set_flip != NULL)
     {
-        status = ops->set_flip(enabled, &final_enabled);
+        status = ops->set_flip(mode, &final_mode);
     }
     if (status != IPC_DEVICE_CTRL_OK && status != IPC_DEVICE_CTRL_ALREADY)
     {
@@ -270,9 +303,9 @@ bk_err_t doorbell_rpc_image_set_flip(cJSON *params, cJSON *id)
     {
         return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
     }
-    cJSON_AddBoolToObject(result, "enabled", final_enabled);
+    cJSON_AddStringToObject(result, "mode", db_image_flip_name(final_mode));
     cJSON_AddStringToObject(result, "effective", "immediate");
-    LOGD("flip set: %u\r\n", (unsigned int)final_enabled);
+    LOGD("flip set: %s\r\n", db_image_flip_name(final_mode));
     return doorbell_rpc_send_result(id, result);
 }
 
@@ -340,5 +373,72 @@ bk_err_t doorbell_rpc_image_set_anti_flicker(cJSON *params, cJSON *id)
     cJSON_AddStringToObject(result, "mode", db_anti_flicker_name(final_mode));
     cJSON_AddStringToObject(result, "effective", "immediate");
     LOGD("anti-flicker set: %s\r\n", db_anti_flicker_name(final_mode));
+    return doorbell_rpc_send_result(id, result);
+}
+
+/* ---- privacy ---- */
+
+/* doorbell.image.getPrivacy -> {"enabled": false} */
+bk_err_t doorbell_rpc_image_get_privacy(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
+    bool enabled = false;
+    cJSON *result;
+
+    (void)params;
+
+    if (ops != NULL && ops->get_privacy != NULL)
+    {
+        status = ops->get_privacy(&enabled);
+    }
+    if (status != IPC_DEVICE_CTRL_OK)
+    {
+        return doorbell_rpc_send_ctrl_status(id, status, NULL);
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+    }
+    cJSON_AddBoolToObject(result, "enabled", enabled);
+    return doorbell_rpc_send_result(id, result);
+}
+
+/* doorbell.image.setPrivacy : params {"enabled": true} ->
+ * result {"enabled": true}. The reply is sent after the capture pipeline has
+ * been torn down or rebuilt. */
+bk_err_t doorbell_rpc_image_set_privacy(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+    cJSON *enabled_item = params ? cJSON_GetObjectItem(params, "enabled") : NULL;
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_UNSUPPORTED;
+    bool enabled;
+    bool final_enabled = false;
+    cJSON *result;
+
+    if (enabled_item == NULL || !cJSON_IsBool(enabled_item))
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_PARAMS, "Invalid enabled", NULL);
+    }
+    enabled = cJSON_IsTrue(enabled_item) ? true : false;
+
+    if (ops != NULL && ops->set_privacy != NULL)
+    {
+        status = ops->set_privacy(enabled, &final_enabled);
+    }
+    if (status != IPC_DEVICE_CTRL_OK && status != IPC_DEVICE_CTRL_ALREADY)
+    {
+        return doorbell_rpc_send_ctrl_status(id, status, NULL);
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL)
+    {
+        return doorbell_rpc_send_error(id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+    }
+    cJSON_AddBoolToObject(result, "enabled", final_enabled);
+    LOGD("privacy set: %u\r\n", (unsigned int)final_enabled);
     return doorbell_rpc_send_result(id, result);
 }

@@ -64,7 +64,7 @@ typedef struct {
 static pt_motor_ctx_t s_motor;
 static pt_motor_idle_cb_t s_idle_callback;
 static void *s_idle_user_data;
-static volatile bool s_view_flip;
+static volatile pt_view_mode_t s_view_mode;
 
 static int pt_motor_clamp(int value, int min, int max)
 {
@@ -455,19 +455,34 @@ bk_err_t pt_motor_move_steps(pt_motor_dir_t dir, uint32_t steps)
     return BK_OK;
 }
 
-void pt_motor_set_view_flip(bool flipped)
+pt_view_mode_t pt_view_mode_from_u8(uint8_t value)
 {
-    s_view_flip = flipped;
-    LOGI("view flip -> %u\r\n", (unsigned int)flipped);
+    if (value > (uint8_t)PT_VIEW_MODE_MIRROR) {
+        return PT_VIEW_MODE_OFF;
+    }
+    return (pt_view_mode_t)value;
+}
+
+void pt_motor_set_view_mode(pt_view_mode_t mode)
+{
+    s_view_mode = mode;
+    LOGI("view mode -> %u\r\n", (unsigned int)mode);
 }
 
 pt_motor_dir_t pt_motor_view_dir(pt_motor_dir_t dir)
 {
-    /* 180-degree view flip: opposite direction in the 8-way enum */
-    if (!s_view_flip) {
+    uint32_t index = (uint32_t)dir;
+
+    /* 180 degrees: opposite direction. Left-right mirror: swap the
+     * horizontal axis and keep the vertical axis unchanged. */
+    switch (s_view_mode) {
+    case PT_VIEW_MODE_FLIP_180:
+        return (pt_motor_dir_t)((index + 4u) % 8u);
+    case PT_VIEW_MODE_MIRROR:
+        return (pt_motor_dir_t)((8u - index) % 8u);
+    default:
         return dir;
     }
-    return (pt_motor_dir_t)(((uint32_t)dir + 4u) % 8u);
 }
 
 bk_err_t pt_motor_view_move_steps(pt_motor_dir_t dir, uint32_t steps)

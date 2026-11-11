@@ -49,7 +49,7 @@ extern "C" {
 #define PT_SLOT_RECORD_MODE        2   /* 0 event / 1 continuous, default 0 */
 #define PT_SLOT_OSD_ENABLE         3   /* 0/1, default 1 */
 #define PT_SLOT_NIGHT_VISION       4   /* 0 auto / 1 on / 2 off, default 0 */
-#define PT_SLOT_FLIP_ENABLE        5   /* 0/1, default 0 */
+#define PT_SLOT_FLIP_ENABLE        5   /* 0 off / 1 180 deg / 2 left-right mirror, default 0 */
 #define PT_SLOT_ANTI_FLICKER       6   /* 0 off / 1 50Hz / 2 60Hz, default 0 */
 #define PT_SLOT_PRIVACY_ENABLE     7   /* 0/1, default 0 */
 #define PT_SLOT_MOTION_ENABLE      8   /* 0/1, default 1 */

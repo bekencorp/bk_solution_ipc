@@ -21,6 +21,7 @@ extern "C" {
 #define DB_RPC_ERR_NOT_SUPPORT  (-32003)
 #define DB_RPC_ERR_BUSY         (-32004)
 #define DB_RPC_ERR_NOT_READY    (-32005)
+#define DB_RPC_ERR_PRIVACY      (-32006)
 
 /**
  * @brief One-time init of the JSON-RPC transmit path (creates the TX mutex).

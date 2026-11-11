@@ -6,6 +6,7 @@
 #include <os/os.h>
 
 #include "pt_motor.h"
+#include "pt_ptz_session.h"
 
 /* Motion follow engine:
  * pt_person_follow_update_motion() takes the frame-diff centroid in Q7
@@ -144,7 +145,8 @@ static uint32_t pt_follow_clamp_u32(uint32_t value, uint32_t low, uint32_t high)
 
 void pt_person_follow_stop(void)
 {
-    if (s_follow.has_pulse && !s_manual_override) {
+    if (pt_ptz_session_can_follow() &&
+        s_follow.has_pulse && !s_manual_override) {
         (void)pt_motor_stop();
     }
     pt_follow_reset();
@@ -163,7 +165,8 @@ void pt_person_follow_set_enabled(bool enabled)
     }
 
     s_follow_enabled = false;
-    if (!s_manual_override && s_follow.has_pulse) {
+    if (pt_ptz_session_can_follow() &&
+        !s_manual_override && s_follow.has_pulse) {
         (void)pt_motor_stop();
     }
     pt_follow_reset();
@@ -182,6 +185,8 @@ void pt_person_follow_set_manual_override(bool enabled)
 
     if (enabled) {
         s_manual_override = true;
+        /* The caller has just become the session owner (MANUAL), so an
+         * in-flight follow pulse must be cancelled here. */
         if (s_follow.has_pulse) {
             (void)pt_motor_stop();
         }
@@ -268,7 +273,9 @@ static void pt_follow_core(uint32_t cx_q7, uint32_t cy_q7)
     /* Dead zone: stop once the target is centered (window kept tracking) */
     if (abs_x <= PT_FOLLOW_DEAD_ZONE_Q && abs_y <= PT_FOLLOW_DEAD_ZONE_Q) {
         if (s_follow.has_pulse) {
-            (void)pt_motor_stop();
+            if (pt_ptz_session_can_follow()) {
+                (void)pt_motor_stop();
+            }
             s_follow.has_pulse = false;
             s_follow.settle_until_ms = 0u;
             /* the image may still drift slightly after coasting to a stop,
@@ -311,7 +318,7 @@ static void pt_follow_core(uint32_t cx_q7, uint32_t cy_q7)
     }
     /* Re-check right before touching the motor: the switch may have been
      * turned off by the RPC thread while this decision was being computed. */
-    if (!s_follow_enabled) {
+    if (!s_follow_enabled || !pt_ptz_session_can_follow()) {
         return;
     }
     if (pt_motor_view_move_steps(dir, steps) != BK_OK) {

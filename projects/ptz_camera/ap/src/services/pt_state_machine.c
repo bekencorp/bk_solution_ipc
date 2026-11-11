@@ -15,6 +15,7 @@
 #include "pt_hardware_service.h"
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
+#include "pt_privacy_service.h"
 #include "pt_qr_provision_service.h"
 #include "pt_record_service.h"
 #include "pt_settings.h"
@@ -67,6 +68,8 @@ static const char *const s_event_names[PT_EVT_MAX] = {
     [PT_EVT_MONITOR_MOTION_CLEARED] = "MONITOR_MOTION_CLEARED",
     [PT_EVT_RECORD_REEVALUATE] = "RECORD_REEVALUATE",
     [PT_EVT_SERVICE_ERROR] = "SERVICE_ERROR",
+    [PT_EVT_PRIVACY_ENTER] = "PRIVACY_ENTER",
+    [PT_EVT_PRIVACY_EXIT] = "PRIVACY_EXIT",
     [PT_EVT_EXIT] = "EXIT",
 };
 
@@ -338,6 +341,13 @@ static void pt_state_machine_start_monitoring(void)
         .id = PT_CMD_MONITOR_START,
     };
 
+    if (pt_privacy_service_is_enabled()) {
+        /* Privacy is on: keep the sensor, encoder and microphone off. */
+        pt_state_machine_set_state(PT_STATE_WORKING);
+        LOGI("privacy mode on, capture pipeline stays off\r\n");
+        return;
+    }
+
     if (pt_state_machine_turn_on_camera(PT_CAMERA_PROFILE_WORKING) != BK_OK) {
         pt_state_machine_set_state(PT_STATE_ERROR);
         return;
@@ -392,8 +402,51 @@ static void pt_state_machine_stop_monitoring(void)
     pt_light_service_set_transition_callback(NULL, NULL);
     pt_record_service_set_working(false);
     pt_record_service_set_source_ready(false);
+    /* The live uplink shares the H264 source; stop it before detaching. */
+    (void)doorbell_video_transfer_turn_off();
     (void)smart_ipc_h264_detach();
     (void)pt_state_machine_turn_off_camera();
+}
+
+static void pt_state_machine_enter_privacy(void)
+{
+    if (s_pt_state_machine.state != PT_STATE_WORKING) {
+        pt_privacy_service_notify_result(BK_OK);
+        return;
+    }
+
+    /* The siren is independent of the capture pipeline but must stop too. */
+    (void)prompt_tone_stop();
+
+    /* Finalize the in-flight clip while the source is still alive. */
+    pt_record_service_set_working(false);
+    pt_record_service_set_source_ready(false);
+
+    /* Stops monitor, light, recording, the video uplink, H264 and the camera;
+     * turning the camera off also stops the microphone pump. */
+    pt_state_machine_stop_monitoring();
+
+    LOGI("privacy mode entered\r\n");
+    pt_privacy_service_notify_result(BK_OK);
+}
+
+static void pt_state_machine_exit_privacy(void)
+{
+    bk_err_t ret = BK_OK;
+
+    if (s_pt_state_machine.state != PT_STATE_WORKING) {
+        pt_privacy_service_notify_result(BK_OK);
+        return;
+    }
+
+    pt_state_machine_start_monitoring();
+    if (s_pt_state_machine.state != PT_STATE_WORKING) {
+        /* The setting stays off; a reboot retries the normal path. */
+        ret = BK_FAIL;
+    } else {
+        LOGI("privacy mode exited\r\n");
+    }
+    pt_privacy_service_notify_result(ret);
 }
 
 static void pt_state_machine_release_event_payload(pt_event_t *event)
@@ -436,6 +489,14 @@ static bool pt_state_machine_handle_common_event(const pt_event_t *event)
             pt_state_machine_stop_monitoring();
         }
         pt_state_machine_set_state(PT_STATE_ERROR);
+        return true;
+
+    case PT_EVT_PRIVACY_ENTER:
+        pt_state_machine_enter_privacy();
+        return true;
+
+    case PT_EVT_PRIVACY_EXIT:
+        pt_state_machine_exit_privacy();
         return true;
 
     default:
@@ -836,6 +897,12 @@ bk_err_t pt_state_machine_init(void)
     /* Load the config before cloud and hardware init, so both can already read
      * the user settings when they start up */
     (void)pt_settings_init();
+
+    ret = pt_privacy_service_init();
+    if (ret != BK_OK) {
+        LOGE("privacy init failed: %d\r\n", ret);
+        goto fail_queue;
+    }
 
     ret = device_cloud_init();
     if (ret != BK_OK) {
