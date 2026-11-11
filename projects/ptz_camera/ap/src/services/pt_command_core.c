@@ -8,7 +8,9 @@
 
 #include "cJSON.h"
 #include "components/log.h"
+#include "components/netif.h"
 #include "device_cloud.h"
+#include "modules/wifi.h"
 #include "pt_device_control.h"
 #include "pt_privacy_service.h"
 #include "pt_ptz_session.h"
@@ -96,6 +98,7 @@ static const pt_cmd_capability_t s_capabilities[] = {
     { "light.control", false, NULL },
     { "speaker.volume", false, NULL },
     { "device.reboot", true, NULL },
+    { "device.networkInfo", true, NULL },
     { "storage.download", false, NULL },
 };
 
@@ -444,6 +447,43 @@ static void pt_cmd_handle_state_get(const char *id, const char *method,
     } else if (len > PT_CMD_OUTPUT_MAX) {
         pt_cmd_send_error(id, method, "PAYLOAD_TOO_LARGE", false);
     }
+}
+
+/* The command arrives over MQTT, so the STA link is up by definition. */
+static void pt_cmd_handle_get_network_info(const char *id, const char *method)
+{
+    wifi_link_status_t link = { 0 };
+    netif_ip4_config_t ip4 = { 0 };
+    uint8_t mac[6] = { 0 };
+    char mac_str[18];
+    cJSON *result;
+
+    if (bk_wifi_sta_get_link_status(&link) != BK_OK) {
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+    if (bk_netif_get_ip4_config(NETIF_IF_STA, &ip4) != BK_OK ||
+        ip4.ip[0] == '\0' || !strcmp(ip4.ip, "0.0.0.0")) {
+        pt_cmd_send_error(id, method, "NOT_READY", true);
+        return;
+    }
+    if (bk_wifi_sta_get_mac(mac) != BK_OK) {
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+
+    snprintf(mac_str, sizeof(mac_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+    cJSON_AddStringToObject(result, "ip", ip4.ip);
+    cJSON_AddStringToObject(result, "mac", mac_str);
+    cJSON_AddNumberToObject(result, "rssi", link.rssi);
+    pt_cmd_send_ok(id, method, result);
 }
 
 static void pt_cmd_send_applied(const char *id, const char *method,
@@ -946,6 +986,10 @@ static void pt_cmd_dispatch(const char *json, size_t len)
         }
     } else if (!strcmp(method, "ipc.state.get")) {
         pt_cmd_handle_state_get(id, method, params);
+    } else if (!strcmp(method, "ipc.device.getNetworkInfo")) {
+        if (pt_cmd_params_empty(params, id, method)) {
+            pt_cmd_handle_get_network_info(id, method);
+        }
     } else if (!strcmp(method, "ipc.config.set")) {
         pt_cmd_handle_config_set(id, method, params);
     } else if (!strcmp(method, "ipc.ptz.calibrate")) {

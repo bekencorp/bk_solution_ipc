@@ -10,23 +10,8 @@
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
+#define LOGD(...) BK_LOGD(TAG, ##__VA_ARGS__)
 
-#define DEVICE_CLOUD_ENV_REGISTERED        "dc_registered"
-#define DEVICE_CLOUD_ENV_WIFI_SSID         "dc_wifi_ssid"
-#define DEVICE_CLOUD_ENV_WIFI_PASSWORD     "dc_wifi_password"
-#define DEVICE_CLOUD_ENV_DEVICE_ID         "dc_device_id"
-#define DEVICE_CLOUD_ENV_DEVICE_UID        "dc_device_uid"
-#define DEVICE_CLOUD_ENV_DEVICE_AUTH_TOKEN "dc_device_auth_token"
-#define DEVICE_CLOUD_ENV_IOT_SERVER_URL    "dc_iot_server_url"
-#define DEVICE_CLOUD_ENV_MSG_SERVER_URL    "dc_msg_server_url"
-#define DEVICE_CLOUD_ENV_MQTT_BROKER_URL   "dc_mqtt_broker_url"
-#define DEVICE_CLOUD_ENV_MQTT_CLIENT_ID    "dc_mqtt_client_id"
-#define DEVICE_CLOUD_ENV_MQTT_USERNAME     "dc_mqtt_username"
-#define DEVICE_CLOUD_ENV_MQTT_PASSWORD     "dc_mqtt_password"
-#define DEVICE_CLOUD_ENV_P2P_DID           "dc_p2p_did"
-#define DEVICE_CLOUD_ENV_P2P_API_LICENSE   "dc_p2p_api_license"
-#define DEVICE_CLOUD_ENV_P2P_KEY           "dc_p2p_key"
-#define DEVICE_CLOUD_ENV_P2P_INIT_STRING   "dc_p2p_init_string"
 #define DEVICE_CLOUD_ENV_VIDEO_3DNR        "dc_3dnr"
 
 /* Registration data is kept as a single KV entry. The old scheme wrote 16
@@ -75,27 +60,6 @@ typedef struct {
 /* Placed in .bss rather than the stack so the caller's task stack is untouched */
 static device_cloud_profile_blob_t s_profile_blob;
 static device_cloud_mqtt_cred_blob_t s_mqtt_cred_blob;
-
-/* Keys left behind by the old firmware. They are deleted on upgrade; no data
- * migration is performed, so an upgraded device starts out unregistered */
-static const char *const s_legacy_profile_keys[] = {
-    DEVICE_CLOUD_ENV_REGISTERED,
-    DEVICE_CLOUD_ENV_WIFI_SSID,
-    DEVICE_CLOUD_ENV_WIFI_PASSWORD,
-    DEVICE_CLOUD_ENV_DEVICE_ID,
-    DEVICE_CLOUD_ENV_DEVICE_UID,
-    DEVICE_CLOUD_ENV_DEVICE_AUTH_TOKEN,
-    DEVICE_CLOUD_ENV_IOT_SERVER_URL,
-    DEVICE_CLOUD_ENV_MSG_SERVER_URL,
-    DEVICE_CLOUD_ENV_MQTT_BROKER_URL,
-    DEVICE_CLOUD_ENV_MQTT_CLIENT_ID,
-    DEVICE_CLOUD_ENV_MQTT_USERNAME,
-    DEVICE_CLOUD_ENV_MQTT_PASSWORD,
-    DEVICE_CLOUD_ENV_P2P_DID,
-    DEVICE_CLOUD_ENV_P2P_API_LICENSE,
-    DEVICE_CLOUD_ENV_P2P_KEY,
-    DEVICE_CLOUD_ENV_P2P_INIT_STRING,
-};
 
 static bk_err_t device_cloud_save_env_string(const char *key,
                                              const char *value,
@@ -221,7 +185,7 @@ static bk_err_t device_cloud_delete_env_key(const char *key)
 
     ret = bk_set_env_enhance(key, NULL, 0);
     if (ret == BK_OK || ret == EF_ENV_NAME_ERR) {
-        LOGI("delete env %s %s\r\n",
+        LOGD("delete env %s %s\r\n",
              key, ret == BK_OK ? "ok" : "not found");
         return BK_OK;
     }
@@ -352,29 +316,6 @@ static bk_err_t device_cloud_store_read_mqtt_credentials(void)
     return BK_OK;
 #else
     return BK_ERR_NOT_SUPPORT;
-#endif
-}
-
-/* The old firmware stored registration data as separate keys. Now that it lives
- * in a single blob they are deleted rather than migrated, to release flash
- * space: otherwise GC would keep carrying them as valid entries, consuming more
- * than half of the usable ENV capacity and forcing an erase on later writes */
-static void device_cloud_store_purge_legacy_keys(void)
-{
-#if CONFIG_EASY_FLASH
-    static bool purged;
-    size_t i;
-
-    if (purged) {
-        return;
-    }
-    purged = true;
-
-    for (i = 0; i < sizeof(s_legacy_profile_keys) / sizeof(s_legacy_profile_keys[0]); i++) {
-        (void)bk_set_env_enhance(s_legacy_profile_keys[i], NULL, 0);
-    }
-
-    LOGI("legacy profile keys purged\r\n");
 #endif
 }
 
@@ -514,7 +455,6 @@ bk_err_t device_cloud_save_mqtt_credentials_to_flash(void)
 bk_err_t device_cloud_clear_saved_profile(void)
 {
     bk_err_t result = BK_OK;
-    size_t i;
 
     /* Set the cleared flag and wipe the in-RAM copies first, so concurrent or
      * later cloud flows cannot persist them, otherwise the just-deleted profile
@@ -534,14 +474,6 @@ bk_err_t device_cloud_clear_saved_profile(void)
         result = BK_FAIL;
     }
 
-    /* Also drop the keys left by the old firmware, so a long-press reset leaves
-     * no registration data behind in the env area */
-    for (i = 0; i < sizeof(s_legacy_profile_keys) / sizeof(s_legacy_profile_keys[0]); i++) {
-        if (device_cloud_delete_env_key(s_legacy_profile_keys[i]) != BK_OK) {
-            result = BK_FAIL;
-        }
-    }
-
     if (result == BK_OK) {
         LOGI("saved registration profile cleared\r\n");
     } else {
@@ -558,8 +490,6 @@ bk_err_t device_cloud_load_profile_from_flash(device_cloud_profile_config_t *pro
     }
 
     os_memset(profile, 0, sizeof(*profile));
-
-    device_cloud_store_purge_legacy_keys();
 
     if (device_cloud_store_read_profile() != BK_OK) {
         return BK_ERR_NOT_FOUND;
@@ -608,8 +538,6 @@ bk_err_t device_cloud_load_profile_from_flash(device_cloud_profile_config_t *pro
 
 bool device_cloud_is_registered(void)
 {
-    device_cloud_store_purge_legacy_keys();
-
     if (device_cloud_store_read_profile() != BK_OK) {
         return false;
     }
