@@ -3,11 +3,22 @@
 #include <stdbool.h>
 #include <common/bk_err.h>
 
+#include "ipc_device_control.h"
+#include "pt_sd_storage_service.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+typedef void (*pt_device_control_format_done_cb_t)(
+    pt_sd_format_result_t result, void *user);
+
 bk_err_t pt_device_control_init(void);
+/* Shared by CTRL and MQTT; returns once the worker owns the format. */
+ipc_device_ctrl_status_t pt_device_control_format_start(
+    pt_device_control_format_done_cb_t cb, void *user);
+/* Graceful reboot without a CTRL response; caller must answer first. */
+ipc_device_ctrl_status_t pt_device_control_reboot_start(void);
 bk_err_t pt_device_control_set_smart_enabled(bool enabled);
 bk_err_t pt_device_control_get_smart_enabled(bool *enabled);
 bk_err_t pt_device_control_set_alarm_sound_enabled(bool enabled);

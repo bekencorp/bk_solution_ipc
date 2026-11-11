@@ -14,13 +14,10 @@ elseif (CONFIG_INTEGRATION_DOORBELL)
 		src/doorbell_devices.c
 		src/doorbell_cmd.c
 		src/doorbell_jsonrpc.c
-		src/doorbell_capabilities.c
 		src/doorbell_rpc_core.c
 		src/doorbell_rpc_preview.c
 		src/doorbell_rpc_media.c
 		src/doorbell_rpc_device.c
-		src/doorbell_rpc_system.c
-		src/doorbell_rpc_image.c
 		src/doorbell_rpc_playback.c
 		src/bk_smart_config.c
 		src/h264_stream_hub.c

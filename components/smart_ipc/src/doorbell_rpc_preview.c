@@ -17,7 +17,7 @@ bool doorbell_rpc_playback_active(void)
     return (ops != NULL && ops->playback_active != NULL && ops->playback_active());
 }
 
-/* doorbell.preview.start : start live uplink. */
+/* ipc.preview.start : start live uplink. */
 bk_err_t doorbell_rpc_preview_start(cJSON *params, cJSON *id)
 {
     ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_OK;
@@ -48,7 +48,7 @@ bk_err_t doorbell_rpc_preview_start(cJSON *params, cJSON *id)
     return doorbell_rpc_send_ctrl_status(id, status, NULL);
 }
 
-/* doorbell.preview.stop : stop live uplink. */
+/* ipc.preview.stop : stop live uplink. */
 bk_err_t doorbell_rpc_preview_stop(cJSON *params, cJSON *id)
 {
     ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_OK;
@@ -67,7 +67,7 @@ bk_err_t doorbell_rpc_preview_stop(cJSON *params, cJSON *id)
     return doorbell_rpc_send_ctrl_status(id, status, NULL);
 }
 
-/* doorbell.preview.getStatus : result = { "status": "on" | "off" }. */
+/* ipc.preview.getStatus : result = { "status": "on" | "off" }. */
 bk_err_t doorbell_rpc_preview_get_status(cJSON *params, cJSON *id)
 {
     (void)params;

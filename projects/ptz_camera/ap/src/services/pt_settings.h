@@ -115,14 +115,6 @@ bk_err_t pt_settings_set_preset(uint8_t index, const pt_preset_t *in);
 bk_err_t pt_settings_get_cruise(pt_cruise_t *out);
 bk_err_t pt_settings_set_cruise(const pt_cruise_t *in);
 
-/*
- * Write pending changes immediately (synchronous, runs on the caller thread).
- * The background task already debounces for 500 ms, so normal business flows
- * do not need to call this. Use it only when the reply must follow a completed
- * flash write; note that it blocks the calling thread.
- */
-bk_err_t pt_settings_flush(void);
-
 /* Delete all three keys and restore defaults, for factory reset. */
 bk_err_t pt_settings_reset_defaults(void);
 

@@ -39,7 +39,7 @@ void pt_playback_service_cmd_resume(void *params, void *id);
 void pt_playback_service_cmd_stop(void *params, void *id);
 void pt_playback_service_cmd_get_status(void *params, void *id);
 
-/* Whether a playback session is active (used by doorbell.preview.start for live-stream mutual exclusion). */
+/* Whether a playback session is active (used by ipc.preview.start for live-stream mutual exclusion). */
 bool pt_playback_service_is_active(void);
 
 /* Reject new playback sessions during formatting, so a stopped session is not reopened by the client. */

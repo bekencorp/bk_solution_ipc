@@ -22,6 +22,7 @@
 #include "doorbell_keepalive.h"
 #endif
 #include "pt_device_control.h"
+#include "pt_command_core.h"
 #include "pt_state_machine.h"
 #include "prompt_tone.h"
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
@@ -80,6 +81,9 @@ int main(void)
     }
     if (pt_device_control_init() != BK_OK) {
         BK_LOGE(NULL, "pt device control init failed\r\n");
+    }
+    if (pt_command_core_init() != BK_OK) {
+        BK_LOGE(NULL, "pt command core init failed\r\n");
     }
 
     /* Debug config for Multimedia */

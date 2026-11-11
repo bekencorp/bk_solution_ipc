@@ -50,6 +50,7 @@ typedef struct {
     bool record_enable;
     /* Clip delete: request is queued and run serially in reevaluate on pt_state. */
     volatile bool delete_pending;
+    volatile bool delete_active;
     uint32_t delete_count;
     uint32_t *delete_utc;       /* PSRAM copy of utc_start values, owned here */
     ipc_record_mode_t mode;
@@ -728,6 +729,7 @@ bk_err_t pt_record_service_reevaluate(void)
     }
     if (s_record.delete_pending) {
         s_record.delete_pending = false;
+        s_record.delete_active = true;
         do_delete = true;
         delete_count = s_record.delete_count;
         delete_utc = s_record.delete_utc;
@@ -778,6 +780,7 @@ bk_err_t pt_record_service_reevaluate(void)
         }
         psram_free(delete_utc);
         (void)rtos_lock_mutex(&s_record.lock);
+        s_record.delete_active = false;
         LOGI("delete clips: req=%u done=%u\n", (unsigned int)delete_count,
              (unsigned int)deleted);
     }
@@ -808,6 +811,13 @@ bk_err_t pt_record_service_set_format_gate(bool enabled)
     if (!s_record.initialized ||
         rtos_lock_mutex(&s_record.lock) != BK_OK) {
         return BK_ERR_STATE;
+    }
+    /* Mutually exclusive with clip delete: do not start formatting while a delete
+     * is pending or running. */
+    if (enabled &&
+        (s_record.delete_pending || s_record.delete_active)) {
+        (void)rtos_unlock_mutex(&s_record.lock);
+        return BK_ERR_BUSY;
     }
     if (s_record.format_gate != enabled) {
         /* Close the gate before stopping recording, so a motion event cannot reopen a new segment right after the stop. */
@@ -903,6 +913,51 @@ ipc_device_ctrl_status_t pt_record_service_set_enable(bool enabled,
     return status;
 }
 
+ipc_device_ctrl_status_t pt_record_service_set_enable_sync(bool enabled,
+                                                           bool *final_enabled)
+{
+    ipc_device_ctrl_status_t status = IPC_DEVICE_CTRL_OK;
+    bk_err_t ret = BK_OK;
+
+    if (final_enabled == NULL || !s_record.initialized) {
+        return IPC_DEVICE_CTRL_NOT_READY;
+    }
+    if (rtos_lock_mutex(&s_record.lock) != BK_OK) {
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    if (s_record.record_enable == enabled) {
+        status = IPC_DEVICE_CTRL_ALREADY;
+    } else {
+        s_record.record_enable = enabled;
+        if (!enabled) {
+            /* A direct request must not return before the clip is closed. */
+            ret = pt_record_stop_locked(true);
+        }
+    }
+    *final_enabled = s_record.record_enable;
+    (void)rtos_unlock_mutex(&s_record.lock);
+
+    (void)pt_settings_set_u8(PT_SLOT_RECORD_ENABLE, enabled ? 1U : 0U);
+    pt_record_post_reevaluate();
+    if (ret != BK_OK) {
+        return IPC_DEVICE_CTRL_ERROR;
+    }
+    return status;
+}
+
+bool pt_record_service_delete_active(void)
+{
+    bool active;
+
+    if (!s_record.initialized ||
+        rtos_lock_mutex(&s_record.lock) != BK_OK) {
+        return false;
+    }
+    active = s_record.delete_pending || s_record.delete_active;
+    (void)rtos_unlock_mutex(&s_record.lock);
+    return active;
+}
+
 ipc_device_ctrl_status_t pt_record_service_delete_clips(const uint32_t *utc_list,
                                                          uint32_t count,
                                                          uint32_t *out_count)
@@ -914,6 +969,11 @@ ipc_device_ctrl_status_t pt_record_service_delete_clips(const uint32_t *utc_list
 
     if (!s_record.initialized) {
         return IPC_DEVICE_CTRL_NOT_READY;
+    }
+    /* Format and delete are mutually exclusive: reject new delete requests while
+     * formatting. */
+    if (s_record.format_gate) {
+        return IPC_DEVICE_CTRL_BUSY;
     }
     if (utc_list == NULL || count == 0U ||
         count > PT_RECORD_DELETE_CLIPS_MAX) {
@@ -957,6 +1017,13 @@ ipc_device_ctrl_status_t pt_record_service_delete_clips(const uint32_t *utc_list
     }
 
     if (rtos_lock_mutex(&s_record.lock) != BK_OK) {
+        psram_free(copy);
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    /* Serialized with format: the gate may have been set after the early check
+     * and before taking the lock. */
+    if (s_record.format_gate) {
+        (void)rtos_unlock_mutex(&s_record.lock);
         psram_free(copy);
         return IPC_DEVICE_CTRL_BUSY;
     }

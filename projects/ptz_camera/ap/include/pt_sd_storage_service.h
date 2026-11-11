@@ -58,6 +58,9 @@ bk_err_t pt_sd_storage_service_deinit(void);
 pt_sd_status_t pt_sd_storage_get_status(void);
 bool pt_sd_storage_is_ready(void);
 bk_err_t pt_sd_storage_get_info(pt_sd_storage_info_t *info);
+/* Non-blocking snapshot for state reads: capacity values are the last
+ * successfully sampled ones, never waits on fs_lock (delete/format). */
+bk_err_t pt_sd_storage_get_info_cached(pt_sd_storage_info_t *info);
 /* Wait synchronously for the storage task to finish formatting; the calling
  * thread must not hold the record or storage lock. */
 pt_sd_format_result_t pt_sd_storage_format_sync(

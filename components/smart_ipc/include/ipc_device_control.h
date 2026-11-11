@@ -122,11 +122,11 @@ typedef struct {
     ipc_device_ctrl_status_t (*get_alarm_sound)(bool *enabled);
     ipc_device_ctrl_status_t (*set_alarm_sound)(bool enabled,
                                                  bool *final_enabled);
-    /* Record mode (handled by doorbell.record.getMode / setMode). */
+    /* Record mode (served by ipc.config.set field record.mode). */
     ipc_device_ctrl_status_t (*get_record_mode)(ipc_record_mode_t *mode);
     ipc_device_ctrl_status_t (*set_record_mode)(ipc_record_mode_t mode,
                                                 ipc_record_mode_t *final_mode);
-    /* Master record switch (doorbell.record.getEnable / setEnable). */
+    /* Master record switch (served by ipc.config.set field record.enable). */
     ipc_device_ctrl_status_t (*get_record_enable)(bool *enabled);
     ipc_device_ctrl_status_t (*set_record_enable)(bool enabled,
                                                   bool *final_enabled);
@@ -150,7 +150,7 @@ typedef struct {
     void (*playback_resume)(void *params, void *id);
     void (*playback_stop)(void *params, void *id);
     void (*playback_get_status)(void *params, void *id);
-    /* Whether a playback session is active (used by doorbell.preview.start for
+    /* Whether a playback session is active (used by ipc.preview.start for
      * live-stream mutual exclusion). */
     bool (*playback_active)(void);
     /* Query SD card status, capacity and format progress. */

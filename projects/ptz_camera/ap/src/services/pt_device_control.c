@@ -9,10 +9,10 @@
 #include "doorbell_devices.h"
 #include "doorbell_jsonrpc.h"
 #include "doorbell_network_transfer.h"
+#include "device_cloud.h"
 #include "ipc_device_control.h"
 #include "network_transfer.h"
 #include "prompt_tone.h"
-#include "pt_capabilities.h"
 #include "pt_hardware_service.h"
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
@@ -24,6 +24,7 @@
 #include "pt_record_service.h"
 #include "pt_sd_storage_service.h"
 #include "pt_settings.h"
+#include "pt_state_store.h"
 #if CONFIG_VIDEO_OSD
 #include "video_osd.h"
 #endif
@@ -43,6 +44,8 @@ typedef struct {
     bool initialized;
     bool format_active;
     beken_thread_t format_thread;
+    pt_device_control_format_done_cb_t format_done;
+    void *format_done_user;
     bool reboot_pending;
     bool reboot_timer_initialized;
     beken_thread_t reboot_thread;
@@ -80,6 +83,7 @@ static ipc_device_ctrl_status_t pt_device_control_status(bk_err_t ret)
 }
 
 static void pt_device_control_start_resume_locked(void);
+static bool pt_device_control_motion_blocked(void);
 
 static void pt_device_control_resume_timer(void *larg, void *rarg)
 {
@@ -282,7 +286,7 @@ static ipc_device_ctrl_status_t pt_device_control_set_night_vision(
             pt_device_control_night_vision_current();
     }
     LOGI("APP set night vision: request=%d ret=%d final=%d\r\n",
-         (int)mode, ret, (int)current);
+         (int)mode, ret, final_mode != NULL ? (int)*final_mode : -1);
     return pt_device_control_status(ret);
 }
 
@@ -355,8 +359,9 @@ static ipc_device_ctrl_status_t pt_device_control_set_flip(
     }
 
     /* Remapping directions while a motor owner is moving would corrupt the
-     * in-flight step sequence. */
-    if (!pt_ptz_session_can_follow()) {
+     * in-flight step sequence. Privacy already stopped the mechanism, and the
+     * new mapping is applied on the next pipeline start, so it stays writable. */
+    if (!pt_device_control_motion_blocked() && !pt_ptz_session_can_follow()) {
         LOGW("APP set flip rejected: PTZ busy\r\n");
         return IPC_DEVICE_CTRL_BUSY;
     }
@@ -449,10 +454,11 @@ static ipc_device_ctrl_status_t pt_device_control_set_privacy(
 }
 
 /* Privacy keeps the mechanism idle: motion commands are accepted but not
- * executed, while PTZ stop always stays available. */
+ * executed, while PTZ stop always stays available. During entering/exiting or
+ * after a failed transition the pipeline is not trustworthy either. */
 static bool pt_device_control_motion_blocked(void)
 {
-    return pt_privacy_service_is_enabled();
+    return pt_privacy_service_is_active();
 }
 
 static ipc_device_ctrl_status_t pt_device_control_get_alarm_sound(bool *enabled)
@@ -553,8 +559,8 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_move(
     move_direction = pt_motor_view_dir(motor_direction);
 
     if (pt_device_control_motion_blocked()) {
-        LOGI("APP PTZ MOVE ignored: privacy mode\r\n");
-        return IPC_DEVICE_CTRL_OK;
+        LOGI("APP PTZ MOVE rejected: privacy mode\r\n");
+        return IPC_DEVICE_CTRL_PRIVACY;
     }
 
     /* Manual PTZ is a session owner: anything else holding the mechanism is
@@ -642,8 +648,8 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_home(void)
     bk_err_t ret;
 
     if (pt_device_control_motion_blocked()) {
-        LOGI("APP PTZ HOME ignored: privacy mode\r\n");
-        return IPC_DEVICE_CTRL_OK;
+        LOGI("APP PTZ HOME rejected: privacy mode\r\n");
+        return IPC_DEVICE_CTRL_PRIVACY;
     }
 
     /* Home is a manual move: same session owner and the same BUSY answer. */
@@ -815,7 +821,7 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_goto_preset(
     }
     if (pt_device_control_motion_blocked()) {
         LOGI("APP goto preset %u ignored: privacy mode\r\n", index);
-        return IPC_DEVICE_CTRL_OK;
+        return IPC_DEVICE_CTRL_PRIVACY;
     }
 
     ret = pt_ptz_session_preset_goto(index);
@@ -859,10 +865,8 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_set_cruise(
         return IPC_DEVICE_CTRL_INVALID_PARAM;
     }
     if (enabled && pt_device_control_motion_blocked()) {
-        /* Accept the switch without starting the cruise; disabling still
-         * works so the stored schedule can be edited. */
         LOGI("APP set cruise enabled ignored: privacy mode\r\n");
-        return IPC_DEVICE_CTRL_OK;
+        return IPC_DEVICE_CTRL_PRIVACY;
     }
 
     if (enabled) {
@@ -894,7 +898,7 @@ static ipc_device_ctrl_status_t pt_device_control_ptz_calibrate(void)
 
     if (pt_device_control_motion_blocked()) {
         LOGI("APP calibrate ignored: privacy mode\r\n");
-        return IPC_DEVICE_CTRL_OK;
+        return IPC_DEVICE_CTRL_PRIVACY;
     }
 
     ret = pt_ptz_session_calibrate();
@@ -907,7 +911,9 @@ static ipc_device_ctrl_status_t pt_device_control_get_follow(bool *enabled)
     if (enabled == NULL) {
         return IPC_DEVICE_CTRL_INVALID_PARAM;
     }
-    *enabled = pt_person_follow_get_enabled();
+    /* Report the configured value, matching the ptz.follow state field; the
+     * armed state differs while privacy keeps the tracker idle. */
+    *enabled = pt_settings_get_u8(PT_SLOT_FOLLOW_ENABLE) != 0u;
     LOGI("APP get follow: enabled=%u\r\n", *enabled ? 1u : 0u);
     return IPC_DEVICE_CTRL_OK;
 }
@@ -915,30 +921,46 @@ static ipc_device_ctrl_status_t pt_device_control_get_follow(bool *enabled)
 static ipc_device_ctrl_status_t pt_device_control_set_follow(bool enabled,
                                                              bool *final_enabled)
 {
-    bool current = pt_person_follow_get_enabled();
+    bool configured = pt_settings_get_u8(PT_SLOT_FOLLOW_ENABLE) != 0u;
+    bool blocked = pt_device_control_motion_blocked();
 
-    if (enabled && pt_device_control_motion_blocked()) {
-        /* No frames while privacy is on: keep the switch off and report the
-         * current value. Disabling stays available. */
-        if (final_enabled != NULL) {
-            *final_enabled = current;
+    if (configured == enabled) {
+        /* Keep the configured value authoritative: re-apply it to the runtime
+         * switch, unless privacy keeps the tracker disarmed. */
+        if (!blocked || !enabled) {
+            pt_person_follow_set_enabled(enabled);
         }
-        LOGI("APP set follow ignored: privacy mode\r\n");
-        return IPC_DEVICE_CTRL_OK;
+        if (final_enabled != NULL) {
+            *final_enabled = enabled;
+        }
+        LOGI("APP set follow: already %u\r\n", enabled ? 1u : 0u);
+        return IPC_DEVICE_CTRL_ALREADY;
     }
 
-    if (current == enabled) {
+    if (pt_settings_set_u8(PT_SLOT_FOLLOW_ENABLE, enabled ? 1u : 0u) != BK_OK) {
         if (final_enabled != NULL) {
-            *final_enabled = current;
+            *final_enabled = configured;
         }
-        LOGI("APP set follow: already %u\r\n", current ? 1u : 0u);
-        return IPC_DEVICE_CTRL_ALREADY;
+        LOGE("APP set follow: persist failed\r\n");
+        return IPC_DEVICE_CTRL_ERROR;
+    }
+
+    if (blocked) {
+        /* Persist the target but do not arm the tracker while the pipeline is
+         * unavailable; privacy exit re-applies the setting. */
+        if (!enabled) {
+            pt_person_follow_set_enabled(false);
+        }
+        if (final_enabled != NULL) {
+            *final_enabled = enabled;
+        }
+        LOGI("APP set follow deferred: privacy active\r\n");
+        return IPC_DEVICE_CTRL_OK;
     }
 
     /* Stop the in-flight follow pulse immediately when disabled and clear the sampling
      * state; once re-enabled, samples accumulate again from the next frame. */
     pt_person_follow_set_enabled(enabled);
-    (void)pt_settings_set_u8(PT_SLOT_FOLLOW_ENABLE, enabled ? 1 : 0);
     if (final_enabled != NULL) {
         *final_enabled = pt_person_follow_get_enabled();
     }
@@ -972,68 +994,130 @@ static void pt_device_control_disconnected(void)
     (void)rtos_unlock_mutex(&s_control.lock);
 }
 
-static void pt_device_control_format_progress_notify(uint8_t progress,
-                                                       const char *status)
-{
-    cJSON *params = cJSON_CreateObject();
-
-    if (params == NULL) {
-        return;
-    }
-    cJSON_AddNumberToObject(params, "progress", (double)progress);
-    cJSON_AddStringToObject(params, "status", status);
-    (void)doorbell_jsonrpc_send_notify("doorbell.notify.storage.formatProgress",
-                                       params);
-}
-
 static void pt_device_control_format_progress_cb(uint8_t progress, void *user_data)
 {
-    uint8_t *last_progress = (uint8_t *)user_data;
-
-    if (last_progress != NULL) {
-        *last_progress = progress;
-    }
-    pt_device_control_format_progress_notify(progress, "formatting");
+    (void)progress;
+    (void)user_data;
+    pt_state_store_notify_command_field("storage.formatting");
+    pt_state_store_notify_command_field("storage.progress");
 }
 
 static void pt_device_control_format_worker(void *arg)
 {
     pt_sd_format_result_t result = PT_SD_FORMAT_ERR_STATE;
-    uint8_t progress = 0U;
+    pt_device_control_format_done_cb_t done = NULL;
+    void *user = NULL;
     bk_err_t ret;
 
     (void)arg;
     /* s_control.lock is not held during any wait, avoiding a deadlock with the status callbacks. */
     pt_playback_service_set_format_gate(true);
-    ret = pt_playback_service_stop();
+    /* Claim STORAGE atomically first (clip delete returns BUSY when accepted or
+     * running), then stop playback. */
+    ret = pt_record_service_set_format_gate(true);
     if (ret == BK_OK) {
-        ret = pt_record_service_set_format_gate(true);
+        ret = pt_playback_service_stop();
         if (ret == BK_OK) {
             result = pt_sd_storage_format_sync(
-                    pt_device_control_format_progress_cb, &progress);
+                    pt_device_control_format_progress_cb, NULL);
+        } else {
+            LOGE("format aborted: playback stop failed ret=%d\r\n", ret);
         }
         /* The gate may already be set even when the stop failed, so clear it unconditionally. */
         (void)pt_record_service_set_format_gate(false);
+    } else if (ret == BK_ERR_BUSY) {
+        LOGW("format aborted: delete clips busy\r\n");
+        result = PT_SD_FORMAT_ERR_BUSY;
     } else {
-        LOGE("format aborted: playback stop failed ret=%d\r\n", ret);
+        LOGE("format aborted: record gate failed ret=%d\r\n", ret);
+        result = PT_SD_FORMAT_ERR_STATE;
     }
     pt_playback_service_set_format_gate(false);
 
     LOGI("SD format finished result=%d\r\n", result);
-    if (result == PT_SD_FORMAT_OK) {
-        pt_device_control_format_progress_notify(100U, "done");
-    } else {
-        pt_device_control_format_progress_notify(progress, "failed");
-    }
+    pt_state_store_notify_command_field("storage.formatting");
+    pt_state_store_notify_command_field("storage.progress");
+    pt_state_store_notify_command_field("storage.status");
+    /* Push the final formatting/progress/status, then reply, so both revisions
+     * align. */
+    pt_state_store_flush();
+
     if (rtos_lock_mutex(&s_control.lock) == BK_OK) {
+        done = s_control.format_done;
+        user = s_control.format_done_user;
+        s_control.format_done = NULL;
+        s_control.format_done_user = NULL;
         s_control.format_active = false;
         s_control.format_thread = NULL;
         (void)rtos_unlock_mutex(&s_control.lock);
     } else {
+        done = s_control.format_done;
+        user = s_control.format_done_user;
+        s_control.format_done = NULL;
+        s_control.format_done_user = NULL;
         s_control.format_active = false;
         s_control.format_thread = NULL;
     }
+    if (done != NULL) {
+        done(result, user);
+    }
     rtos_delete_thread(NULL);
+}
+
+ipc_device_ctrl_status_t pt_device_control_format_start(
+    pt_device_control_format_done_cb_t cb, void *user)
+{
+    bk_err_t ret;
+
+    if (!s_control.initialized) {
+        return IPC_DEVICE_CTRL_NOT_READY;
+    }
+    if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
+        return IPC_DEVICE_CTRL_ERROR;
+    }
+    if (s_control.format_active) {
+        (void)rtos_unlock_mutex(&s_control.lock);
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    if (pt_privacy_service_is_active()) {
+        (void)rtos_unlock_mutex(&s_control.lock);
+        return IPC_DEVICE_CTRL_PRIVACY;
+    }
+    if (pt_record_service_delete_active()) {
+        /* Format and delete are mutually exclusive: reject formatting while a
+         * delete is pending or running. */
+        (void)rtos_unlock_mutex(&s_control.lock);
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    if (pt_sd_storage_get_status() != PT_SD_STATUS_READY) {
+        (void)rtos_unlock_mutex(&s_control.lock);
+        return IPC_DEVICE_CTRL_NOT_READY;
+    }
+
+    s_control.format_active = true;
+    s_control.format_done = cb;
+    s_control.format_done_user = user;
+    ret = rtos_create_thread(&s_control.format_thread,
+                             BEKEN_DEFAULT_WORKER_PRIORITY,
+                             "pt_fmt",
+                             pt_device_control_format_worker,
+                             PT_FORMAT_THREAD_STACK,
+                             NULL);
+    if (ret != BK_OK) {
+        s_control.format_done = NULL;
+        s_control.format_done_user = NULL;
+        s_control.format_active = false;
+        s_control.format_thread = NULL;
+    }
+    (void)rtos_unlock_mutex(&s_control.lock);
+
+    if (ret != BK_OK) {
+        LOGE("create format worker failed ret=%d\r\n", ret);
+        return IPC_DEVICE_CTRL_ERROR;
+    }
+    /* The initial progress is pushed by the format worker after the state switches
+     * to FORMATTING, avoiding a formatting=false -> true flicker. */
+    return IPC_DEVICE_CTRL_OK;
 }
 
 static const char *pt_device_control_storage_status_name(pt_sd_status_t status)
@@ -1080,53 +1164,22 @@ static void pt_device_control_storage_get_info(void *params, void *id)
 static void pt_device_control_storage_format(void *params, void *id)
 {
     cJSON *json_id = (cJSON *)id;
+    ipc_device_ctrl_status_t status;
     cJSON *result;
-    bk_err_t ret;
 
     (void)params;
+    status = pt_device_control_format_start(NULL, NULL);
+    if (status != IPC_DEVICE_CTRL_OK) {
+        (void)doorbell_rpc_send_ctrl_status(json_id, status, NULL);
+        return;
+    }
+
     result = cJSON_CreateObject();
     if (result == NULL) {
         (void)doorbell_rpc_send_error(json_id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
         return;
     }
     cJSON_AddBoolToObject(result, "accepted", true);
-
-    if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
-        cJSON_Delete(result);
-        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
-        return;
-    }
-    if (s_control.format_active) {
-        (void)rtos_unlock_mutex(&s_control.lock);
-        cJSON_Delete(result);
-        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_BUSY, NULL);
-        return;
-    }
-    if (pt_sd_storage_get_status() != PT_SD_STATUS_READY) {
-        (void)rtos_unlock_mutex(&s_control.lock);
-        cJSON_Delete(result);
-        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_NOT_READY, NULL);
-        return;
-    }
-    s_control.format_active = true;
-    ret = rtos_create_thread(&s_control.format_thread,
-                             BEKEN_DEFAULT_WORKER_PRIORITY,
-                             "pt_fmt",
-                             pt_device_control_format_worker,
-                             PT_FORMAT_THREAD_STACK,
-                             NULL);
-    if (ret != BK_OK) {
-        s_control.format_active = false;
-        s_control.format_thread = NULL;
-    }
-    (void)rtos_unlock_mutex(&s_control.lock);
-
-    if (ret != BK_OK) {
-        LOGE("create format worker failed ret=%d\r\n", ret);
-        cJSON_Delete(result);
-        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
-        return;
-    }
     (void)doorbell_rpc_send_result(json_id, result);
 }
 
@@ -1156,6 +1209,7 @@ static void pt_device_control_reboot_worker(void *arg)
 
     /* Leave time to send the CTRL reply; the watchdog budget covers this delay too. */
     rtos_delay_milliseconds(PT_REBOOT_RESPONSE_DELAY_MS);
+    (void)device_cloud_wait_publish_drained(1000U);
     (void)doorbell_video_transfer_turn_off();
     pt_playback_service_set_format_gate(true);
     (void)pt_playback_service_stop();
@@ -1174,30 +1228,19 @@ static void pt_device_control_reboot_worker(void *arg)
     rtos_delete_thread(NULL);
 }
 
-static void pt_device_control_reboot(void *params, void *id)
+static ipc_device_ctrl_status_t pt_device_control_reboot_prepare(void)
 {
-    cJSON *json_id = (cJSON *)id;
-    cJSON *result;
     bk_err_t ret;
 
-    (void)params;
-    result = cJSON_CreateObject();
-    if (result == NULL) {
-        (void)doorbell_rpc_send_error(json_id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
-        return;
+    if (!s_control.initialized) {
+        return IPC_DEVICE_CTRL_NOT_READY;
     }
-    cJSON_AddBoolToObject(result, "accepted", true);
-
     if (rtos_lock_mutex(&s_control.lock) != BK_OK) {
-        cJSON_Delete(result);
-        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
-        return;
+        return IPC_DEVICE_CTRL_ERROR;
     }
     if (s_control.reboot_pending) {
         (void)rtos_unlock_mutex(&s_control.lock);
-        cJSON_Delete(result);
-        (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_BUSY, NULL);
-        return;
+        return IPC_DEVICE_CTRL_BUSY;
     }
     if (!s_control.reboot_timer_initialized) {
         ret = rtos_init_oneshot_timer(
@@ -1205,17 +1248,19 @@ static void pt_device_control_reboot(void *params, void *id)
             pt_device_control_reboot_timeout, NULL, NULL);
         if (ret != BK_OK) {
             (void)rtos_unlock_mutex(&s_control.lock);
-            cJSON_Delete(result);
-            (void)doorbell_rpc_send_ctrl_status(json_id, IPC_DEVICE_CTRL_ERROR, NULL);
-            return;
+            return IPC_DEVICE_CTRL_ERROR;
         }
         s_control.reboot_timer_initialized = true;
     }
     s_control.reboot_pending = true;
     (void)rtos_unlock_mutex(&s_control.lock);
+    return IPC_DEVICE_CTRL_OK;
+}
 
-    /* Reply first, then shut down the network asynchronously; never reboot directly on the RPC call stack. */
-    (void)doorbell_rpc_send_result(json_id, result);
+static void pt_device_control_reboot_spawn(void)
+{
+    bk_err_t ret;
+
     ret = rtos_create_thread(&s_control.reboot_thread,
                              BEKEN_DEFAULT_WORKER_PRIORITY,
                              "pt_reboot",
@@ -1231,6 +1276,40 @@ static void pt_device_control_reboot(void *params, void *id)
     }
 }
 
+ipc_device_ctrl_status_t pt_device_control_reboot_start(void)
+{
+    ipc_device_ctrl_status_t status = pt_device_control_reboot_prepare();
+
+    if (status == IPC_DEVICE_CTRL_OK) {
+        pt_device_control_reboot_spawn();
+    }
+    return status;
+}
+
+static void pt_device_control_reboot(void *params, void *id)
+{
+    cJSON *json_id = (cJSON *)id;
+    ipc_device_ctrl_status_t status;
+    cJSON *result;
+
+    (void)params;
+    status = pt_device_control_reboot_prepare();
+    if (status != IPC_DEVICE_CTRL_OK) {
+        (void)doorbell_rpc_send_ctrl_status(json_id, status, NULL);
+        return;
+    }
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        (void)doorbell_rpc_send_error(json_id, DB_RPC_ERR_INTERNAL, "no mem", NULL);
+        return;
+    }
+    cJSON_AddBoolToObject(result, "accepted", true);
+    /* Reply first, then tear down the network asynchronously; never reboot directly
+     * from the RPC call stack. */
+    (void)doorbell_rpc_send_result(json_id, result);
+    pt_device_control_reboot_spawn();
+}
+
 static const ipc_device_control_ops_t s_ipc_control_ops = {
     .get_smart_light = pt_device_control_get_smart,
     .set_smart_light = pt_device_control_set_smart,
@@ -1244,7 +1323,7 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .set_anti_flicker = pt_device_control_set_anti_flicker,
     .get_privacy = pt_device_control_get_privacy,
     .set_privacy = pt_device_control_set_privacy,
-    .privacy_enabled = pt_privacy_service_is_enabled,
+    .privacy_enabled = pt_privacy_service_is_active,
     .ptz_move = pt_device_control_ptz_move,
     .ptz_stop = pt_device_control_ptz_stop,
     .ptz_home = pt_device_control_ptz_home,
@@ -1309,9 +1388,6 @@ bk_err_t pt_device_control_init(void)
         (void)rtos_deinit_mutex(&s_control.lock);
         return ret;
     }
-    /* Capability table registration failure is only logged and does not block startup;
-     * if the callback is unregistered, lanPreviewReady sends only the original fields. */
-    (void)pt_capabilities_register();
     /* Follow switch is restored from the persisted config (default off); the other
      * switches are restored by their own services during init */
     pt_person_follow_set_enabled(pt_settings_get_u8(PT_SLOT_FOLLOW_ENABLE) != 0);

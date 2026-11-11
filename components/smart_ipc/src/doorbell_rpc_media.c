@@ -34,7 +34,7 @@ static int db_parse_codec_fmt(const char *s, uint8_t *out)
 
 /* ---------------- audio ---------------- */
 
-/* doorbell.audio.turnOn : open two-way voice. All params optional. */
+/* ipc.audio.turnOn : open two-way voice. All params optional. */
 bk_err_t doorbell_rpc_audio_turn_on(cJSON *params, cJSON *id)
 {
     if (doorbell_rpc_privacy_enabled())
@@ -100,7 +100,7 @@ bk_err_t doorbell_rpc_audio_turn_on(cJSON *params, cJSON *id)
 #endif
 }
 
-/* doorbell.audio.turnOff */
+/* ipc.audio.turnOff */
 bk_err_t doorbell_rpc_audio_turn_off(cJSON *params, cJSON *id)
 {
     (void)params;

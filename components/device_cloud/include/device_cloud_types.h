@@ -59,12 +59,6 @@ typedef void (*device_cloud_upload_url_cb_t)(bk_err_t result,
 typedef void (*device_cloud_upload_done_cb_t)(bk_err_t result,
                                               void *user_data);
 
-/* Return the read-only JSON fragment to append to lanPreviewReady. It must start
- * with ',', for example ,"bitmap":["0x0100305F"],"options":[{...}].
- * NULL means no capability fields are sent this time. The callback must not
- * block and must not modify the returned buffer. */
-typedef const char *(*device_cloud_capabilities_cb_t)(void);
-
 #ifdef __cplusplus
 }
 #endif

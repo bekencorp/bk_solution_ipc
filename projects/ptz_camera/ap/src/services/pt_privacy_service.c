@@ -8,6 +8,7 @@
 
 #include "pt_settings.h"
 #include "pt_state_machine.h"
+#include "pt_state_store.h"
 
 #define TAG "pt_privacy"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -19,7 +20,7 @@
 
 typedef struct {
     bool initialized;
-    bool transitioning;
+    volatile pt_privacy_state_t state;
     bk_err_t result;
     beken_mutex_t lock;
     beken_semaphore_t done_sem;
@@ -27,9 +28,35 @@ typedef struct {
 
 static pt_privacy_service_ctx_t s_privacy;
 
+static const char *const s_privacy_state_names[] = {
+    [PT_PRIVACY_STATE_IDLE] = "idle",
+    [PT_PRIVACY_STATE_ENTERING] = "entering",
+    [PT_PRIVACY_STATE_EXITING] = "exiting",
+    [PT_PRIVACY_STATE_ERROR] = "error",
+};
+
+const char *pt_privacy_service_state_name(pt_privacy_state_t state)
+{
+    if (state > PT_PRIVACY_STATE_ERROR) {
+        return "error";
+    }
+    return s_privacy_state_names[state];
+}
+
 bool pt_privacy_service_is_enabled(void)
 {
     return pt_settings_get_u8(PT_SLOT_PRIVACY_ENABLE) != 0;
+}
+
+bool pt_privacy_service_is_active(void)
+{
+    return pt_privacy_service_is_enabled() ||
+           s_privacy.state != PT_PRIVACY_STATE_IDLE;
+}
+
+pt_privacy_state_t pt_privacy_service_get_state(void)
+{
+    return s_privacy.state;
 }
 
 bk_err_t pt_privacy_service_init(void)
@@ -63,42 +90,34 @@ void pt_privacy_service_notify_result(bk_err_t result)
         return;
     }
 
-    if (rtos_lock_mutex(&s_privacy.lock) == BK_OK) {
-        s_privacy.result = result;
-        (void)rtos_unlock_mutex(&s_privacy.lock);
+    if (rtos_lock_mutex(&s_privacy.lock) != BK_OK) {
+        return;
     }
+    if (s_privacy.state != PT_PRIVACY_STATE_ENTERING &&
+        s_privacy.state != PT_PRIVACY_STATE_EXITING) {
+        /* Timed-out transition: the caller already reported error. */
+        (void)rtos_unlock_mutex(&s_privacy.lock);
+        return;
+    }
+
+    s_privacy.result = result;
+    s_privacy.state = (result == BK_OK) ? PT_PRIVACY_STATE_IDLE :
+                                          PT_PRIVACY_STATE_ERROR;
+    (void)rtos_unlock_mutex(&s_privacy.lock);
+
+    pt_state_store_notify_command_field("image.privacyState");
     (void)rtos_set_semaphore(&s_privacy.done_sem);
 }
 
-/* Clear the busy flag and report the stored transition result. */
-static bk_err_t pt_privacy_service_finish(void)
+static void pt_privacy_service_notify_setting(void)
 {
-    bk_err_t result = BK_FAIL;
-
-    if (rtos_lock_mutex(&s_privacy.lock) != BK_OK) {
-        return BK_FAIL;
-    }
-    result = s_privacy.result;
-    s_privacy.transitioning = false;
-    (void)rtos_unlock_mutex(&s_privacy.lock);
-    return result;
-}
-
-static bk_err_t pt_privacy_service_persist(bool enabled)
-{
-    bk_err_t ret;
-
-    ret = pt_settings_set_u8(PT_SLOT_PRIVACY_ENABLE, enabled ? 1 : 0);
-    if (ret != BK_OK) {
-        return ret;
-    }
-    /* Privacy is a safety setting: do not leave it in the debounce queue. */
-    return pt_settings_flush();
+    pt_state_store_notify_command_field("image.privacyState");
 }
 
 bk_err_t pt_privacy_service_set(bool enabled)
 {
     bool previous;
+    bool runtime;
     bk_err_t ret;
 
     if (!s_privacy.initialized) {
@@ -108,60 +127,90 @@ bk_err_t pt_privacy_service_set(bool enabled)
     if (rtos_lock_mutex(&s_privacy.lock) != BK_OK) {
         return BK_ERR_BUSY;
     }
-    if (s_privacy.transitioning) {
+    if (s_privacy.state == PT_PRIVACY_STATE_ENTERING ||
+        s_privacy.state == PT_PRIVACY_STATE_EXITING) {
         (void)rtos_unlock_mutex(&s_privacy.lock);
         LOGW("set rejected: transition in progress\r\n");
         return BK_ERR_BUSY;
     }
-    previous = pt_settings_get_u8(PT_SLOT_PRIVACY_ENABLE) != 0;
-    if (previous == enabled) {
+    previous = pt_privacy_service_is_enabled();
+    if (previous == enabled && s_privacy.state == PT_PRIVACY_STATE_IDLE) {
         (void)rtos_unlock_mutex(&s_privacy.lock);
         return BK_OK;
     }
-    /* Drop a completion left over from a previously timed-out transition. */
+
+    /* Drop a completion left over from a previous transition. */
     (void)rtos_get_semaphore(&s_privacy.done_sem, 0);
-    s_privacy.transitioning = true;
+    s_privacy.state = enabled ? PT_PRIVACY_STATE_ENTERING :
+                                PT_PRIVACY_STATE_EXITING;
     s_privacy.result = BK_FAIL;
+    runtime = pt_state_machine_get_state() == PT_STATE_WORKING;
     (void)rtos_unlock_mutex(&s_privacy.lock);
 
-    ret = pt_privacy_service_persist(enabled);
+    /* Commit first: the RAM value is authoritative even if the runtime
+     * transition fails below. Flash persistence is handled by pt_settings. */
+    ret = pt_settings_set_u8(PT_SLOT_PRIVACY_ENABLE, enabled ? 1 : 0);
     if (ret != BK_OK) {
-        (void)pt_privacy_service_persist(previous);
-        goto out;
+        LOGE("persist target=%u failed: %d\r\n", enabled ? 1u : 0u, ret);
+        goto fail;
     }
+    /* commit-first: the target config value is already committed; the revision is
+     * bumped by the entering/exiting state push (matching the design example, so
+     * commit and push do not each add one and make the APP see a gap). */
+    pt_privacy_service_notify_setting();
 
-    if (pt_state_machine_get_state() != PT_STATE_WORKING) {
-        /* No capture pipeline to tear down yet; the persisted flag is applied
-         * the next time monitoring starts. */
+    if (!runtime) {
+        /* No capture pipeline to rebuild; the setting is applied on the next
+         * monitoring start. */
         LOGI("enabled=%u stored, pipeline not running\r\n",
              enabled ? 1u : 0u);
-        ret = BK_OK;
-        goto out;
+        if (rtos_lock_mutex(&s_privacy.lock) == BK_OK) {
+            s_privacy.state = PT_PRIVACY_STATE_IDLE;
+            (void)rtos_unlock_mutex(&s_privacy.lock);
+        }
+        pt_privacy_service_notify_setting();
+        return BK_OK;
     }
 
+    /* Push entering/exiting before starting the transition so progress precedes
+     * the final result. */
+    pt_state_store_flush();
     ret = pt_state_machine_post_simple_event(enabled ? PT_EVT_PRIVACY_ENTER :
                                                       PT_EVT_PRIVACY_EXIT);
     if (ret != BK_OK) {
-        (void)pt_privacy_service_persist(previous);
-        goto out;
+        LOGE("post privacy event failed: %d\r\n", ret);
+        goto fail;
     }
 
     ret = rtos_get_semaphore(&s_privacy.done_sem,
                              PT_PRIVACY_TRANSITION_TIMEOUT_MS);
     if (ret != BK_OK) {
         LOGE("transition timeout\r\n");
-        ret = BK_ERR_TIMEOUT;
-        goto out;
+        if (rtos_lock_mutex(&s_privacy.lock) == BK_OK) {
+            if (s_privacy.state == PT_PRIVACY_STATE_ENTERING ||
+                s_privacy.state == PT_PRIVACY_STATE_EXITING) {
+                s_privacy.state = PT_PRIVACY_STATE_ERROR;
+                pt_state_store_notify_command_field("image.privacyState");
+            }
+            (void)rtos_unlock_mutex(&s_privacy.lock);
+        }
+        return BK_ERR_TIMEOUT;
     }
 
-    ret = pt_privacy_service_finish();
+    if (rtos_lock_mutex(&s_privacy.lock) != BK_OK) {
+        return BK_FAIL;
+    }
+    ret = s_privacy.result;
+    (void)rtos_unlock_mutex(&s_privacy.lock);
+
     LOGI("enabled=%u result=%d\r\n", enabled ? 1u : 0u, ret);
     return ret;
 
-out:
+fail:
     if (rtos_lock_mutex(&s_privacy.lock) == BK_OK) {
-        s_privacy.transitioning = false;
+        s_privacy.state = PT_PRIVACY_STATE_ERROR;
         (void)rtos_unlock_mutex(&s_privacy.lock);
     }
+    pt_state_store_notify_command_field("image.privacyState");
     return ret;
 }

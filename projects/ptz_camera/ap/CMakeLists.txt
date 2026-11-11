@@ -11,7 +11,6 @@ set(srcs
     ap_cli.c
     src/services/pt_state_machine.c
     src/services/pt_device_control.c
-    src/services/pt_capabilities.c
     src/services/pt_settings.c
     src/services/pt_privacy_service.c
     src/services/pt_hardware_service.c
@@ -22,6 +21,8 @@ set(srcs
     src/services/pt_record_service.c
     src/services/pt_playback_service.c
     src/services/pt_ptz_session.c
+    src/services/pt_state_store.c
+    src/services/pt_command_core.c
     src/modules/pt_motor.c
     src/modules/pt_person_follow.c
 )

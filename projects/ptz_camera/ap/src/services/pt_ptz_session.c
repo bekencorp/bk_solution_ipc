@@ -10,7 +10,9 @@
 #include <os/os.h>
 
 #include "pt_motor.h"
+#include "pt_privacy_service.h"
 #include "pt_settings.h"
+#include "pt_state_store.h"
 
 #define TAG "pt_ptz"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -50,6 +52,9 @@ static volatile pt_ptz_job_t s_job;
 static volatile uint8_t s_job_index;
 static volatile bool s_cruise_stop;
 static volatile bool s_cruise_active;
+static volatile bool s_abort;
+static const char *s_last_error = "none";
+static pt_ptz_done_cb_t s_done_cb;
 static pt_ptz_cruise_ctx_t s_cruise;
 
 static void pt_ptz_session_wake(void)
@@ -152,53 +157,126 @@ static bool pt_ptz_session_window_active(const pt_cruise_t *windows)
     return false;
 }
 
-static void pt_ptz_session_do_calibration(void)
+/* Interruptible idle wait: privacy abort and cruise stop must not wait for the
+ * full motor timeout. */
+static bk_err_t pt_ptz_session_wait_idle(uint32_t timeout_ms, bool cruise)
+{
+    pt_motor_pos_t pos;
+    uint32_t waited = 0u;
+
+    while (waited < timeout_ms) {
+        if (pt_motor_get_pos(&pos) != BK_OK) {
+            return BK_ERR_STATE;
+        }
+        if (!pos.pan_running && !pos.tilt_running) {
+            return BK_OK;
+        }
+        if (s_abort || (cruise && s_cruise_stop)) {
+            return BK_ERR_BUSY;
+        }
+        rtos_delay_milliseconds(PT_PTZ_WORKER_POLL_MS);
+        waited += PT_PTZ_WORKER_POLL_MS;
+    }
+    return BK_ERR_TIMEOUT;
+}
+
+static bool pt_ptz_session_delay(uint32_t delay_ms, bool cruise)
+{
+    uint32_t waited = 0u;
+
+    while (waited < delay_ms) {
+        if (s_abort || (cruise && s_cruise_stop)) {
+            return false;
+        }
+        rtos_delay_milliseconds(PT_PTZ_WORKER_POLL_MS);
+        waited += PT_PTZ_WORKER_POLL_MS;
+    }
+    return true;
+}
+
+static pt_ptz_result_t pt_ptz_session_do_calibration(void)
 {
     pt_motor_pos_t saved;
     bk_err_t ret;
+    pt_ptz_result_t result = PT_PTZ_RESULT_OK;
 
     if (pt_motor_get_pos(&saved) != BK_OK) {
-        LOGE("calibration skipped: motor not ready\r\n");
-        return;
+        s_last_error = "internal";
+        return PT_PTZ_RESULT_FAILED;
     }
 
     LOGI("calibration start: saved pan=%d tilt=%d\r\n", saved.pan, saved.tilt);
     pt_motor_set_self_check_fast(true);
     ret = pt_motor_self_check();
     if (ret == BK_OK) {
-        ret = pt_motor_wait_idle(PT_PTZ_CALIB_TIMEOUT_MS);
+        ret = pt_ptz_session_wait_idle(PT_PTZ_CALIB_TIMEOUT_MS, false);
     }
     if (ret == BK_OK) {
         ret = pt_motor_go_pos(saved.pan, saved.tilt);
     }
     if (ret == BK_OK) {
-        ret = pt_motor_wait_idle(PT_PTZ_CALIB_TIMEOUT_MS);
+        ret = pt_ptz_session_wait_idle(PT_PTZ_CALIB_TIMEOUT_MS, false);
     }
     pt_motor_set_self_check_fast(false);
 
-    if (ret != BK_OK) {
-        LOGW("calibration finished with error: %d\r\n", ret);
+    if (ret == BK_ERR_BUSY) {
+        s_last_error = "calibration_interrupted";
+        result = PT_PTZ_RESULT_INTERRUPTED;
+    } else if (ret == BK_ERR_TIMEOUT) {
+        s_last_error = "calibration_timeout";
+        result = PT_PTZ_RESULT_TIMEOUT;
+    } else if (ret != BK_OK) {
+        s_last_error = "internal";
+        result = PT_PTZ_RESULT_FAILED;
     } else {
+        s_last_error = "none";
         LOGI("calibration done: pan=%d tilt=%d\r\n", saved.pan, saved.tilt);
     }
+
+    if (result != PT_PTZ_RESULT_OK) {
+        /* A timed-out/interrupted sweep must not keep the motor running after
+         * the state is released. */
+        (void)pt_motor_stop();
+        LOGW("calibration aborted: %d\r\n", (int)result);
+    }
+    return result;
 }
 
-static void pt_ptz_session_do_goto_preset(uint8_t index)
+static pt_ptz_result_t pt_ptz_session_do_goto_preset(uint8_t index)
 {
     pt_preset_t preset;
     bk_err_t ret;
 
     if (pt_settings_get_preset(index, &preset) != BK_OK || preset.used == 0u) {
         LOGE("gotoPreset %u rejected: slot is empty\r\n", index);
-        return;
+        s_last_error = "preset_failed";
+        return PT_PTZ_RESULT_FAILED;
     }
 
     ret = pt_motor_go_pos(preset.pan, preset.tilt);
     if (ret == BK_OK) {
-        (void)pt_motor_wait_idle(PT_PTZ_MOVE_TIMEOUT_MS);
+        ret = pt_ptz_session_wait_idle(PT_PTZ_MOVE_TIMEOUT_MS, false);
     }
     LOGI("gotoPreset %u: pan=%u tilt=%u ret=%d\r\n",
          index, preset.pan, preset.tilt, ret);
+
+    if (ret == BK_ERR_BUSY) {
+        s_last_error = "preset_interrupted";
+        (void)pt_motor_stop();
+        return PT_PTZ_RESULT_INTERRUPTED;
+    }
+    if (ret == BK_ERR_TIMEOUT) {
+        s_last_error = "preset_timeout";
+        (void)pt_motor_stop();
+        return PT_PTZ_RESULT_TIMEOUT;
+    }
+    if (ret != BK_OK) {
+        s_last_error = "internal";
+        (void)pt_motor_stop();
+        return PT_PTZ_RESULT_FAILED;
+    }
+    s_last_error = "none";
+    return PT_PTZ_RESULT_OK;
 }
 
 static void pt_ptz_session_cruise_preset(void)
@@ -220,14 +298,17 @@ static void pt_ptz_session_cruise_preset(void)
         /* Nothing stored yet: retry later instead of spinning. Detect nothing
          * while the motor stays still. */
         s_cruise_active = false;
-        rtos_delay_milliseconds(PT_PTZ_CRUISE_RETRY_MS);
+        (void)pt_ptz_session_delay(PT_PTZ_CRUISE_RETRY_MS, true);
         return;
     }
 
     s_cruise.preset_idx = next;
     (void)pt_motor_go_pos(preset.pan, preset.tilt);
-    (void)pt_motor_wait_idle(PT_PTZ_MOVE_TIMEOUT_MS);
-    rtos_delay_milliseconds(PT_PTZ_CRUISE_DWELL_MS);
+    if (pt_ptz_session_wait_idle(PT_PTZ_MOVE_TIMEOUT_MS, true) != BK_OK) {
+        (void)pt_motor_stop();
+        return;
+    }
+    (void)pt_ptz_session_delay(PT_PTZ_CRUISE_DWELL_MS, true);
 }
 
 static void pt_ptz_session_cruise_panorama(void)
@@ -237,7 +318,7 @@ static void pt_ptz_session_cruise_panorama(void)
     int target;
 
     if (pt_motor_get_pos(&pos) != BK_OK) {
-        rtos_delay_milliseconds(PT_PTZ_CRUISE_RETRY_MS);
+        (void)pt_ptz_session_delay(PT_PTZ_CRUISE_RETRY_MS, true);
         return;
     }
 
@@ -261,8 +342,11 @@ static void pt_ptz_session_cruise_panorama(void)
     }
 
     (void)pt_motor_go_pos(target, tilt);
-    (void)pt_motor_wait_idle(PT_PTZ_MOVE_TIMEOUT_MS);
-    rtos_delay_milliseconds(PT_PTZ_CRUISE_DWELL_MS);
+    if (pt_ptz_session_wait_idle(PT_PTZ_MOVE_TIMEOUT_MS, true) != BK_OK) {
+        (void)pt_motor_stop();
+        return;
+    }
+    (void)pt_ptz_session_delay(PT_PTZ_CRUISE_DWELL_MS, true);
 }
 
 static void pt_ptz_session_do_cruise_step(void)
@@ -275,7 +359,7 @@ static void pt_ptz_session_do_cruise_step(void)
         /* Outside the schedule: give the mechanism back so manual PTZ is
          * available again. The worker re-acquires it when the window opens. */
         pt_ptz_session_leave(PT_PTZ_STATE_CRUISE);
-        rtos_delay_milliseconds(PT_PTZ_CRUISE_RETRY_MS);
+        (void)pt_ptz_session_delay(PT_PTZ_CRUISE_RETRY_MS, true);
         return;
     }
 
@@ -293,7 +377,8 @@ static bool pt_ptz_session_cruise_due(void)
 {
     pt_cruise_t windows;
 
-    if (s_cruise_stop || pt_settings_get_u8(PT_SLOT_CRUISE_ENABLE) == 0u) {
+    if (s_cruise_stop || pt_privacy_service_is_active() ||
+        pt_settings_get_u8(PT_SLOT_CRUISE_ENABLE) == 0u) {
         return false;
     }
     if (pt_settings_get_cruise(&windows) != BK_OK) {
@@ -314,16 +399,31 @@ static void pt_ptz_session_worker(void *arg)
         job = pt_ptz_session_take_job(&index);
 
         if (job == PT_PTZ_JOB_CALIB) {
-            pt_ptz_session_do_calibration();
+            pt_ptz_result_t result = pt_ptz_session_do_calibration();
+
+            s_abort = false;
             pt_ptz_session_leave(PT_PTZ_STATE_CALIB);
+            if (s_done_cb != NULL) {
+                s_done_cb(PT_PTZ_JOB_DONE_CALIB, index, result);
+            }
         } else if (job == PT_PTZ_JOB_PRESET) {
-            pt_ptz_session_do_goto_preset(index);
+            pt_ptz_result_t result = pt_ptz_session_do_goto_preset(index);
+
+            s_abort = false;
             pt_ptz_session_leave(PT_PTZ_STATE_PRESET);
+            if (s_done_cb != NULL) {
+                s_done_cb(PT_PTZ_JOB_DONE_PRESET, index, result);
+            }
         } else if (s_state == PT_PTZ_STATE_CRUISE) {
-            if (s_cruise_stop) {
+            if (s_cruise_stop || s_abort) {
                 (void)pt_motor_stop();
                 s_cruise_active = false;
+                s_abort = false;
                 pt_ptz_session_leave(PT_PTZ_STATE_CRUISE);
+                if (s_done_cb != NULL) {
+                    s_done_cb(PT_PTZ_JOB_DONE_CRUISE_STOP, 0u,
+                              PT_PTZ_RESULT_OK);
+                }
             } else {
                 pt_ptz_session_do_cruise_step();
             }
@@ -424,6 +524,7 @@ bk_err_t pt_ptz_session_preset_save(uint8_t index, pt_preset_t *saved)
         *saved = preset;
     }
     LOGI("preset %u saved: pan=%u tilt=%u\r\n", index, preset.pan, preset.tilt);
+    pt_state_store_notify_command_field("ptz.presets");
     return BK_OK;
 }
 
@@ -446,6 +547,7 @@ bk_err_t pt_ptz_session_preset_delete(uint8_t index)
         return BK_FAIL;
     }
     LOGI("preset %u deleted\r\n", index);
+    pt_state_store_notify_command_field("ptz.presets");
     return BK_OK;
 }
 
@@ -470,6 +572,7 @@ bk_err_t pt_ptz_session_preset_goto(uint8_t index)
         pt_ptz_session_leave(PT_PTZ_STATE_PRESET);
         return BK_ERR_STATE;
     }
+    s_abort = false;
     s_job_index = index;
     s_job = PT_PTZ_JOB_PRESET;
     (void)rtos_unlock_mutex(&s_lock);
@@ -513,15 +616,22 @@ bk_err_t pt_ptz_session_cruise_configure(bool enabled, uint8_t mode,
             s_cruise.forward = 0u;
             s_cruise.preset_idx = (uint8_t)(PT_PRESET_NUM - 1u);
         }
+        s_abort = false;
         s_cruise_stop = false;
         pt_ptz_session_wake();
         LOGI("cruise started: mode=%u\r\n", mode);
     } else {
-        /* The worker leaves CRUISE after the current step, so the motor is
-         * never stopped from the RPC thread. */
+        /* Only a running cruise owns the motor; don't disturb calibration or
+         * a preset move when cruise.stop arrives. The worker leaves CRUISE on
+         * its next poll. */
         s_cruise_stop = true;
+        if (s_state == PT_PTZ_STATE_CRUISE) {
+            (void)pt_motor_stop();
+        }
+        pt_ptz_session_wake();
         LOGI("cruise stop requested\r\n");
     }
+    pt_state_store_notify_command_field("ptz.cruise.enabled");
     return BK_OK;
 }
 
@@ -553,6 +663,7 @@ bk_err_t pt_ptz_session_calibrate(void)
         pt_ptz_session_leave(PT_PTZ_STATE_CALIB);
         return BK_ERR_STATE;
     }
+    s_abort = false;
     s_job = PT_PTZ_JOB_CALIB;
     (void)rtos_unlock_mutex(&s_lock);
     pt_ptz_session_wake();
@@ -560,9 +671,52 @@ bk_err_t pt_ptz_session_calibrate(void)
     return BK_OK;
 }
 
+void pt_ptz_session_set_done_callback(pt_ptz_done_cb_t cb)
+{
+    s_done_cb = cb;
+}
+
+void pt_ptz_session_abort(void)
+{
+    s_abort = true;
+    s_cruise_stop = true;
+    s_cruise_active = false;
+    (void)pt_motor_stop();
+    pt_ptz_session_wake();
+}
+
+void pt_ptz_session_set_privacy_active(bool active)
+{
+    if (active) {
+        pt_ptz_session_abort();
+        return;
+    }
+
+    /* Clear abort only when truly idle; CALIB/PRESET/CRUISE jobs still winding
+     * down clear it themselves in the worker, so an action meant to be
+     * interrupted is not "released" back to completion. */
+    if (s_state == PT_PTZ_STATE_IDLE) {
+        s_abort = false;
+    }
+    s_cruise_stop = false;
+    pt_ptz_session_wake();
+}
+
+pt_ptz_state_t pt_ptz_session_get_state(void)
+{
+    return s_state;
+}
+
+const char *pt_ptz_session_last_error(void)
+{
+    return s_last_error;
+}
+
 bool pt_ptz_session_can_follow(void)
 {
-    return s_state == PT_PTZ_STATE_IDLE;
+    /* Privacy must keep the mechanism still even if a follow frame is still
+     * in flight while the pipeline is being torn down. */
+    return !pt_privacy_service_is_active() && s_state == PT_PTZ_STATE_IDLE;
 }
 
 bool pt_ptz_session_is_calibrating(void)

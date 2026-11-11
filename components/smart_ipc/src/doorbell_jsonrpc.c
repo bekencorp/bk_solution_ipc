@@ -16,74 +16,35 @@
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 #define LOGD(...) BK_LOGD(TAG, ##__VA_ARGS__)
 
-/* method-name -> handler dispatch table (exact match). Covers every opcode of
- * the legacy binary protocol; opcodes not applicable to this product still
- * answer with a JSON-RPC error instead of "method not found". */
+/* method-name -> handler dispatch table (exact match). Only media sessions
+ * (preview/audio/playback), manual PTZ and storage.deleteClips stay on CTRL;
+ * configuration, state and discrete actions are served over MQTT. */
 static const db_rpc_entry_t s_rpc_table[] =
 {
-    /* core */
-    { "doorbell.service.setType",             doorbell_rpc_service_set_type },
-    { "doorbell.misc.ping",                   doorbell_rpc_misc_ping },
-    { "doorbell.record.getMode",              doorbell_rpc_record_get_mode },
-    { "doorbell.record.setMode",              doorbell_rpc_record_set_mode },
-    { "doorbell.record.getEnable",            doorbell_rpc_record_get_enable },
-    { "doorbell.record.setEnable",            doorbell_rpc_record_set_enable },
     /* storage */
-    { "doorbell.storage.deleteClips",         doorbell_rpc_storage_delete_clips },
+    { "ipc.storage.deleteClips",              doorbell_rpc_storage_delete_clips },
     /* preview */
-    { "doorbell.preview.start",               doorbell_rpc_preview_start },
-    { "doorbell.preview.stop",                doorbell_rpc_preview_stop },
-    { "doorbell.preview.getStatus",           doorbell_rpc_preview_get_status },
+    { "ipc.preview.start",                    doorbell_rpc_preview_start },
+    { "ipc.preview.stop",                     doorbell_rpc_preview_stop },
+    { "ipc.preview.getStatus",                doorbell_rpc_preview_get_status },
     /* media: audio */
-    { "doorbell.audio.turnOn",                doorbell_rpc_audio_turn_on },
-    { "doorbell.audio.turnOff",               doorbell_rpc_audio_turn_off },
-    /* sensor / ptz */
-    { "doorbell.sensor.getSmartLight",        doorbell_rpc_sensor_get_smart_light },
-    { "doorbell.sensor.setSmartLight",        doorbell_rpc_sensor_set_smart_light },
-    { "doorbell.sensor.getAlarmSound",        doorbell_rpc_sensor_get_alarm_sound },
-    { "doorbell.sensor.setAlarmSound",        doorbell_rpc_sensor_set_alarm_sound },
-    { "doorbell.ptz.move",                    doorbell_rpc_ptz_move },
-    { "doorbell.ptz.stop",                    doorbell_rpc_ptz_stop },
-    { "doorbell.ptz.home",                    doorbell_rpc_ptz_home },
-    { "doorbell.ptz.getFollow",               doorbell_rpc_ptz_get_follow },
-    { "doorbell.ptz.setFollow",               doorbell_rpc_ptz_set_follow },
-    { "doorbell.ptz.getPresets",              doorbell_rpc_ptz_get_presets },
-    { "doorbell.ptz.setPreset",               doorbell_rpc_ptz_set_preset },
-    { "doorbell.ptz.deletePreset",            doorbell_rpc_ptz_delete_preset },
-    { "doorbell.ptz.gotoPreset",              doorbell_rpc_ptz_goto_preset },
-    { "doorbell.ptz.getCruise",               doorbell_rpc_ptz_get_cruise },
-    { "doorbell.ptz.setCruise",               doorbell_rpc_ptz_set_cruise },
-    { "doorbell.ptz.calibrate",               doorbell_rpc_ptz_calibrate },
-    /* motion detection */
-    { "doorbell.motion.getDetection",         doorbell_rpc_motion_get_detection },
-    { "doorbell.motion.setDetection",         doorbell_rpc_motion_set_detection },
-    /* storage */
-    { "doorbell.storage.getInfo",             doorbell_rpc_storage_get_info },
-    { "doorbell.storage.format",              doorbell_rpc_storage_format },
-    /* system */
-    { "doorbell.device.reboot",               doorbell_rpc_device_reboot },
-    /* image */
-    { "doorbell.image.getNightVision",        doorbell_rpc_image_get_night_vision },
-    { "doorbell.image.setNightVision",        doorbell_rpc_image_set_night_vision },
-    { "doorbell.image.getOsd",                doorbell_rpc_image_get_osd },
-    { "doorbell.image.setOsd",                doorbell_rpc_image_set_osd },
-    { "doorbell.image.getFlip",               doorbell_rpc_image_get_flip },
-    { "doorbell.image.setFlip",               doorbell_rpc_image_set_flip },
-    { "doorbell.image.getAntiFlicker",        doorbell_rpc_image_get_anti_flicker },
-    { "doorbell.image.setAntiFlicker",        doorbell_rpc_image_set_anti_flicker },
-    { "doorbell.image.getPrivacy",            doorbell_rpc_image_get_privacy },
-    { "doorbell.image.setPrivacy",            doorbell_rpc_image_set_privacy },
+    { "ipc.audio.turnOn",                     doorbell_rpc_audio_turn_on },
+    { "ipc.audio.turnOff",                    doorbell_rpc_audio_turn_off },
+    /* manual ptz */
+    { "ipc.ptz.move",                         doorbell_rpc_ptz_move },
+    { "ipc.ptz.stop",                         doorbell_rpc_ptz_stop },
+    { "ipc.ptz.home",                         doorbell_rpc_ptz_home },
     /* playback */
-    { "doorbell.playback.queryDays",          doorbell_rpc_playback_query_days },
-    { "doorbell.playback.queryRange",         doorbell_rpc_playback_query_range },
-    { "doorbell.playback.start",              doorbell_rpc_playback_start },
-    { "doorbell.playback.seek",               doorbell_rpc_playback_seek },
-    { "doorbell.playback.setSpeed",           doorbell_rpc_playback_set_speed },
-    { "doorbell.playback.setAudio",           doorbell_rpc_playback_set_audio },
-    { "doorbell.playback.pause",              doorbell_rpc_playback_pause },
-    { "doorbell.playback.resume",             doorbell_rpc_playback_resume },
-    { "doorbell.playback.stop",               doorbell_rpc_playback_stop },
-    { "doorbell.playback.getStatus",          doorbell_rpc_playback_get_status },
+    { "ipc.playback.queryDays",               doorbell_rpc_playback_query_days },
+    { "ipc.playback.queryRange",              doorbell_rpc_playback_query_range },
+    { "ipc.playback.start",                   doorbell_rpc_playback_start },
+    { "ipc.playback.seek",                    doorbell_rpc_playback_seek },
+    { "ipc.playback.setSpeed",                doorbell_rpc_playback_set_speed },
+    { "ipc.playback.setAudio",                doorbell_rpc_playback_set_audio },
+    { "ipc.playback.pause",                   doorbell_rpc_playback_pause },
+    { "ipc.playback.resume",                  doorbell_rpc_playback_resume },
+    { "ipc.playback.stop",                    doorbell_rpc_playback_stop },
+    { "ipc.playback.getStatus",               doorbell_rpc_playback_get_status },
 };
 
 /* Serializes access to the shared control-channel TX buffer (see
@@ -216,10 +177,43 @@ bk_err_t doorbell_rpc_send_status(cJSON *id, const char *status)
     return doorbell_rpc_send_result(id, result);
 }
 
+/* String code exposed in error.data.code so the APP can use one vocabulary
+ * for CTRL and MQTT errors. */
+static const char *db_rpc_error_string(int code)
+{
+    switch (code)
+    {
+        case DB_RPC_ERR_NOT_SUPPORT:
+        case DB_RPC_ERR_METHOD:
+            return "NOT_SUPPORTED";
+        case DB_RPC_ERR_BUSY:
+            return "BUSY";
+        case DB_RPC_ERR_NOT_READY:
+            return "NOT_READY";
+        case DB_RPC_ERR_PRIVACY:
+            return "PRIVACY";
+        case DB_RPC_ERR_PARAMS:
+        case DB_RPC_ERR_PARSE:
+        case DB_RPC_ERR_INVALID_REQ:
+            return "INVALID_PARAM";
+        default:
+            return "INTERNAL";
+    }
+}
+
 bk_err_t doorbell_rpc_send_error(cJSON *id, int code, const char *message, cJSON *data)
 {
     cJSON *root;
     cJSON *err;
+
+    if (data == NULL)
+    {
+        data = cJSON_CreateObject();
+    }
+    if (data != NULL && cJSON_GetObjectItem(data, "code") == NULL)
+    {
+        cJSON_AddStringToObject(data, "code", db_rpc_error_string(code));
+    }
 
     root = db_rpc_new_msg();
     if (root == NULL)

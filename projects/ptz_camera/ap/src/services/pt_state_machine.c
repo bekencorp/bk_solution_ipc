@@ -12,13 +12,18 @@
 #include <os/str.h>
 
 #include "prompt_tone.h"
+#include "doorbell_audio_device.h"
 #include "pt_hardware_service.h"
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
+#include "pt_playback_service.h"
+#include "pt_person_follow.h"
 #include "pt_privacy_service.h"
+#include "pt_ptz_session.h"
 #include "pt_qr_provision_service.h"
 #include "pt_record_service.h"
 #include "pt_settings.h"
+#include "pt_state_store.h"
 #include "pt_state_types.h"
 #include "doorbell_devices.h"
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
@@ -418,6 +423,12 @@ static void pt_state_machine_enter_privacy(void)
     /* The siren is independent of the capture pipeline but must stop too. */
     (void)prompt_tone_stop();
 
+    /* Privacy owns the media resources: stop playback and talkback, and make
+     * any in-flight PTZ operation unwind before the pipeline goes away. */
+    (void)pt_playback_service_stop();
+    (void)doorbell_audio_turn_off();
+    pt_ptz_session_set_privacy_active(true);
+
     /* Finalize the in-flight clip while the source is still alive. */
     pt_record_service_set_working(false);
     pt_record_service_set_source_ready(false);
@@ -444,6 +455,9 @@ static void pt_state_machine_exit_privacy(void)
         /* The setting stays off; a reboot retries the normal path. */
         ret = BK_FAIL;
     } else {
+        pt_ptz_session_set_privacy_active(false);
+        pt_person_follow_set_enabled(
+            pt_settings_get_u8(PT_SLOT_FOLLOW_ENABLE) != 0);
         LOGI("privacy mode exited\r\n");
     }
     pt_privacy_service_notify_result(ret);
@@ -897,6 +911,7 @@ bk_err_t pt_state_machine_init(void)
     /* Load the config before cloud and hardware init, so both can already read
      * the user settings when they start up */
     (void)pt_settings_init();
+    pt_state_store_init();
 
     ret = pt_privacy_service_init();
     if (ret != BK_OK) {

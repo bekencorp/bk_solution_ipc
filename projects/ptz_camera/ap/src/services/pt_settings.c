@@ -30,7 +30,7 @@
 #define PT_ENV_RAW_MAX          128
 
 #define PT_SETTINGS_DEBOUNCE_MS 500
-#define PT_SETTINGS_POLL_MS     100
+#define PT_SETTINGS_RETRY_MS    1000
 #define PT_SETTINGS_TASK_STACK  3072
 
 #define PT_DIRTY_CFG            (1u << 0)
@@ -277,28 +277,42 @@ static bk_err_t pt_settings_write_cruise(const pt_cruise_t *cruise)
     return BK_OK;
 }
 
+static bk_err_t pt_settings_flush(void);
+
 static void pt_settings_task(void *arg)
 {
     (void)arg;
 
     while (s_settings.running) {
-        bool due = false;
-
-        (void)rtos_get_semaphore(&s_settings.wake_sem, PT_SETTINGS_POLL_MS);
+        /* Idle until a setter actually changes something. */
+        (void)rtos_get_semaphore(&s_settings.wake_sem, BEKEN_WAIT_FOREVER);
         if (!s_settings.running) {
             break;
         }
 
-        rtos_lock_mutex(&s_settings.lock);
-        if (s_settings.dirty != 0 &&
-            (int32_t)(rtos_get_time() - s_settings.last_change_ms) >=
-                PT_SETTINGS_DEBOUNCE_MS) {
-            due = true;
-        }
-        rtos_unlock_mutex(&s_settings.lock);
+        for (;;) {
+            uint32_t dirty;
+            int32_t remain;
 
-        if (due) {
-            (void)pt_settings_flush();
+            rtos_lock_mutex(&s_settings.lock);
+            dirty = s_settings.dirty;
+            remain = (int32_t)PT_SETTINGS_DEBOUNCE_MS -
+                     (int32_t)(rtos_get_time() - s_settings.last_change_ms);
+            rtos_unlock_mutex(&s_settings.lock);
+
+            if (dirty == 0) {
+                break;
+            }
+            if (remain > 0) {
+                /* Debounce: a new change wakes us early and restarts the window. */
+                (void)rtos_get_semaphore(&s_settings.wake_sem, (uint32_t)remain);
+                continue;
+            }
+            if (pt_settings_flush() == BK_OK) {
+                break;
+            }
+            /* Do not spin on a failing flash write. */
+            rtos_delay_milliseconds(PT_SETTINGS_RETRY_MS);
         }
     }
 
@@ -473,7 +487,7 @@ bk_err_t pt_settings_set_cruise(const pt_cruise_t *in)
     return BK_OK;
 }
 
-bk_err_t pt_settings_flush(void)
+static bk_err_t pt_settings_flush(void)
 {
     uint8_t slots[PT_CFG_SLOT_NUM];
     pt_preset_t presets[PT_PRESET_NUM];

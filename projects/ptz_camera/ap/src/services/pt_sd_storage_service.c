@@ -1,4 +1,5 @@
 #include "pt_sd_storage_service.h"
+#include "pt_state_store.h"
 
 #include <fcntl.h>
 #include <stdio.h>
@@ -493,6 +494,7 @@ static void pt_sd_publish_status(pt_sd_status_t status)
 
     if (rtos_lock_mutex(&s_storage.lock) != BK_OK) {
         s_storage.status = status;
+        pt_state_store_notify_field("storage.status");
         return;
     }
     s_storage.status = status;
@@ -502,6 +504,14 @@ static void pt_sd_publish_status(pt_sd_status_t status)
     if (callback != NULL) {
         callback(status, user_data);
     }
+    pt_state_store_notify_field("storage.status");
+}
+
+static void pt_sd_refresh_info_cache(void)
+{
+    pt_sd_storage_info_t info;
+
+    (void)pt_sd_storage_get_info(&info);
 }
 
 static bk_err_t pt_sd_mkdir_if_needed(const char *path)
@@ -1590,6 +1600,7 @@ static pt_sd_format_result_t pt_sd_format_card(
             s_storage.format_progress = 100U;
         }
         pt_sd_publish_status(PT_SD_STATUS_READY);
+        pt_sd_refresh_info_cache();
     } else {
         pt_sd_publish_status(PT_SD_STATUS_ERROR);
     }
@@ -1688,6 +1699,7 @@ static void pt_sd_storage_task(void *arg)
                 pt_sd_on_mount_index_locked();
                 pt_sd_fs_unlock();
                 pt_sd_publish_status(PT_SD_STATUS_READY);
+                pt_sd_refresh_info_cache();
             } else {
                 pt_sd_fs_unlock();
                 pt_sd_publish_status(PT_SD_STATUS_ERROR);
@@ -1807,6 +1819,9 @@ bool pt_sd_storage_is_ready(void)
     return s_storage.status == PT_SD_STATUS_READY;
 }
 
+static pt_sd_storage_info_t s_info_cache;
+static bool s_info_cache_valid;
+
 bk_err_t pt_sd_storage_get_info(pt_sd_storage_info_t *info)
 {
     struct statfs fs_info;
@@ -1837,6 +1852,29 @@ bk_err_t pt_sd_storage_get_info(pt_sd_storage_info_t *info)
     info->free_kb = free_bytes / 1024ULL;
     info->used_kb = info->total_kb >= info->free_kb ?
                     info->total_kb - info->free_kb : 0U;
+    s_info_cache = *info;
+    s_info_cache_valid = true;
+    return BK_OK;
+}
+
+bk_err_t pt_sd_storage_get_info_cached(pt_sd_storage_info_t *info)
+{
+    if (info == NULL) {
+        return BK_ERR_PARAM;
+    }
+    if (s_info_cache_valid) {
+        *info = s_info_cache;
+    } else {
+        os_memset(info, 0, sizeof(*info));
+    }
+    info->status = s_storage.status;
+    info->formatting = s_storage.status == PT_SD_STATUS_FORMATTING;
+    info->progress = s_storage.format_progress;
+    if (info->status != PT_SD_STATUS_READY) {
+        info->total_kb = 0U;
+        info->used_kb = 0U;
+        info->free_kb = 0U;
+    }
     return BK_OK;
 }
 

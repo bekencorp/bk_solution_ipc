@@ -18,8 +18,8 @@ extern "C" {
 #define DEVICE_CLOUD_HTTP_URL_SIZE            256
 #define DEVICE_CLOUD_UPLOAD_BODY_SIZE         128
 #define DEVICE_CLOUD_MQTT_PAYLOAD_SIZE        384
-/* lanPreviewReady carries an extra capability bitmap and options, so it has its
- * own larger buffer; the other MQTT events keep DEVICE_CLOUD_MQTT_PAYLOAD_SIZE */
+/* lanPreviewReady has its own larger buffer; the other MQTT events keep
+ * DEVICE_CLOUD_MQTT_PAYLOAD_SIZE */
 #define DEVICE_CLOUD_MEDIA_READY_PAYLOAD_SIZE 1024
 #define DEVICE_CLOUD_PROVISION_PAYLOAD_SIZE   512
 #define DEVICE_CLOUD_PRODUCT_ID               "ipc"

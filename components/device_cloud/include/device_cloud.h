@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <common/bk_err.h>
 
@@ -10,17 +11,26 @@
 extern "C" {
 #endif
 
+typedef void (*device_cloud_command_cb_t)(const void *payload, size_t len);
+typedef void (*device_cloud_link_cb_t)(bool connected);
+
 bk_err_t device_cloud_init(void);
 bk_err_t device_cloud_deinit(void);
 
+/* ipc.* commands are handled by command core; falls back to the legacy runtime handler
+ * when not registered. */
+bk_err_t device_cloud_register_command_cb(device_cloud_command_cb_t cb);
+/* MQTT online/offline notification; the callback runs on the MQTT thread. */
+bk_err_t device_cloud_register_link_cb(device_cloud_link_cb_t cb);
+/* Publish to ipc/{product_id}/{device_uid}/{suffix}, where suffix is "result" or "state". */
+bk_err_t device_cloud_publish_message(const char *suffix, const void *payload,
+                                      size_t payload_len);
+bk_err_t device_cloud_prepare_lan_preview(const char *session_id,
+                                          const char *transport);
+bk_err_t device_cloud_wait_publish_drained(uint32_t timeout_ms);
+
 bk_err_t device_cloud_register_event_cb(device_cloud_event_cb_t cb,
                                         void *user_data);
-
-/* Register the capability fragment callback: the fragment is appended to the
- * lanPreviewReady reply when state=ready. May be called before
- * device_cloud_init(); it only stores the pointer. */
-bk_err_t device_cloud_register_capabilities_cb(
-    device_cloud_capabilities_cb_t cb);
 
 bk_err_t device_cloud_set_provision_config(
     const device_cloud_provision_config_t *config);

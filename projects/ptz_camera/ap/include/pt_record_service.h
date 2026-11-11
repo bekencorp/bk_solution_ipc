@@ -28,6 +28,9 @@ ipc_device_ctrl_status_t pt_record_service_set_mode(
 ipc_device_ctrl_status_t pt_record_service_get_enable(bool *enabled);
 ipc_device_ctrl_status_t pt_record_service_set_enable(bool enabled,
                                                       bool *final_enabled);
+/* Same as set_enable, but disabling waits for the current clip to finalize. */
+ipc_device_ctrl_status_t pt_record_service_set_enable_sync(bool enabled,
+                                                           bool *final_enabled);
 
 /*
  * Delete finalized clips asynchronously. utc_list holds utc_start values taken
@@ -39,6 +42,9 @@ ipc_device_ctrl_status_t pt_record_service_set_enable(bool enabled,
 ipc_device_ctrl_status_t pt_record_service_delete_clips(const uint32_t *utc_list,
                                                          uint32_t count,
                                                          uint32_t *out_count);
+
+/* True while a delete request is queued or its SD writes are running. */
+bool pt_record_service_delete_active(void);
 
 #ifdef __cplusplus
 }

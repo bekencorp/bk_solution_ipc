@@ -83,6 +83,7 @@ static volatile uint16_t s_suback_packet_id = 0;
 static volatile int s_suback_received = 0;
 static core_mqtt_client_message_callback_t s_message_callback = NULL;
 static void *s_message_user_data = NULL;
+static core_mqtt_client_link_callback_t s_link_callback = NULL;
 static core_mqtt_publish_message_t *s_publish_head = NULL;
 static core_mqtt_publish_message_t *s_publish_tail = NULL;
 static size_t s_publish_count = 0;
@@ -178,7 +179,15 @@ static char *core_mqtt_client_get_client_id(void)
 	return s_client_id;
 }
 
-static void core_mqtt_client_clear_publish_queue(void)
+static void core_mqtt_client_notify_link(bool connected)
+{
+	core_mqtt_client_link_callback_t callback = s_link_callback;
+
+	if (callback)
+		callback(connected);
+}
+
+void core_mqtt_client_clear_publish_queue(void)
 {
 	core_mqtt_publish_message_t *message;
 
@@ -555,12 +564,17 @@ static void core_mqtt_client_send_queued_publish(void)
 
 static void core_mqtt_client_cleanup_session(void)
 {
-	if (s_mqtt_connected) {
+	bool was_connected = s_mqtt_connected != 0;
+
+	if (was_connected) {
 		(void)MQTT_Disconnect(&s_mqtt_ctx, NULL, NULL);
 		s_mqtt_connected = 0;
 	}
 
 	core_mqtt_transport_disconnect(&s_net_ctx);
+	core_mqtt_client_clear_publish_queue();
+	if (was_connected)
+		core_mqtt_client_notify_link(false);
 }
 
 static int core_mqtt_client_establish_session(void)
@@ -659,6 +673,8 @@ static int core_mqtt_client_establish_session(void)
 		(void)core_mqtt_client_do_subscribe();
 		rtos_unlock_mutex(&s_mqtt_mutex);
 	}
+
+	core_mqtt_client_notify_link(true);
 
 	return 0;
 
@@ -832,6 +848,32 @@ int core_mqtt_client_set_message_callback(core_mqtt_client_message_callback_t ca
 	s_message_callback = callback;
 	s_message_user_data = user_data;
 	return 0;
+}
+
+int core_mqtt_client_set_link_callback(core_mqtt_client_link_callback_t callback)
+{
+	s_link_callback = callback;
+	return 0;
+}
+
+int core_mqtt_client_wait_publish_drained(uint32_t timeout_ms)
+{
+	uint32_t waited = 0;
+
+	while (waited < timeout_ms) {
+		bool empty;
+
+		if (!s_mqtt_mutex)
+			return 0;
+		rtos_lock_mutex(&s_mqtt_mutex);
+		empty = s_publish_count == 0;
+		rtos_unlock_mutex(&s_mqtt_mutex);
+		if (empty)
+			return 0;
+		rtos_delay_milliseconds(20);
+		waited += 20;
+	}
+	return -1;
 }
 
 int core_mqtt_client_subscribe(const char *topic)

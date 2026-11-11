@@ -15,6 +15,7 @@
 #ifndef CORE_MQTT_CLIENT_H
 #define CORE_MQTT_CLIENT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -36,14 +37,19 @@ typedef void (*core_mqtt_client_message_callback_t)(const char *topic,
 					     size_t payload_len,
 					     void *user_data);
 
+typedef void (*core_mqtt_client_link_callback_t)(bool connected);
+
 void core_mqtt_client_config_init(core_mqtt_client_config_t *config);
 int core_mqtt_client_connect_ex(const core_mqtt_client_config_t *config);
 int core_mqtt_client_connect(const char *host, const char *username, const char *password);
 int core_mqtt_client_set_message_callback(core_mqtt_client_message_callback_t callback,
 				   void *user_data);
+int core_mqtt_client_set_link_callback(core_mqtt_client_link_callback_t callback);
 int core_mqtt_client_subscribe(const char *topic);
 int core_mqtt_client_wait_suback(uint32_t timeout_ms);
 int core_mqtt_client_publish(const char *topic, const void *payload, size_t payload_len);
+void core_mqtt_client_clear_publish_queue(void);
+int core_mqtt_client_wait_publish_drained(uint32_t timeout_ms);
 int core_mqtt_client_destroy(void);
 
 #endif /* CORE_MQTT_CLIENT_H */
