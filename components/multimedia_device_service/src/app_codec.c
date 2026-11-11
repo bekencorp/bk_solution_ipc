@@ -190,16 +190,16 @@ int app_h264e_turn_off(void)
 #if CONFIG_H264E_STREAM_SESSION
     h264e_stream_transfer_stop();
 #endif
-    // 停止调试
+    // Stop debug
     bk_h264_encode_ioctl(app_codec_enc_handler, BK_H264_ENCODE_IOCTL_DEBUG_STOP, NULL);
 
-    // 关闭编码器
+    // Close the encoder
     bk_h264_encode_close(app_codec_enc_handler);
-    
-    // 去初始化
+
+    // Deinitialize
     bk_h264_encode_deinit(app_codec_enc_handler);
-    
-    // 删除编码器
+
+    // Delete the encoder
     bk_h264_encode_delete(app_codec_enc_handler);
     app_codec_enc_handler = NULL;
 
@@ -218,7 +218,7 @@ int app_h264e_turn_on(void)
     isp_control_t *isp_control = (isp_control_t *)isp_handle;
     uint8_t chnl_id = ISP_MP_CHN_ID;
 
-    // 配置H.264编码器
+    // Configure the H.264 encoder
     bk_h264_encode_hw_flexa_config_t config = {
         .width = isp_control->chn[chnl_id].chn_attr.chnFormat.width,
         .height = isp_control->chn[chnl_id].chn_attr.chnFormat.height,
@@ -233,14 +233,14 @@ int app_h264e_turn_on(void)
         .outbuf_complete_args = NULL,
     };
 
-    // 创建编码器
+    // Create the encoder
     ret = bk_h264_encode_hw_flexa_new(&app_codec_enc_handler, &config);
     if (ret != BK_OK) {
         LOGE("Create H.264 encoder failed: %d\r\n", ret);
         return ret;
     }
 
-    // 初始化编码器
+    // Initialize the encoder
     ret = bk_h264_encode_init(app_codec_enc_handler);
     if (ret != BK_OK) {
         LOGE("Init H.264 encoder failed: %d\r\n", ret);
@@ -249,7 +249,7 @@ int app_h264e_turn_on(void)
         return ret;
     }
 
-    // 打开编码器
+    // Open the encoder
     ret = bk_h264_encode_open(app_codec_enc_handler);
     if (ret != BK_OK) {
         LOGE("Open H.264 encoder failed: %d\r\n", ret);
@@ -259,7 +259,7 @@ int app_h264e_turn_on(void)
         return ret;
     }
 
-    // 启动调试 (2秒间隔)
+    // Start debug (2-second interval)
 #ifndef DUMP_ENCODE_DATA_ENABLE
     uint32_t debug_interval = 2000;
     bk_h264_encode_ioctl(app_codec_enc_handler, BK_H264_ENCODE_IOCTL_DEBUG_START, &debug_interval);

@@ -880,7 +880,7 @@ void test_hdma(void)
     bk_hpdma_link_deinit(desc_table);
 }
 
-/* MIPI LCD + DPU：joint_test open mipi / open uvc 时先开屏，再启相机链路 */
+/* MIPI LCD + DPU: for joint_test open mipi / open uvc, turn on the panel first, then start the camera pipeline */
 static void joint_test_mipi_lcd_on(void)
 {
 #if CONFIG_BK_DISPLAY && CONFIG_LCD_DSI && \
@@ -1122,7 +1122,7 @@ void cli_avdk_mds_joint_test_cmd(char *pcWriteBuffer, int xWriteBufferLen, int a
                     return;
                 }
             }
-            /* app_gpu_v2_turn_on 从全局 gpu_board 读旋转/缩放；MIPI 残留 1920x1080+scale 与 720p UVC 不一致，按 ap_main 720p+LCD 重新写入 */
+            /* app_gpu_v2_turn_on reads rotation/scale from the global gpu_board; the 1920x1080+scale left over from MIPI does not match 720p UVC, so rewrite it per ap_main 720p+LCD */
             {
                 gpu_board_config_t gpu_board_uvc = {0};
                 gpu_board_uvc.flexa.enable = true;

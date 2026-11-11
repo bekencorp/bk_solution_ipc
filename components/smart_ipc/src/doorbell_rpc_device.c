@@ -202,7 +202,7 @@ bk_err_t doorbell_rpc_ptz_set_follow(cJSON *params, cJSON *id)
     return db_rpc_set_bool(params, id, ops ? ops->set_follow : NULL);
 }
 
-/* doorbell.storage.getInfo：由项目实现负责查询和应答。 */
+/* doorbell.storage.getInfo: the project implementation handles the query and the response. */
 bk_err_t doorbell_rpc_storage_get_info(cJSON *params, cJSON *id)
 {
     const ipc_device_control_ops_t *ops = db_rpc_ops();
@@ -216,7 +216,7 @@ bk_err_t doorbell_rpc_storage_get_info(cJSON *params, cJSON *id)
     return BK_OK;
 }
 
-/* doorbell.storage.format：由项目实现负责异步执行、应答和结果通知。 */
+/* doorbell.storage.format: the project implementation handles async execution, the response, and the result notification. */
 bk_err_t doorbell_rpc_storage_format(cJSON *params, cJSON *id)
 {
     const ipc_device_control_ops_t *ops = db_rpc_ops();

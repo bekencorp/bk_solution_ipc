@@ -439,9 +439,12 @@ static void doorbell_message_handle(void *param)
                     }
 #endif
 
-                    /* 与 PREVIEW 断连一致：只停网络侧 transfer，不关闭 camera/display。
-                     * 本工程（ptz_camera）的 ISP/H264/Hub 由本地状态机常驻，录像与监视
-                     * 持续使用该源；App 突然掉线（未发关闭命令）时不得拆掉常驻源。 */
+                    /* Same as a PREVIEW disconnect: only stop the network-side
+                     * transfer, do not turn off camera/display. In this project
+                     * (ptz_camera) the ISP/H264/Hub is kept resident by the local
+                     * state machine, and recording/monitoring keep using that
+                     * source; if the App drops abruptly (without a turn-off
+                     * command) the resident source must not be torn down. */
 
                     #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
                     /* Abrupt disconnect: phone may not have sent TURN_OFF, clear stale

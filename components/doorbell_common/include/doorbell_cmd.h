@@ -77,13 +77,13 @@ typedef enum
     DBCMD_PNG = 100,
 } dbcmd_t;
 
-/* 回放状态变化通知（设备→APP，opcode 带 OPCODE_NOTIFICATION） */
+/* Playback state change notifications (device -> APP, opcode carries OPCODE_NOTIFICATION) */
 #define EVT_PLAYBACK_READY          ((uint32_t)(60u | OPCODE_NOTIFICATION)) /* payload: utc_actual(u32) */
 #define EVT_PLAYBACK_PROGRESS       ((uint32_t)(61u | OPCODE_NOTIFICATION)) /* payload: utc_current(u32) */
 #define EVT_PLAYBACK_SEGMENT_SWITCH ((uint32_t)(62u | OPCODE_NOTIFICATION)) /* payload: utc_seg_start(u32), utc_seg_end(u32) */
 #define EVT_PLAYBACK_GAP_SKIP       ((uint32_t)(63u | OPCODE_NOTIFICATION)) /* payload: utc_gap_begin(u32), utc_gap_end(u32), utc_resume(u32) */
 #define EVT_PLAYBACK_PAUSED         ((uint32_t)(64u | OPCODE_NOTIFICATION)) /* payload: utc_current(u32) */
-#define EVT_PLAYBACK_ERROR          ((uint32_t)(65u | OPCODE_NOTIFICATION)) /* payload: 无（reason 由 status 表达） */
+#define EVT_PLAYBACK_ERROR          ((uint32_t)(65u | OPCODE_NOTIFICATION)) /* payload: none (reason is conveyed by status) */
 
 void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length);
 

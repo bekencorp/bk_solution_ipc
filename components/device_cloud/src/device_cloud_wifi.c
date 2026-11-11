@@ -171,7 +171,8 @@ bk_err_t device_cloud_wifi_set_config(const device_cloud_wifi_config_t *config)
         return BK_ERR_PARAM;
     }
 
-    /* 收到新的 Wi-Fi 配置说明进入了新的配网流程，解除清除标志，允许重新落盘 */
+    /* A new Wi-Fi config means a new provisioning flow has started; clear the
+     * cleared flag so the profile can be persisted again */
     g_cloud_profile_cleared = false;
 
     if (device_cloud_save_string(s_device_cloud.wifi.wifi_ssid,

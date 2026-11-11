@@ -153,11 +153,13 @@ typedef struct {
     /* Whether a playback session is active (used by doorbell.preview.start for
      * live-stream mutual exclusion). */
     bool (*playback_active)(void);
-    /* SD 卡状态、容量和格式化进度查询。 */
+    /* Query SD card status, capacity and format progress. */
     void (*storage_get_info)(void *params, void *id);
-    /* SD 卡格式化：实现负责异步执行、命令应答和结果通知。 */
+    /* SD card format: the implementation handles async execution, the command
+     * response and the result notification. */
     void (*storage_format)(void *params, void *id);
-    /* 设备重启：实现负责应答和异步优雅关机。 */
+    /* Device reboot: the implementation handles the response and the async
+     * graceful shutdown. */
     void (*device_reboot)(void *params, void *id);
     /* Motion detection cloud-alarm switch; off keeps local record/follow */
     ipc_device_ctrl_status_t (*get_motion_detection)(bool *enabled);

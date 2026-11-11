@@ -351,8 +351,10 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
 
         case DBCMD_SET_CAMERA_TURN_ON:
         {
-            /* ============ TEMP: 端侧联调兼容，APP 接入 PREVIEW_* 后整段删除 ============
-             * APP 暂时仍下发旧 CAMERA_TURN_ON，这里直接当作 PREVIEW_START 处理。 */
+            /* ============ TEMP: device-side debug compatibility; delete this whole
+             * block once the APP adopts PREVIEW_* ================================
+             * The APP still sends the legacy CAMERA_TURN_ON for now; treat it
+             * directly as PREVIEW_START here. */
             {
                 int compat_ret;
 
@@ -364,8 +366,10 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
                          s_device_control_ops->playback_active != NULL &&
                          s_device_control_ops->playback_active())
                 {
-                    /* 回放进行中：VIDEO 通道被回放占用，拒绝旧联调命令启动直播，
-                     * 否则两路帧会在 VIDEO 通道混杂。 */
+                    /* Playback in progress: the VIDEO channel is occupied by
+                     * playback, so reject the legacy debug command to start a
+                     * live stream; otherwise frames from both paths would be
+                     * mixed on the VIDEO channel. */
                     compat_ret = EVT_STATUS_BUSY;
                 }
                 else if (!smart_ipc_h264_is_ready())
@@ -439,8 +443,10 @@ void doorbell_transmission_cmd_recive_callback(uint8_t *data, uint16_t length)
 
         case DBCMD_SET_CAMERA_TURN_OFF:
         {
-            /* ============ TEMP: 端侧联调兼容，APP 接入 PREVIEW_* 后整段删除 ============
-             * APP 暂时仍下发旧 CAMERA_TURN_OFF，这里直接当作 PREVIEW_STOP 处理。 */
+            /* ============ TEMP: device-side debug compatibility; delete this whole
+             * block once the APP adopts PREVIEW_* ================================
+             * The APP still sends the legacy CAMERA_TURN_OFF for now; treat it
+             * directly as PREVIEW_STOP here. */
             {
                 int compat_ret;
 

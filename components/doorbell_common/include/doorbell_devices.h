@@ -72,22 +72,22 @@ int doorbell_display_turn_off(void);
 bk_err_t doorbell_devices_start(uint16_t img_format);
 bk_err_t doorbell_devices_stop(void);
 /**
- * @brief      开启视频传输功能
+ * @brief      Turn on the video transfer
  *
- * @return     int 操作结果
- * BK_OK: 成功
- * BK_ERR: 失败
- * BK_ERR_NOT_SUPPORT: 不支持该操作
+ * @return     int operation result
+ * BK_OK: success
+ * BK_ERR: failure
+ * BK_ERR_NOT_SUPPORT: operation not supported
  */
 int doorbell_video_transfer_turn_on(void);
 
 /**
- * @brief      关闭视频传输功能
+ * @brief      Turn off the video transfer
  *
- * @return     int 操作结果
- * BK_OK: 成功
- * BK_ERR: 失败
- * BK_ERR_NOT_SUPPORT: 不支持该操作
+ * @return     int operation result
+ * BK_OK: success
+ * BK_ERR: failure
+ * BK_ERR_NOT_SUPPORT: operation not supported
  */
 int doorbell_video_transfer_turn_off(void);
 bool doorbell_preview_is_on(void);

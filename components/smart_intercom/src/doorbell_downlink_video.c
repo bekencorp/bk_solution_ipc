@@ -435,7 +435,7 @@ bk_err_t doorbell_downlink_video_stop(void)
 /*
  * Zero-copy downlink: the bk_network_transfer unfragment layer reassembles each
  * H.264 access unit directly into an img_manager slot, so no os_memcpy is needed
- * on the network path (see 下行视频零拷贝优化方案.md).
+ * on the network path (see the downlink video zero-copy optimization design doc).
  *
  * malloc_cb -> hand out a free slot as a frame_buffer (reassembly writes here)
  * send_cb   -> a full AU is in the slot; publish it to the decode ready FIFO

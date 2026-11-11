@@ -131,8 +131,9 @@ static void doorbell_video_osd_try(void)
         return;
     }
 
-    /* NTP 未就绪时保持周期重试（与 ntp_sync_task 自身的重试策略一致），
-     * 避免开机时 H264/相机先于 NTP 就绪导致时间 OSD 永久缺失。 */
+    /* Keep retrying periodically while NTP is not ready (matching the retry
+     * policy of ntp_sync_task itself), so the time OSD is not lost forever
+     * when H264/camera becomes ready before NTP at boot. */
     if (bk_rtc_gettimeofday(&tv, NULL) != BK_OK ||
         tv.tv_sec < DOORBELL_OSD_MIN_NTP_EPOCH) {
         if (!s_osd_wait_logged) {
@@ -175,7 +176,8 @@ void doorbell_video_osd_start(void *encode_handle)
         LOGW("skip time OSD: encoder is not ready\n");
         return;
     }
-    /* 记录待叠加的编码器句柄，RTC 有效后立即生效，否则周期重试。 */
+    /* Record the encoder handle pending OSD overlay; applied immediately once
+     * the RTC time is valid, otherwise retried periodically. */
     s_osd_pending_enc = encode_handle;
     doorbell_video_osd_try();
 }
@@ -727,7 +729,8 @@ int doorbell_camera_turn_on(camera_parameters_t *parameters)
             }
         }
 
-        /* flexa 与 3DNR frame 两种模式共用：hub 消费编码器输出，对下游一致。 */
+        /* Shared by both flexa and 3DNR frame modes: the hub consumes the
+         * encoder output, so downstream sees a consistent source. */
         ret = doorbell_h264_hub_start();
         if (ret != BK_OK)
         {

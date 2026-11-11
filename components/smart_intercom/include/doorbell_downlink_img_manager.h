@@ -62,7 +62,8 @@ bk_err_t doorbell_downlink_free_push(downlink_frame_t *frame);
 /*
  * Zero-copy view of the slot pool as frame_buffer_t descriptors, so the
  * bk_network_transfer unfragment layer can reassemble a downlink access unit
- * DIRECTLY into a slot (see 下行视频零拷贝优化方案.md). Each slot owns one
+ * DIRECTLY into a slot (see the downlink video zero-copy optimization design
+ * doc). Each slot owns one
  * persistent frame_buffer_t whose ->frame points at the slot's coded buffer.
  */
 
