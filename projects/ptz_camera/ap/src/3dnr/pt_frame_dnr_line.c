@@ -46,6 +46,7 @@
 #include <modules/private/veri_isp/mpi_isp.h>
 #include "pt_dma_copy.h"
 #include "pt_frame_dnr_line.h"
+#include "vsi_awb_sp_stat.h"
 
 #define TAG "pt_dnr_line"
 
@@ -472,6 +473,85 @@ static uint32_t pt_dnr_is_encoding_iframe(pt_frame_dnr_ctx_t *ctx)
 }
 
 /*
+ * AWB block statistics taken from the MP frame.
+ *
+ * VSI_ISP_AwbRun() consumes a 32x18 grid of block means, the same grid the
+ * SP channel used to provide. The MP frame is 1920x1080, so one block is
+ * 60x60 pixels. Sampling every 12th pixel in both directions gives 5x5 = 25
+ * samples per block (a 160x90 MP sample grid) while touching only 1/144 of
+ * the frame. The samples are accumulated across the 16-line segments and
+ * published once, when the last segment of an intact frame has been
+ * processed.
+ */
+#define PT_DNR_AWB_STAT_WIDTH      (1920U)
+#define PT_DNR_AWB_STAT_HEIGHT     (1080U)
+#define PT_DNR_AWB_STAT_BLOCK_PX_X (PT_DNR_AWB_STAT_WIDTH / VSI_AWB_SP_STAT_BLOCKS_X)
+#define PT_DNR_AWB_STAT_BLOCK_PX_Y (PT_DNR_AWB_STAT_HEIGHT / VSI_AWB_SP_STAT_BLOCKS_Y)
+#define PT_DNR_AWB_STAT_STEP_X     (PT_DNR_AWB_STAT_BLOCK_PX_X / VSI_AWB_SP_STAT_BLOCK_W)
+#define PT_DNR_AWB_STAT_STEP_Y     (PT_DNR_AWB_STAT_BLOCK_PX_Y / VSI_AWB_SP_STAT_BLOCK_H)
+#define PT_DNR_AWB_STAT_SAMPLES    (VSI_AWB_SP_STAT_BLOCK_W * VSI_AWB_SP_STAT_BLOCK_H)
+
+static uint16_t s_awb_sum[VSI_AWB_SP_STAT_BLOCK_CNT][3];
+static uint8_t s_awb_mean[VSI_AWB_SP_STAT_BLOCK_CNT][3];
+static uint32_t s_awb_frame_id;
+
+static void pt_dnr_awb_stat_accumulate(const uint8_t *y, const uint8_t *uv,
+				       uint32_t iwidth, uint32_t row0, uint32_t rows)
+{
+	for (uint32_t r = 0; r < rows; r++) {
+		uint32_t y_abs = row0 + r;
+		uint32_t by;
+		const uint8_t *yline;
+		const uint8_t *uvline;
+
+		if ((y_abs % PT_DNR_AWB_STAT_STEP_Y) != 0U) {
+			continue;
+		}
+
+		by = y_abs / PT_DNR_AWB_STAT_BLOCK_PX_Y;
+		if (by >= VSI_AWB_SP_STAT_BLOCKS_Y) {
+			continue;
+		}
+
+		yline = y + r * iwidth;
+		/*
+		 * NV12: luma row y_abs even samples the UV row y_abs / 2, and
+		 * this segment's UV plane starts at row0 / 2.
+		 */
+		uvline = uv + (r / 2U) * iwidth;
+
+		for (uint32_t x = 0; x < iwidth; x += PT_DNR_AWB_STAT_STEP_X) {
+			uint32_t bx = x / PT_DNR_AWB_STAT_BLOCK_PX_X;
+			uint32_t blk = (by * VSI_AWB_SP_STAT_BLOCKS_X) + bx;
+
+			if (bx >= VSI_AWB_SP_STAT_BLOCKS_X) {
+				break;
+			}
+
+			s_awb_sum[blk][VSI_AWB_SP_STAT_MEAN_Y] += yline[x];
+			/* One interleaved UV pair covers the 2x2 pixel group. */
+			s_awb_sum[blk][VSI_AWB_SP_STAT_MEAN_CB] += uvline[x];
+			s_awb_sum[blk][VSI_AWB_SP_STAT_MEAN_CR] += uvline[x + 1U];
+		}
+	}
+}
+
+static void pt_dnr_awb_stat_publish(void)
+{
+	for (uint32_t i = 0; i < VSI_AWB_SP_STAT_BLOCK_CNT; i++) {
+		s_awb_mean[i][VSI_AWB_SP_STAT_MEAN_Y] =
+			(uint8_t)(s_awb_sum[i][VSI_AWB_SP_STAT_MEAN_Y] / PT_DNR_AWB_STAT_SAMPLES);
+		s_awb_mean[i][VSI_AWB_SP_STAT_MEAN_CB] =
+			(uint8_t)(s_awb_sum[i][VSI_AWB_SP_STAT_MEAN_CB] / PT_DNR_AWB_STAT_SAMPLES);
+		s_awb_mean[i][VSI_AWB_SP_STAT_MEAN_CR] =
+			(uint8_t)(s_awb_sum[i][VSI_AWB_SP_STAT_MEAN_CR] / PT_DNR_AWB_STAT_SAMPLES);
+	}
+
+	s_awb_frame_id++;
+	VSI_ISP_AwbSpStatUpdate((const uint8_t (*)[3])s_awb_mean, s_awb_frame_id);
+}
+
+/*
  * Runs in the ISP MI interrupt. The ring holds ring_seg_cnt segments and the MI
  * restarts at segment 0 on every frame, so segment (line - 1) % ring_seg_cnt is
  * the one that just completed. Doing the work here rather than on a thread is
@@ -514,6 +594,21 @@ static void pt_frame_dnr_line_isr(uint32_t sequence, uint32_t line, uint8_t chnl
 	uint8_t *psrc_uv = (uint8_t *)(uintptr_t)(ctx->ring_uv_addr + seg * iwidth * PT_DNR_SEG_CHROMA_LINES);
 	uint8_t *pdst_y = ctx->frame[ctx->fill_index] + row0 * iwidth;
 	uint8_t *pdst_uv = ctx->frame[ctx->fill_index] + (uint32_t)iwidth * iheight + row0 * iwidth / 2;
+
+	/*
+	 * AWB block statistics: reset on the first segment, accumulate on every
+	 * segment, publish when an intact frame is complete. Kept ahead of both
+	 * paths below so the AWB keeps its statistics with 3DNR gated off too.
+	 */
+	if (iwidth == PT_DNR_AWB_STAT_WIDTH && iheight == PT_DNR_AWB_STAT_HEIGHT) {
+		if (row0 == 0U) {
+			os_memset(s_awb_sum, 0, sizeof(s_awb_sum));
+		}
+		pt_dnr_awb_stat_accumulate(psrc_y, psrc_uv, iwidth, row0, rows);
+		if (row0 + PT_DNR_SEG_LUMA_LINES >= iheight && !ctx->frame_corrupt) {
+			pt_dnr_awb_stat_publish();
+		}
+	}
 
 	if (!ctx->blend_on) {
 		/*
