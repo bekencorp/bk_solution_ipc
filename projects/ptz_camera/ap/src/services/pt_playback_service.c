@@ -8,9 +8,9 @@
 #include <os/mem.h>
 #include <os/os.h>
 
-#include "doorbell_cmd.h"        /* 命令号 / 播放状态枚举 */
+#include "doorbell_cmd.h"        /* command IDs / playback state enums */
 #include "doorbell_devices.h"    /* doorbell_preview_is_on() */
-#include "doorbell_jsonrpc.h"    /* JSON-RPC 应答 / 通知辅助 */
+#include "doorbell_jsonrpc.h"    /* JSON-RPC reply / notify helpers */
 #include "modules/mp4lib.h"
 #include "modules/wifi.h"        /* bk_wifi_set_wifi_media_mode() */
 #include "network_transfer.h"    /* ntwk_trans_video_send */
@@ -26,27 +26,27 @@
 #define PT_PB_THREAD_STACK       4096U
 #define PT_PB_STOP_WAIT_MS       3000U
 
-/* Annex-B SPS/PPS 前缀预留区（4 字节对齐，供 ntwk 分片层按字拷贝）。 */
+/* Reserved area for the Annex-B SPS/PPS prefix (4-byte aligned; the ntwk fragment layer copies it word-wise). */
 #define PT_PB_PARAM_MAX          512U
-/* 单个 H264 样本上限，取编码器输出上限。 */
+/* Upper bound of a single H264 sample; set to the encoder output limit. */
 #ifndef CONFIG_BK_ENCODER_H264_MAX_OUTPUT_BUFFER
 #define CONFIG_BK_ENCODER_H264_MAX_OUTPUT_BUFFER 460800
 #endif
 #define PT_PB_SAMPLE_MAX         ((uint32_t)CONFIG_BK_ENCODER_H264_MAX_OUTPUT_BUFFER)
-/* 转换 buffer：前缀预留 + 样本 + 尾部 4 字节对齐余量。 */
+/* Conversion buffer: prefix reserve + sample + trailing 4-byte alignment slack. */
 #define PT_PB_BUF_SIZE           (PT_PB_PARAM_MAX + PT_PB_SAMPLE_MAX + 8U)
 
-/* 段边界重叠 / 空档判定容差（秒）。 */
+/* Tolerance for segment boundary overlap / gap detection (seconds). */
 #define PT_PB_GAP_TOL_SEC        2U
-/* 单次 SEEK 相邻段检索窗口（秒）。 */
+/* Adjacent-segment search window for a single SEEK (seconds). */
 #define PT_PB_SEEK_WINDOW_SEC    86400U
-/* SEEK 候选段检索上限（超出按截断尽力而为）。 */
+/* SEEK candidate segment search limit (beyond this, results are truncated best-effort). */
 #define PT_PB_SEEK_MAX_SEG       2048U
-/* QUERY_DAYS 日期上限（4 字节/天）。 */
+/* QUERY_DAYS day count limit (4 bytes/day). */
 #define PT_PB_DAYS_MAX           512U
-/* QUERY_RANGE 单次窗口上限（秒）。 */
+/* QUERY_RANGE per-request window limit (seconds). */
 #define PT_PB_RANGE_MAX_SEC      86400U
-/* QUERY_RANGE 单包最多携带的段数（三数组并行，约 20B/段，留足 JSON 外壳余量）。 */
+/* Max segments carried in one QUERY_RANGE packet (three parallel arrays, ~20B/segment, with headroom for the JSON envelope). */
 #define PT_PB_RANGE_PAGE_SEGS    300U
 
 /* Playback audio pacing: max packets per video frame, resync beyond this lag. */
@@ -64,8 +64,8 @@ typedef struct {
     uint32_t play_start_sample;
     uint64_t throttle_base_ms;
     uint32_t utc_last;
-    uint32_t sequence;                 /* 连续递增，8 位回绕，跨段不重置 */
-    uint8_t param[PT_PB_PARAM_MAX];    /* Annex-B 格式 SPS/PPS 前缀 */
+    uint32_t sequence;                 /* monotonically increasing, 8-bit wrap, not reset across segments */
+    uint8_t param[PT_PB_PARAM_MAX];    /* SPS/PPS prefix in Annex-B format */
     uint32_t param_len;
     /* Audio track of the current segment (audio_enc == 0 means no audio). */
     uint8_t audio_enc;                 /* audio_enc_type_t */
@@ -82,8 +82,8 @@ typedef struct {
     bool initialized;
     beken_thread_t thread;
     beken_semaphore_t exit_sem;
-    beken_semaphore_t start_sem;       /* 发送线程完成 buffer 分配后置位 */
-    volatile bool start_ok;            /* 发送线程启动自检结果 */
+    beken_semaphore_t start_sem;       /* set once the send thread finishes buffer allocation */
+    volatile bool start_ok;            /* send thread startup self-check result */
     volatile bool session_active;
     volatile bool format_gate;
     volatile bool stop_req;
@@ -106,9 +106,9 @@ static uint32_t pt_pb_now_ms(void)
     return (uint32_t)bk_aon_rtc_get_ms();
 }
 
-/* ---------------- JSON-RPC 上报 ---------------- */
+/* ---------------- JSON-RPC reporting ---------------- */
 
-/* 事件通知（设备→APP，无 id）。 */
+/* Event notification (device -> APP, no id). */
 static void pt_pb_notify_u32(const char *method, const char *key, uint32_t value)
 {
     cJSON *params = cJSON_CreateObject();
@@ -145,13 +145,13 @@ static void pt_pb_notify_segment_switch(uint32_t utc_start, uint32_t utc_end)
     (void)doorbell_jsonrpc_send_notify("doorbell.notify.playback.segmentSwitch", params);
 }
 
-/* 命令应答：status 为 EVT_STATUS_*，与 ipc_device_ctrl_status_t 数值一致。 */
+/* Command reply: status is EVT_STATUS_*, numerically identical to ipc_device_ctrl_status_t. */
 static void pt_pb_reply(cJSON *id, uint8_t status, cJSON *result)
 {
     (void)doorbell_rpc_send_ctrl_status(id, (ipc_device_ctrl_status_t)status, result);
 }
 
-/* ---------------- 索引辅助 ---------------- */
+/* ---------------- Index helpers ---------------- */
 
 static uint32_t *pt_pb_collect_utc(uint32_t begin, uint32_t end, size_t *out_count)
 {
@@ -176,7 +176,7 @@ static uint32_t *pt_pb_collect_utc(uint32_t begin, uint32_t end, size_t *out_cou
     return NULL;
 }
 
-/* 收集窗口内所有段的 utc_start/duration/mode，按 utc_start 升序。 */
+/* Collect utc_start/duration/mode of all segments in the window, ascending by utc_start. */
 static pt_sd_seg_info_t *pt_pb_collect_segs(uint32_t begin, uint32_t end,
                                             size_t *out_count)
 {
@@ -202,9 +202,10 @@ static pt_sd_seg_info_t *pt_pb_collect_segs(uint32_t begin, uint32_t end,
     return NULL;
 }
 
-/* 查找 target 之后（forward=true 取最小）/ 之前（false 取最大）最近的一段
- * 的 utc_start。索引查询按“时段重叠”返回，需再按 utc_start 关系过滤；检索
- * 窗口钳制在 target 所属当天，设备不自动跨天接力。 */
+/* Find the utc_start of the nearest segment after target (forward=true, smallest)
+ * or before it (false, largest). The index query matches by time-range overlap, so
+ * filter again by utc_start; the window is clamped to target's day - the device
+ * does not continue across days automatically. */
 static bool pt_pb_find_neighbor(uint32_t base, bool forward, uint32_t *out)
 {
     uint32_t day_start = (base / PT_PB_SEEK_WINDOW_SEC) * PT_PB_SEEK_WINDOW_SEC;
@@ -229,7 +230,7 @@ static bool pt_pb_find_neighbor(uint32_t base, bool forward, uint32_t *out)
     if (list == NULL) {
         return false;
     }
-    /* 列表升序：forward 取首个 > base，backward 取末个 <= base。 */
+    /* The list is ascending: forward takes the first entry > base, backward the last <= base. */
     if (forward) {
         for (i = 0U; i < count; i++) {
             if (list[i] > base) {
@@ -251,7 +252,7 @@ static bool pt_pb_find_neighbor(uint32_t base, bool forward, uint32_t *out)
     return found;
 }
 
-/* ---------------- 段打开 / 关闭 ---------------- */
+/* ---------------- Segment open / close ---------------- */
 
 static void pt_pb_build_params(pt_pb_seg_t *seg)
 {
@@ -268,8 +269,9 @@ static void pt_pb_build_params(pt_pb_seg_t *seg)
     if (avcc == NULL || avcc_size < 7U) {
         return;
     }
-    /* AVCDecoderConfigurationRecord：[0..4] 固定头，[5] SPS 数量，随后 SPS 列表，
-     * 再 PPS 数量与 PPS 列表（见 mp4lib_write.c 写入侧布局）。 */
+    /* AVCDecoderConfigurationRecord: [0..4] fixed header, [5] SPS count, then the
+     * SPS list, followed by the PPS count and PPS list (see the writer-side layout
+     * in mp4lib_write.c). */
     pos = 5U;
     nsps = avcc[pos++] & 0x1FU;
     for (i = 0U; i < nsps; i++) {
@@ -466,7 +468,7 @@ static uint32_t pt_pb_align_sample(const pt_pb_seg_t *seg, uint32_t target)
 
 /* ---------------- AVCC → Annex-B ---------------- */
 
-/* 4 字节长度前缀原位替换为 4 字节起始码；尺寸不变。 */
+/* Replace each 4-byte length prefix in place with a 4-byte start code; size unchanged. */
 static bool pt_pb_avcc_to_annexb(uint8_t *buf, uint32_t len)
 {
     uint32_t pos = 0U;
@@ -492,7 +494,7 @@ static bool pt_pb_avcc_to_annexb(uint8_t *buf, uint32_t len)
     return pos == len;
 }
 
-/* ---------------- 发送 ---------------- */
+/* ---------------- Send ---------------- */
 
 static uint32_t pt_pb_throttle_delay(const pt_pb_seg_t *seg, uint32_t sample)
 {
@@ -560,7 +562,7 @@ static void pt_pb_send_audio(pt_pb_seg_t *seg, uint32_t sample)
     }
 }
 
-/* 发送一段内的下一个样本；返回 false 表示段结束或不可恢复错误。 */
+/* Send the next sample within a segment; false means end of segment or an unrecoverable error. */
 static bool pt_pb_send_sample(pt_pb_seg_t *seg, uint8_t *buf)
 {
     uint32_t sample = seg->next_sample;
@@ -576,7 +578,7 @@ static bool pt_pb_send_sample(pt_pb_seg_t *seg, uint8_t *buf)
     if (sample >= seg->frames) {
         return false;
     }
-    /* 读前先取样本大小，避免 buffer 不足被静默截断。 */
+    /* Query the sample size before reading so an undersized buffer is not silently truncated. */
     if (MP4_set_video_read_index(seg->mp4, sample, &size) != 0) {
         LOGW("read index failed at sample %u\n", (unsigned int)sample);
         return false;
@@ -592,16 +594,17 @@ static bool pt_pb_send_sample(pt_pb_seg_t *seg, uint8_t *buf)
         return false;
     }
     if (!pt_pb_avcc_to_annexb(raw, n)) {
-        /* 样本损坏：跳过该帧，不中断整段。 */
+        /* Corrupt sample: skip this frame without aborting the whole segment. */
         LOGW("sample %u convert failed\n", (unsigned int)sample);
         seg->next_sample = sample + 1U;
         return true;
     }
-    is_idr = ((raw[4] & 0x1FU) == 0x05U);   /* AVCC 首 NAL 头在偏移 4 */
+    is_idr = ((raw[4] & 0x1FU) == 0x05U);   /* in AVCC the first NAL header is at offset 4 */
 
     if (is_idr && seg->param_len > 0U) {
-        /* 段独立 SPS/PPS 前缀拼在样本之前。输出起点必须是 4 字节
-         * 对齐的 buf（分片层按字拷贝），故先把样本後移 param_len 再写前缀。 */
+        /* Prepend the per-segment SPS/PPS prefix ahead of the sample. The output
+         * must start at the 4-byte aligned buf (the fragment layer copies by word),
+         * so shift the sample back by param_len before writing the prefix. */
         os_memmove(buf + seg->param_len, raw, n);
         os_memcpy(buf, seg->param, seg->param_len);
         frame_ptr = buf;
@@ -627,7 +630,7 @@ static bool pt_pb_send_sample(pt_pb_seg_t *seg, uint8_t *buf)
 
     seg->next_sample = sample + 1U;
     seg->utc_last = seg->utc_start + (uint32_t)((double)sample / seg->fps);
-    s_pb.utc_current = seg->utc_last;   /* 供进度 / 状态上报 */
+    s_pb.utc_current = seg->utc_last;   /* for progress / status reporting */
     pt_pb_send_audio(seg, sample);
     return true;
 }
@@ -641,7 +644,7 @@ static void pt_pb_begin_play(pt_pb_seg_t *seg, uint32_t start_sample)
     pt_pb_audio_resync(seg, start_sample);
 }
 
-/* 当前段播完，按当天范围自动接力下一段。 */
+/* Current segment finished; automatically continue with the next segment within the same day. */
 static void pt_pb_advance(pt_pb_seg_t *seg, uint8_t *frame_buf)
 {
     uint32_t cur_end = pt_pb_seg_end(seg);
@@ -651,7 +654,7 @@ static void pt_pb_advance(pt_pb_seg_t *seg, uint8_t *frame_buf)
     (void)frame_buf;
     if (!pt_pb_find_neighbor(seg->utc_start, true, &next) ||
         (next / PT_PB_SEEK_WINDOW_SEC) != cur_day) {
-        /* 当天无更多可播段：保持暂停（非报错）。 */
+        /* No more playable segments today: stay paused (not an error). */
         s_pb.utc_current = cur_end;
         s_pb.paused = true;
         pt_pb_notify_u32("doorbell.notify.playback.paused", "utc", s_pb.utc_current);
@@ -674,7 +677,7 @@ static void pt_pb_advance(pt_pb_seg_t *seg, uint8_t *frame_buf)
     pt_pb_notify_segment_switch(next, pt_pb_seg_end(seg));
 }
 
-/* SEEK：唯一定位 / 起播入口。 */
+/* SEEK: the only entry point for positioning / starting playback. */
 static void pt_pb_do_seek(pt_pb_seg_t *seg, uint32_t target, uint8_t *frame_buf)
 {
     bool paused_mode = s_pb.paused;
@@ -697,7 +700,7 @@ static void pt_pb_do_seek(pt_pb_seg_t *seg, uint32_t target, uint8_t *frame_buf)
                                (uint32_t)((double)start / seg->fps);
             pt_pb_notify_u32("doorbell.notify.playback.ready", "utc", s_pb.utc_current);
             if (paused_mode) {
-                (void)pt_pb_send_sample(seg, frame_buf);   /* 定格一帧 */
+                (void)pt_pb_send_sample(seg, frame_buf);   /* freeze one frame */
             }
             return;
         }
@@ -720,12 +723,12 @@ static void pt_pb_do_seek(pt_pb_seg_t *seg, uint32_t target, uint8_t *frame_buf)
         return;
     }
 
-    /* 无更多可播段：保持暂停。 */
+    /* No more playable segments: stay paused. */
     s_pb.paused = true;
     pt_pb_notify_u32("doorbell.notify.playback.paused", "utc", s_pb.utc_current);
 }
 
-/* ---------------- 发送线程 ---------------- */
+/* ---------------- Send thread ---------------- */
 
 static void pt_pb_thread(void *arg)
 {
@@ -734,7 +737,7 @@ static void pt_pb_thread(void *arg)
     uint32_t last_progress_ms;
 
     (void)arg;
-    /* 转换 buffer 约 450KB，超出 AP PSRAM 堆（约 388KB），改从 PSRAM UNCODED slab 申请。 */
+    /* The conversion buffer is ~450KB, exceeding the AP PSRAM heap (~388KB); allocate it from the PSRAM UNCODED slab instead. */
     frame_buf = (uint8_t *)bk_frame_buffer_malloc(MEM_SLAB_HEAP_UNCODED, PT_PB_BUF_SIZE);
     seg = (pt_pb_seg_t *)psram_malloc(sizeof(pt_pb_seg_t));
     if (frame_buf == NULL || seg == NULL) {
@@ -746,7 +749,7 @@ static void pt_pb_thread(void *arg)
         goto exit;
     }
     os_memset(seg, 0, sizeof(*seg));
-    /* buffer 就绪后再让 START 应答返回成功。 */
+    /* Only let the START reply return success after the buffers are ready. */
     s_pb.start_ok = true;
     if (s_pb.start_sem != NULL) {
         (void)rtos_set_semaphore(&s_pb.start_sem);
@@ -788,7 +791,7 @@ static void pt_pb_thread(void *arg)
                 pt_pb_audio_resync(seg, seg->next_sample);
             }
         }
-        /* SD 拔出：结束当前会话，上报错误。 */
+        /* SD removed: end the current session and report an error. */
         if (seg->mp4 != NULL && !pt_sd_storage_is_ready()) {
             LOGE("SD removed during playback\n");
             pt_pb_close_segment(seg);
@@ -822,7 +825,7 @@ exit:
     if (frame_buf != NULL) {
         bk_frame_buffer_free(frame_buf);
     }
-    /* 收尾由发送线程退出路径完成。 */
+    /* Cleanup is done on the send thread exit path. */
     bk_wifi_set_wifi_media_mode(false);
     s_pb.session_active = false;
     s_pb.thread = NULL;
@@ -836,7 +839,7 @@ static bk_err_t pt_pb_thread_start(void)
 {
     const char *service_name;
 
-    /* 清掉上一次会话可能残留的退出/启动信号。 */
+    /* Drain any exit/start signals left over from the previous session. */
     while (rtos_get_semaphore(&s_pb.exit_sem, 0) == BK_OK) {
     }
     while (rtos_get_semaphore(&s_pb.start_sem, 0) == BK_OK) {
@@ -873,7 +876,7 @@ static bk_err_t pt_pb_thread_start(void)
         LOGE("create playback thread failed\n");
         return BK_FAIL;
     }
-    /* 等发送线程完成 buffer 分配再回 START，避免分配失败仍上报成功。 */
+    /* Wait for the send thread to finish buffer allocation before replying to START, so an allocation failure is not reported as success. */
     if (rtos_get_semaphore(&s_pb.start_sem, PT_PB_STOP_WAIT_MS) != BK_OK ||
         !s_pb.start_ok) {
         LOGE("playback thread start failed\n");
@@ -892,7 +895,7 @@ bk_err_t pt_playback_service_stop(void)
     }
     s_pb.stop_req = true;
     s_pb.seek_req = false;
-    /* 先打断阻塞中的发送，再等待线程退出。 */
+    /* Abort the blocked send first, then wait for the thread to exit. */
     ntwk_trans_chan_abort(NTWK_TRANS_CHAN_VIDEO, true);
     ntwk_trans_chan_abort(NTWK_TRANS_CHAN_AUDIO, true);
     if (rtos_get_semaphore(&s_pb.exit_sem, PT_PB_STOP_WAIT_MS) != BK_OK) {
@@ -922,9 +925,9 @@ void pt_playback_service_set_format_gate(bool enabled)
     s_pb.format_gate = enabled;
 }
 
-/* ---------------- 命令分发 ---------------- */
+/* ---------------- Command dispatch ---------------- */
 
-/* QUERY_DAYS: result = { "days": [YYYYMMDD, ...] }。 */
+/* QUERY_DAYS: result = { "days": [YYYYMMDD, ...] }. */
 static void pt_pb_handle_query_days(cJSON *id)
 {
     uint32_t *days;
@@ -963,8 +966,9 @@ static void pt_pb_handle_query_days(cJSON *id)
 
 /* QUERY_RANGE: params = { "start": u32, "end": u32 };
  * result = { "segments": [utc_start...], "dur": [seconds...],
- *            "mode": [0=event,1=continuous...], "seq": page, "more": 0|1 }。
- * 段数超过单包预算时按页连续下发同 id 响应，APP 按 seq 拼接到 more=0。 */
+ *            "mode": [0=event,1=continuous...], "seq": page, "more": 0|1 }.
+ * When the segment count exceeds the per-packet budget, send paged responses
+ * under the same id; the APP stitches them by seq until more=0. */
 static void pt_pb_handle_query_range(cJSON *id, cJSON *params)
 {
     cJSON *js = params ? cJSON_GetObjectItem(params, "start") : NULL;
@@ -1065,17 +1069,17 @@ static void pt_pb_handle_start(cJSON *id)
     uint8_t status;
 
     if (s_pb.format_gate) {
-        status = EVT_STATUS_BUSY;               /* 格式化期间禁止新会话 */
+        status = EVT_STATUS_BUSY;               /* no new sessions during formatting */
     } else if (s_pb.session_active) {
-        status = EVT_STATUS_OK;                 /* 幂等 */
+        status = EVT_STATUS_OK;                 /* idempotent */
     } else if (doorbell_preview_is_on()) {
-        status = EVT_STATUS_BUSY;               /* 与直播互斥 */
+        status = EVT_STATUS_BUSY;               /* mutually exclusive with live preview */
     } else if (!pt_sd_storage_is_ready()) {
         status = EVT_STATUS_NOT_READY;
     } else if (pt_pb_thread_start() != BK_OK) {
         status = EVT_STATUS_ERROR;
     } else if (s_pb.format_gate) {
-        /* 启动与格式化开门可能并发，启动后复查并自行回收。 */
+        /* Start may race with the format gate; re-check after startup and stop if set. */
         (void)pt_playback_service_stop();
         status = EVT_STATUS_BUSY;
     } else {
@@ -1084,7 +1088,7 @@ static void pt_pb_handle_start(cJSON *id)
     pt_pb_reply(id, status, NULL);
 }
 
-/* SEEK: params = { "utc": u32 }。 */
+/* SEEK: params = { "utc": u32 }. */
 static void pt_pb_handle_seek(cJSON *id, cJSON *params)
 {
     cJSON *ju = params ? cJSON_GetObjectItem(params, "utc") : NULL;
@@ -1104,7 +1108,7 @@ static void pt_pb_handle_seek(cJSON *id, cJSON *params)
     pt_pb_reply(id, EVT_STATUS_OK, NULL);
 }
 
-/* SET_SPEED: params = { "speed": 0.5|1|2|4 }; result = { "speed": value }。 */
+/* SET_SPEED: params = { "speed": 0.5|1|2|4 }; result = { "speed": value }. */
 static void pt_pb_handle_set_speed(cJSON *id, cJSON *params)
 {
     cJSON *js = params ? cJSON_GetObjectItem(params, "speed") : NULL;
@@ -1136,7 +1140,7 @@ static void pt_pb_handle_set_speed(cJSON *id, cJSON *params)
     pt_pb_reply(id, EVT_STATUS_OK, result);
 }
 
-/* SET_AUDIO: params = { "enabled": true|false }; result = { "enabled": value }。 */
+/* SET_AUDIO: params = { "enabled": true|false }; result = { "enabled": value }. */
 static void pt_pb_handle_set_audio(cJSON *id, cJSON *params)
 {
     cJSON *je = params ? cJSON_GetObjectItem(params, "enabled") : NULL;
@@ -1165,7 +1169,7 @@ static void pt_pb_handle_set_audio(cJSON *id, cJSON *params)
     pt_pb_reply(id, EVT_STATUS_OK, result);
 }
 
-/* GET_STATUS: result = { "state": "idle"|"playing"|"paused", "utc": u32 }。 */
+/* GET_STATUS: result = { "state": "idle"|"playing"|"paused", "utc": u32 }. */
 static void pt_pb_handle_get_status(cJSON *id)
 {
     const char *state;
@@ -1268,7 +1272,7 @@ void pt_playback_service_cmd_get_status(void *params, void *id)
     pt_pb_handle_get_status((cJSON *)id);
 }
 
-/* ---------------- 生命周期 ---------------- */
+/* ---------------- Lifecycle ---------------- */
 
 bk_err_t pt_playback_service_init(void)
 {

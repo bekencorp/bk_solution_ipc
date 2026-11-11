@@ -810,7 +810,7 @@ bk_err_t pt_record_service_set_format_gate(bool enabled)
         return BK_ERR_STATE;
     }
     if (s_record.format_gate != enabled) {
-        /* 先关门再停录像，避免移动事件在停止后立即重开新段。 */
+        /* Close the gate before stopping recording, so a motion event cannot reopen a new segment right after the stop. */
         s_record.format_gate = enabled;
         if (enabled) {
             ret = pt_record_stop_locked(true);

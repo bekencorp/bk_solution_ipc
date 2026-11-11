@@ -94,8 +94,9 @@ int main(void)
     bk_gpio_set_output_low(GPIO_55);
 
     bk_smart_config_init();
-    /* doorbell_core_init() 已延后到自检完成后调用（见 pt_hardware_service_boot_init），
-     * 避免自检期间就启动 BLE 配网广播。 */
+    /* doorbell_core_init() is deferred until after the self-test completes (see
+     * pt_hardware_service_boot_init), so the BLE provisioning broadcast is not
+     * started during the self-test. */
 
 #if CONFIG_ASR_SERVICE_WITH_MIC
     extern int doorbell_asr_turn_on(void);

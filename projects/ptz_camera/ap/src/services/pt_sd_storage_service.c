@@ -66,7 +66,8 @@ typedef struct {
     volatile bool format_busy;
     volatile uint8_t format_progress;
     pt_sd_format_request_t *format_request;
-    /* 回放引用锁：被回放打开的文件路径（fs_lock 保护），GC 不删除它。 */
+    /* Playback reference lock: path of the file opened by playback (protected
+     * by fs_lock); GC must not delete it. */
     char ref_path[PT_RECORD_MAX_PATH];
     /* Day with a validated index (YYYYMMDD, 0 = unknown). */
     uint32_t index_valid_day;
@@ -1504,13 +1505,15 @@ static void pt_sd_on_mount_index_locked(void)
     }
 }
 
-/* 清除格式化期间积累的插拔事件；结束后发生的新变化仍需补投一次。 */
+/* Clear card insert/remove events accumulated during formatting; a new change
+ * after that still has to be re-injected once. */
 static void pt_sd_format_resync_events(bool present)
 {
     pt_sd_arm_next_edge();
     while (rtos_get_semaphore(&s_storage.event_sem, 0) == BK_OK) {
     }
-    /* 若清空事件期间 ISR 已关闭中断，这里重新按当前电平使能。 */
+    /* If the ISR disabled the interrupt while events were cleared, re-enable
+     * it here according to the current level. */
     pt_sd_arm_next_edge();
     if ((pt_sd_present_cb() != 0U) != present) {
         (void)rtos_set_semaphore(&s_storage.event_sem);
@@ -1526,7 +1529,7 @@ static void pt_sd_format_report_progress(pt_sd_format_progress_cb_t progress_cb,
     }
 }
 
-/* 只在存储任务中执行，调用者不得持有 fs_lock。 */
+/* Runs only in the storage task; the caller must not hold fs_lock. */
 static pt_sd_format_result_t pt_sd_format_card(
         pt_sd_format_progress_cb_t progress_cb, void *user_data)
 {
@@ -1540,7 +1543,8 @@ static pt_sd_format_result_t pt_sd_format_card(
         return PT_SD_FORMAT_ERR_NO_CARD;
     }
 
-    /* 状态回调可能停止录像并获取 fs_lock，必须先发布再拿锁。 */
+    /* The status callback may stop recording and acquire fs_lock, so publish
+     * the state before taking the lock. */
     pt_sd_publish_status(PT_SD_STATUS_FORMATTING);
     pt_sd_format_report_progress(progress_cb, user_data, 10U);
 
@@ -1559,7 +1563,7 @@ static pt_sd_format_result_t pt_sd_format_card(
         LOGE("format mkfs failed\n");
     }
 
-    /* 即使 mkfs 失败也尝试恢复挂载；成功时保留原卡可用状态。 */
+    /* Try to remount even if mkfs fails; on success the card stays usable. */
     if (pt_sd_present_cb() && pt_sd_mount() == BK_OK) {
         pt_sd_on_mount_index_locked();
         mounted = true;
@@ -1637,7 +1641,8 @@ pt_sd_format_result_t pt_sd_storage_format_sync(
     (void)rtos_unlock_mutex(&s_storage.lock);
 
     (void)rtos_set_semaphore(&s_storage.event_sem);
-    /* 请求在栈上，必须等存储任务写完成果后才能返回，不能因等待错误提前释放。 */
+    /* The request lives on the stack; wait until the storage task writes the
+     * result before returning, never release it early on a wait error. */
     while (rtos_get_semaphore(&request.done_sem, BEKEN_WAIT_FOREVER) != BK_OK) {
     }
     result = request.result;

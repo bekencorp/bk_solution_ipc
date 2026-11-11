@@ -58,7 +58,8 @@ bk_err_t pt_sd_storage_service_deinit(void);
 pt_sd_status_t pt_sd_storage_get_status(void);
 bool pt_sd_storage_is_ready(void);
 bk_err_t pt_sd_storage_get_info(pt_sd_storage_info_t *info);
-/* 同步等待存储任务完成格式化；调用线程不得持有录像或存储锁。 */
+/* Wait synchronously for the storage task to finish formatting; the calling
+ * thread must not hold the record or storage lock. */
 pt_sd_format_result_t pt_sd_storage_format_sync(
         pt_sd_format_progress_cb_t progress_cb, void *user_data);
 void pt_sd_storage_register_callback(pt_sd_status_callback_t callback,

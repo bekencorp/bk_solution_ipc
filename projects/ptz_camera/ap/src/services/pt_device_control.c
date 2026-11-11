@@ -1003,7 +1003,7 @@ static void pt_device_control_format_worker(void *arg)
     bk_err_t ret;
 
     (void)arg;
-    /* 任一等待期间都不持有 s_control.lock，避免与状态回调互相等待。 */
+    /* s_control.lock is not held during any wait, avoiding a deadlock with the status callbacks. */
     pt_playback_service_set_format_gate(true);
     ret = pt_playback_service_stop();
     if (ret == BK_OK) {
@@ -1012,7 +1012,7 @@ static void pt_device_control_format_worker(void *arg)
             result = pt_sd_storage_format_sync(
                     pt_device_control_format_progress_cb, &progress);
         }
-        /* 停止失败时 gate 也可能已置位，必须无条件恢复。 */
+        /* The gate may already be set even when the stop failed, so clear it unconditionally. */
         (void)pt_record_service_set_format_gate(false);
     } else {
         LOGE("format aborted: playback stop failed ret=%d\r\n", ret);
@@ -1154,7 +1154,7 @@ static void pt_device_control_reboot_worker(void *arg)
         bk_reboot();
     }
 
-    /* 给 CTRL 应答留出发送时间，看门狗预算同时覆盖该延迟。 */
+    /* Leave time to send the CTRL reply; the watchdog budget covers this delay too. */
     rtos_delay_milliseconds(PT_REBOOT_RESPONSE_DELAY_MS);
     (void)doorbell_video_transfer_turn_off();
     pt_playback_service_set_format_gate(true);
@@ -1214,7 +1214,7 @@ static void pt_device_control_reboot(void *params, void *id)
     s_control.reboot_pending = true;
     (void)rtos_unlock_mutex(&s_control.lock);
 
-    /* 必须先应答，再异步关闭网络，禁止在 RPC 调用栈直接重启。 */
+    /* Reply first, then shut down the network asynchronously; never reboot directly on the RPC call stack. */
     (void)doorbell_rpc_send_result(json_id, result);
     ret = rtos_create_thread(&s_control.reboot_thread,
                              BEKEN_DEFAULT_WORKER_PRIORITY,
