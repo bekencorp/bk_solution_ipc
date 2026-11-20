@@ -164,6 +164,12 @@ typedef struct {
     /* Whether a playback session is active (used by ipc.preview.start for
      * live-stream mutual exclusion). */
     bool (*playback_active)(void);
+    /* Download: one entry per command; params/id are the cJSON handles of the
+     * JSON-RPC request and the implementation replies. */
+    void (*download_start)(void *params, void *id);
+    void (*download_stop)(void *params, void *id);
+    /* Whether a download session is active (used by preview.start / format). */
+    bool (*download_active)(void);
     /* Query SD card status, capacity and format progress. */
     void (*storage_get_info)(void *params, void *id);
     /* SD card format: the implementation handles async execution, the command

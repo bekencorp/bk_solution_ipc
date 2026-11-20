@@ -14,6 +14,7 @@
 #include "modules/mp4lib.h"
 #include "modules/wifi.h"        /* bk_wifi_set_wifi_media_mode() */
 #include "network_transfer.h"    /* ntwk_trans_video_send */
+#include "pt_download_service.h" /* download/preview mutual exclusion */
 #include "pt_sd_storage_service.h"
 
 #define TAG "pt_pb"
@@ -70,7 +71,6 @@ typedef struct {
     /* Audio track of the current segment (audio_enc == 0 means no audio). */
     uint8_t audio_enc;                 /* audio_enc_type_t */
     uint16_t audio_channels;
-    uint16_t audio_bits;
     uint32_t audio_rate;
     uint32_t audio_samples;
     uint32_t audio_ms_per_sample;
@@ -326,17 +326,15 @@ static void pt_pb_reset_audio(pt_pb_seg_t *seg)
 {
     seg->audio_enc = 0U;
     seg->audio_channels = 0U;
-    seg->audio_bits = 0U;
     seg->audio_rate = 0U;
     seg->audio_samples = 0U;
     seg->audio_ms_per_sample = 0U;
     seg->audio_next = 0U;
 }
 
-/* Load the audio track description; segments without a known codec stay muted. */
+/* Only AAC is supported; other codecs stay muted. */
 static void pt_pb_open_audio(pt_pb_seg_t *seg)
 {
-    uint32_t bytes_per_sec;
     uint32_t first_size = 0U;
     uint32_t codec;
 
@@ -349,34 +347,26 @@ static void pt_pb_open_audio(pt_pb_seg_t *seg)
         return;
     }
     seg->audio_channels = MP4_audio_channels(seg->mp4);
-    seg->audio_bits = MP4_audio_bits(seg->mp4);
     seg->audio_rate = MP4_audio_rate(seg->mp4);
     seg->audio_samples = MP4_audio_samples(seg->mp4);
     codec = MP4_audio_format(seg->mp4);
-    if (codec == MP4_CODEC_PCM_SOWT || codec == MP4_CODEC_PCM_TWOS) {
-        seg->audio_enc = (uint8_t)AUDIO_ENC_TYPE_PCM;
-    } else if (codec == MP4_CODEC_ALAW) {
-        seg->audio_enc = (uint8_t)AUDIO_ENC_TYPE_G711A;
-    } else if (codec == MP4_CODEC_ULAW) {
-        seg->audio_enc = (uint8_t)AUDIO_ENC_TYPE_G711U;
+    if (codec == MP4_CODEC_AAC) {
+        seg->audio_enc = (uint8_t)AUDIO_ENC_TYPE_AAC;
     }
     if (seg->audio_enc == 0U || seg->audio_channels == 0U ||
-        seg->audio_bits == 0U || seg->audio_rate == 0U ||
-        seg->audio_samples == 0U ||
+        seg->audio_rate == 0U || seg->audio_samples == 0U ||
         MP4_set_audio_read_index(seg->mp4, 0U, &first_size) != 0 ||
         first_size == 0U) {
         pt_pb_reset_audio(seg);
         return;
     }
-    /* Packets carry a fixed duration; derive it from the first packet size. */
-    bytes_per_sec = seg->audio_rate * seg->audio_channels * (seg->audio_bits / 8U);
-    seg->audio_ms_per_sample = (bytes_per_sec > 0U) ?
-                                   (first_size * 1000U) / bytes_per_sec : 0U;
+    /* AAC-LC carries 1024 samples per frame. */
+    seg->audio_ms_per_sample = (1024U * 1000U) / seg->audio_rate;
     if (seg->audio_ms_per_sample == 0U) {
-        seg->audio_ms_per_sample = 20U;
+        seg->audio_ms_per_sample = 64U;
     }
-    LOGI("open audio: %uch %ubit %uHz pkt=%u ms=%u n=%u enc=%u\n",
-         (unsigned)seg->audio_channels, (unsigned)seg->audio_bits,
+    LOGI("open audio: %uch %uHz pkt=%u ms=%u n=%u enc=%u\n",
+         (unsigned)seg->audio_channels,
          (unsigned)seg->audio_rate, (unsigned)first_size,
          (unsigned)seg->audio_ms_per_sample,
          (unsigned)seg->audio_samples, (unsigned)seg->audio_enc);
@@ -1072,6 +1062,8 @@ static void pt_pb_handle_start(cJSON *id)
         status = EVT_STATUS_BUSY;               /* no new sessions during formatting */
     } else if (s_pb.session_active) {
         status = EVT_STATUS_OK;                 /* idempotent */
+    } else if (pt_download_service_is_active()) {
+        status = EVT_STATUS_BUSY;               /* mutually exclusive with download */
     } else if (doorbell_preview_is_on()) {
         status = EVT_STATUS_BUSY;               /* mutually exclusive with live preview */
     } else if (!pt_sd_storage_is_ready()) {

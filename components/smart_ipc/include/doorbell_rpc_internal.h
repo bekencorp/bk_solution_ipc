@@ -27,6 +27,8 @@ bool doorbell_rpc_privacy_enabled(void);
 
 /* doorbell_rpc_core.c */
 bk_err_t doorbell_rpc_storage_delete_clips(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_storage_download_start(cJSON *params, cJSON *id);
+bk_err_t doorbell_rpc_storage_download_stop(cJSON *params, cJSON *id);
 
 /* doorbell_rpc_preview.c */
 bk_err_t doorbell_rpc_preview_start(cJSON *params, cJSON *id);

@@ -23,6 +23,8 @@ static const db_rpc_entry_t s_rpc_table[] =
 {
     /* storage */
     { "ipc.storage.deleteClips",              doorbell_rpc_storage_delete_clips },
+    { "ipc.storage.startDownload",            doorbell_rpc_storage_download_start },
+    { "ipc.storage.stopDownload",             doorbell_rpc_storage_download_stop },
     /* preview */
     { "ipc.preview.start",                    doorbell_rpc_preview_start },
     { "ipc.preview.stop",                     doorbell_rpc_preview_stop },

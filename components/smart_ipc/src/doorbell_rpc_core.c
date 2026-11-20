@@ -88,3 +88,30 @@ bk_err_t doorbell_rpc_storage_delete_clips(cJSON *params, cJSON *id)
     cJSON_AddNumberToObject(result, "count", (double)accepted);
     return doorbell_rpc_send_result(id, result);
 }
+
+/* ipc.storage.startDownload : params/result are handled by the device, which
+ * owns utc->file lookup, mutual exclusion and the offset session. */
+bk_err_t doorbell_rpc_storage_download_start(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+
+    if (ops == NULL || ops->download_start == NULL)
+    {
+        return doorbell_rpc_send_ctrl_status(id, IPC_DEVICE_CTRL_UNSUPPORTED, NULL);
+    }
+    ops->download_start(params, id);
+    return BK_OK;
+}
+
+/* ipc.storage.stopDownload : idempotent, replies {"stopped": true}. */
+bk_err_t doorbell_rpc_storage_download_stop(cJSON *params, cJSON *id)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+
+    if (ops == NULL || ops->download_stop == NULL)
+    {
+        return doorbell_rpc_send_ctrl_status(id, IPC_DEVICE_CTRL_UNSUPPORTED, NULL);
+    }
+    ops->download_stop(params, id);
+    return BK_OK;
+}

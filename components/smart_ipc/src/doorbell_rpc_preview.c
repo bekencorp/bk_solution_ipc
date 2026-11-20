@@ -17,6 +17,14 @@ bool doorbell_rpc_playback_active(void)
     return (ops != NULL && ops->playback_active != NULL && ops->playback_active());
 }
 
+/* Download holds the VIDEO channel; preview must not run concurrently. */
+static bool doorbell_rpc_download_active(void)
+{
+    const ipc_device_control_ops_t *ops = ipc_device_control_get_ops();
+
+    return (ops != NULL && ops->download_active != NULL && ops->download_active());
+}
+
 /* ipc.preview.start : start live uplink. */
 bk_err_t doorbell_rpc_preview_start(cJSON *params, cJSON *id)
 {
@@ -33,6 +41,10 @@ bk_err_t doorbell_rpc_preview_start(cJSON *params, cJSON *id)
         status = IPC_DEVICE_CTRL_ALREADY;
     }
     else if (doorbell_rpc_playback_active())
+    {
+        status = IPC_DEVICE_CTRL_BUSY;
+    }
+    else if (doorbell_rpc_download_active())
     {
         status = IPC_DEVICE_CTRL_BUSY;
     }

@@ -10,6 +10,7 @@
 #include <os/mem.h>
 #include <os/os.h>
 
+#include "aacenc_lib.h"
 #include "app_camera.h"
 #include "audio_stream_hub.h"
 #include "bk_video_recorder_ctlr.h"
@@ -25,6 +26,12 @@
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
 #define PT_RECORD_FPS                  20U
+#define PT_RECORD_AAC_BITRATE          32000U
+#define PT_RECORD_AAC_RATE             16000U
+#define PT_RECORD_AAC_FRAME            1024U
+#define PT_RECORD_AAC_IN_BYTES         (PT_RECORD_AAC_FRAME * 2U)
+#define PT_RECORD_AAC_IN_MAX           (PT_RECORD_AAC_IN_BYTES + AUDIO_STREAM_HUB_CHUNK_MAX)
+#define PT_RECORD_AAC_OUT_BYTES        2048U
 #define PT_RECORD_PRE_ROLL_MS          2000ULL
 #define PT_RECORD_SEGMENT_MS           (600U * 1000U)
 #define PT_RECORD_RTC_RETRY_MS         10000U
@@ -82,7 +89,10 @@ typedef struct {
     bool video_t0_valid;
     bool audio_synced;
     uint64_t video_t0_ms;
-    uint8_t audio_buf[AUDIO_STREAM_HUB_CHUNK_MAX];
+    HANDLE_AACENCODER aac;
+    uint32_t aac_in_len;
+    uint8_t aac_in[PT_RECORD_AAC_IN_MAX];
+    uint8_t aac_out[PT_RECORD_AAC_OUT_BYTES];
 } pt_record_ctx_t;
 
 static pt_record_ctx_t s_record;
@@ -284,15 +294,80 @@ static int pt_record_get_frame_cb(void *user_data,
     return 0;
 }
 
+static bool pt_record_aac_open(void)
+{
+    HANDLE_AACENCODER enc = NULL;
+
+    if (s_record.aac != NULL) {
+        return true;
+    }
+    if (aacEncOpen(&enc, 1, 1) != AACENC_OK) {
+        return false;
+    }
+    if (aacEncoder_SetParam(enc, AACENC_AOT, 2) != AACENC_OK ||
+        aacEncoder_SetParam(enc, AACENC_SAMPLERATE, PT_RECORD_AAC_RATE) != AACENC_OK ||
+        aacEncoder_SetParam(enc, AACENC_CHANNELMODE, MODE_1) != AACENC_OK ||
+        aacEncoder_SetParam(enc, AACENC_CHANNELORDER, 1) != AACENC_OK ||
+        aacEncoder_SetParam(enc, AACENC_BITRATE, PT_RECORD_AAC_BITRATE) != AACENC_OK ||
+        aacEncoder_SetParam(enc, AACENC_TRANSMUX, TT_MP4_RAW) != AACENC_OK ||
+        aacEncoder_SetParam(enc, AACENC_AFTERBURNER, 0) != AACENC_OK ||
+        aacEncEncode(enc, NULL, NULL, NULL, NULL) != AACENC_OK) {
+        (void)aacEncClose(&enc);
+        return false;
+    }
+    s_record.aac = enc;
+    return true;
+}
+
+static int pt_record_aac_encode(uint8_t *out, uint32_t *out_len,
+                                uint32_t *in_used)
+{
+    AACENC_BufDesc in_buf = {0};
+    AACENC_BufDesc out_buf = {0};
+    AACENC_InArgs in_args = {0};
+    AACENC_OutArgs out_args = {0};
+    int in_id = IN_AUDIO_DATA;
+    int out_id = OUT_BITSTREAM_DATA;
+    int in_size = PT_RECORD_AAC_IN_BYTES;
+    int in_elem = 2;
+    int out_size = PT_RECORD_AAC_OUT_BYTES;
+    int out_elem = 1;
+    void *in_ptr = s_record.aac_in;
+    void *out_ptr = out;
+
+    in_args.numInSamples = PT_RECORD_AAC_IN_BYTES / 2;
+    in_buf.numBufs = 1;
+    in_buf.bufs = &in_ptr;
+    in_buf.bufferIdentifiers = &in_id;
+    in_buf.bufSizes = &in_size;
+    in_buf.bufElSizes = &in_elem;
+
+    out_buf.numBufs = 1;
+    out_buf.bufs = &out_ptr;
+    out_buf.bufferIdentifiers = &out_id;
+    out_buf.bufSizes = &out_size;
+    out_buf.bufElSizes = &out_elem;
+
+    if (aacEncEncode(s_record.aac, &in_buf, &out_buf,
+                     &in_args, &out_args) != AACENC_OK) {
+        return -1;
+    }
+    *out_len = (uint32_t)out_args.numOutBytes;
+    *in_used = (out_args.numInSamples > 0) ?
+                   (uint32_t)out_args.numInSamples : 0U;
+    return 0;
+}
+
 static int pt_record_get_audio_cb(void *user_data,
                                   video_recorder_audio_data_t *audio_data)
 {
     uint32_t length = 0U;
-    bk_err_t ret;
+    uint32_t used = 0U;
+    uint32_t used_bytes;
 
     (void)user_data;
     if (audio_data == NULL || s_record.audio_reader == NULL ||
-        !s_record.video_t0_valid) {
+        s_record.aac == NULL || !s_record.video_t0_valid) {
         return -1;
     }
     if (!s_record.audio_synced) {
@@ -300,13 +375,40 @@ static int pt_record_get_audio_cb(void *user_data,
             s_record.audio_reader, s_record.video_t0_ms);
         s_record.audio_synced = true;
     }
-    ret = audio_stream_hub_reader_read(
-        s_record.audio_reader, s_record.audio_buf,
-        (uint32_t)sizeof(s_record.audio_buf), &length);
-    if (ret != BK_OK || length == 0U) {
+
+    /* One AAC-LC frame is 1024 samples; accumulate 640-byte hub chunks. */
+    while (s_record.aac_in_len < PT_RECORD_AAC_IN_BYTES) {
+        uint32_t got = 0U;
+
+        if (audio_stream_hub_reader_read(
+                s_record.audio_reader,
+                s_record.aac_in + s_record.aac_in_len,
+                (uint32_t)sizeof(s_record.aac_in) - s_record.aac_in_len,
+                &got) != BK_OK || got == 0U) {
+            break;
+        }
+        s_record.aac_in_len += got;
+    }
+    if (s_record.aac_in_len < PT_RECORD_AAC_IN_BYTES) {
         return -1;
     }
-    audio_data->data = s_record.audio_buf;
+
+    if (pt_record_aac_encode(s_record.aac_out, &length, &used) != 0) {
+        s_record.aac_in_len = 0U;
+        return -1;
+    }
+    /* FDK may consume fewer samples than provided; keep the remainder. */
+    used_bytes = used * 2U;
+    if (used_bytes > s_record.aac_in_len) {
+        used_bytes = s_record.aac_in_len;
+    }
+    s_record.aac_in_len -= used_bytes;
+    memmove(s_record.aac_in, s_record.aac_in + used_bytes,
+            s_record.aac_in_len);
+    if (length == 0U) {
+        return -1;
+    }
+    audio_data->data = s_record.aac_out;
     audio_data->length = length;
     return 0;
 }
@@ -336,17 +438,21 @@ static bk_err_t pt_record_ensure_recorder_locked(void)
         return BK_ERR_STATE;
     }
 
+    if (!pt_record_aac_open()) {
+        LOGE("aac encoder init failed, record video only\r\n");
+    }
+
     config.record_type = VIDEO_RECORDER_TYPE_MP4;
     config.record_format = VIDEO_RECORDER_FORMAT_H264;
     config.record_framerate = PT_RECORD_FPS;
     config.video_width = camera_config->isp.mp_width;
     config.video_height = camera_config->isp.mp_height;
-    config.audio_channels = 1U;
-    config.audio_rate = 16000U;
+    config.audio_channels = (s_record.aac != NULL) ? 1U : 0U;
+    config.audio_rate = PT_RECORD_AAC_RATE;
     config.audio_bits = 16U;
-    config.audio_format = VIDEO_RECORDER_AUDIO_FORMAT_PCM;
+    config.audio_format = VIDEO_RECORDER_AUDIO_FORMAT_AAC;
     config.get_frame_cb = pt_record_get_frame_cb;
-    config.get_audio_cb = pt_record_get_audio_cb;
+    config.get_audio_cb = (s_record.aac != NULL) ? pt_record_get_audio_cb : NULL;
     config.release_frame_cb = pt_record_release_frame_cb;
     ret = bk_video_recorder_new(&s_record.recorder, &config);
     if (ret != AVDK_ERR_OK) {
@@ -508,6 +614,7 @@ static bk_err_t pt_record_start_locked(void)
     }
     s_record.video_t0_valid = false;
     s_record.audio_synced = false;
+    s_record.aac_in_len = 0U;
     /* Audio is optional: a missing source must never block recording. */
     s_record.audio_reader = audio_stream_hub_reader_open();
     if (s_record.audio_reader == NULL) {
@@ -628,6 +735,10 @@ bk_err_t pt_record_service_deinit(void)
         (void)rtos_unlock_mutex(&s_record.lock);
     }
     (void)pt_sd_storage_service_deinit();
+    if (s_record.aac != NULL) {
+        (void)aacEncClose(&s_record.aac);
+        s_record.aac = NULL;
+    }
     if (s_record.delete_utc != NULL) {
         psram_free(s_record.delete_utc);
         s_record.delete_utc = NULL;

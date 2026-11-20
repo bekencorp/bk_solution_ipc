@@ -104,7 +104,7 @@ static const pt_cmd_capability_t s_capabilities[] = {
     { "speaker.volume", true, "{\"min\":0,\"max\":100,\"step\":10}" },
     { "device.reboot", true, NULL },
     { "device.networkInfo", true, NULL },
-    { "storage.download", false, NULL },
+    { "storage.download", true, "{\"chunkSize\":16384,\"resume\":1,\"crc\":1}" },
 #if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
     { "wifi.getInfo", true, NULL },
     { "wifi.backup", true, "{\"maxNum\":3}" },

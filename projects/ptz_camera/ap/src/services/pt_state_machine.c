@@ -14,6 +14,7 @@
 #include "prompt_tone.h"
 #include "audio_output.h"
 #include "doorbell_audio_device.h"
+#include "pt_download_service.h"
 #include "pt_hardware_service.h"
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
@@ -417,6 +418,10 @@ static void pt_state_machine_stop_monitoring(void)
 
 static void pt_state_machine_enter_privacy(void)
 {
+    /* Download is independent of the camera pipeline; stop it even when the
+     * state machine is not in WORKING (for example, camera already idle). */
+    pt_download_service_stop();
+
     if (s_pt_state_machine.state != PT_STATE_WORKING) {
         pt_privacy_service_notify_result(BK_OK);
         return;

@@ -14,6 +14,7 @@
 #include "network_transfer.h"
 #include "prompt_tone.h"
 #include "audio_output.h"
+#include "pt_download_service.h"
 #include "pt_hardware_service.h"
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
@@ -444,6 +445,10 @@ static ipc_device_ctrl_status_t pt_device_control_set_privacy(
     if (enabled && pt_playback_service_is_active()) {
         /* Playback owns the video channel and is not available in privacy. */
         pt_playback_service_stop();
+    }
+    if (enabled) {
+        /* Download is a video-channel session; stop it before privacy takes over. */
+        pt_download_service_stop();
     }
 
     ret = pt_privacy_service_set(enabled);
@@ -1100,9 +1105,11 @@ static ipc_device_ctrl_status_t pt_device_control_set_follow(bool enabled,
 
 static void pt_device_control_disconnected(void)
 {
-    /* Stop playback automatically on disconnect: raise abort first to interrupt
-     * sending, then let the playback thread clean up, so the event thread never blocks. */
+    /* Stop playback/download automatically on disconnect: raise abort first to
+     * interrupt sending, then let the worker threads clean up, so the event
+     * thread never blocks. */
     pt_playback_service_stop();
+    pt_download_service_stop();
     if (!s_control.initialized ||
         rtos_lock_mutex(&s_control.lock) != BK_OK) {
         return;
@@ -1204,6 +1211,11 @@ ipc_device_ctrl_status_t pt_device_control_format_start(
         return IPC_DEVICE_CTRL_ERROR;
     }
     if (s_control.format_active) {
+        (void)rtos_unlock_mutex(&s_control.lock);
+        return IPC_DEVICE_CTRL_BUSY;
+    }
+    if (pt_download_service_is_active()) {
+        /* Download holds the SD file and the VIDEO channel. */
         (void)rtos_unlock_mutex(&s_control.lock);
         return IPC_DEVICE_CTRL_BUSY;
     }
@@ -1493,6 +1505,9 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .playback_stop = pt_playback_service_cmd_stop,
     .playback_get_status = pt_playback_service_cmd_get_status,
     .playback_active = pt_playback_service_is_active,
+    .download_start = pt_download_service_cmd_start,
+    .download_stop = pt_download_service_cmd_stop,
+    .download_active = pt_download_service_is_active,
     .storage_get_info = pt_device_control_storage_get_info,
     .storage_format = pt_device_control_storage_format,
     .device_reboot = pt_device_control_reboot,

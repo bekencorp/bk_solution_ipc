@@ -22,6 +22,7 @@ set(srcs
     src/services/pt_sd_storage_service.c
     src/services/pt_record_service.c
     src/services/pt_playback_service.c
+    src/services/pt_download_service.c
     src/services/pt_ptz_session.c
     src/services/pt_state_store.c
     src/services/pt_command_core.c
