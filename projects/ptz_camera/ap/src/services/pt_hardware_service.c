@@ -33,8 +33,6 @@
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
-#define PT_HARDWARE_MOTOR_SELF_CHECK_TIMEOUT_MS (30000)
-#define PT_HARDWARE_PROMPT_TONE_TIMEOUT_MS       (5000)
 #define PT_HARDWARE_WORKING_SP_WIDTH            (320u)
 #define PT_HARDWARE_WORKING_SP_HEIGHT           (180u)
 #define PT_HARDWARE_QR_SP_WIDTH                 (640u)
@@ -473,46 +471,10 @@ static bk_err_t pt_hardware_service_camera_turn_off(void)
     return BK_OK;
 }
 
-static bk_err_t pt_hardware_service_motor_self_check(void)
-{
-    bk_err_t ret;
-
-    if (!s_hardware_service.motor_ready && pt_motor_init() != BK_OK) {
-        return BK_FAIL;
-    }
-    s_hardware_service.motor_ready = true;
-
-    ret = prompt_tone_play(PROMPT_TONE_TONE1);
-    if (ret == BK_OK) {
-        ret = prompt_tone_wait_idle(PT_HARDWARE_PROMPT_TONE_TIMEOUT_MS);
-        if (ret != BK_OK) {
-            LOGW("wait self-check prompt tone failed: %d\r\n", ret);
-        }
-    } else {
-        LOGW("play self-check prompt tone failed: %d\r\n", ret);
-    }
-
-    pt_motor_set_self_check_fast(true);
-    ret = pt_motor_self_check();
-    if (ret == BK_OK) {
-        ret = pt_motor_wait_idle(PT_HARDWARE_MOTOR_SELF_CHECK_TIMEOUT_MS);
-    }
-    if (ret == BK_OK) {
-        ret = pt_motor_go_pos(PT_MOTOR_DEFAULT_PAN_STEP,
-                              PT_MOTOR_DEFAULT_TILT_STEP);
-    }
-    if (ret == BK_OK) {
-        ret = pt_motor_wait_idle(PT_HARDWARE_MOTOR_SELF_CHECK_TIMEOUT_MS);
-    }
-    pt_motor_set_self_check_fast(false);
-    return ret;
-}
-
 static bk_err_t pt_hardware_service_boot_init(const pt_command_t *cmd)
 {
     pt_register_info_t *info =
         cmd ? (pt_register_info_t *)cmd->data : NULL;
-    bk_err_t ret;
 
     if (info == NULL || cmd->data_len < sizeof(*info)) {
         return BK_ERR_PARAM;
@@ -521,27 +483,29 @@ static bk_err_t pt_hardware_service_boot_init(const pt_command_t *cmd)
 
     if (pt_motor_init() == BK_OK) {
         s_hardware_service.motor_ready = true;
+    } else {
+        LOGE("motor init failed, PTZ unavailable\r\n");
     }
 
-    ret = pt_hardware_service_motor_self_check();
+    /* Boot is announced immediately and the motor stays still: the first
+     * calibration is deferred until the cloud connection is up, so BLE/QR
+     * provisioning is no longer blocked by the ~20 s self-check sweep. */
+    if (prompt_tone_play(PROMPT_TONE_TONE1) != BK_OK) {
+        LOGW("play boot prompt tone failed\r\n");
+    }
 
-    /* Start the PTZ arbitration layer only after the zero point has been
-     * rebuilt, so a persisted cruise can never fight the boot self-check. */
+    /* The arbitration layer can start before the zero point is rebuilt: the
+     * first calibration is requested after MQTT is online, and cruise stays
+     * disabled until it completes (see pt_ptz_session.c). */
     (void)pt_ptz_session_init();
 
 #if defined(CONFIG_INTEGRATION_DOORBELL)
     /*
      * Bring up the doorbell subsystem (including BLE provisioning
-     * advertising) only after the self check completes, so the phone cannot
-     * finish provisioning while the self check is still running.
+     * advertising) immediately; nothing here waits for the motor.
      */
     doorbell_core_init();
 #endif
-
-    if (ret != BK_OK) {
-        LOGE("motor self check failed: %d\r\n", ret);
-        return ret;
-    }
 
     /*
      * Report the real persisted registration state so a provisioned device

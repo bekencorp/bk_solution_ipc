@@ -67,9 +67,10 @@ bk_err_t pt_ptz_session_preset_delete(uint8_t index);
 /* Asynchronous: returns once the jump is queued, the worker drives the motor. */
 bk_err_t pt_ptz_session_preset_goto(uint8_t index);
 
-/* Cruise configuration. Enabling is only accepted from IDLE; disabling is
- * always accepted. It only stops the motor when a cruise actually holds it, so
- * calibration / preset moves are not disturbed. */
+/* Cruise configuration. Enabling is only accepted from IDLE after the one-shot
+ * boot calibration completed; disabling is always accepted. It only stops the
+ * motor when a cruise actually holds it, so calibration / preset moves are not
+ * disturbed. */
 bk_err_t pt_ptz_session_cruise_configure(bool enabled, uint8_t mode,
                                          const pt_cruise_t *windows);
 void pt_ptz_session_cruise_get(bool *enabled, uint8_t *mode,
@@ -79,11 +80,17 @@ void pt_ptz_session_cruise_get(bool *enabled, uint8_t *mode,
  * the boot self-check) and returns to the pre-calibration position. */
 bk_err_t pt_ptz_session_calibrate(void);
 
+/* One-shot boot calibration: sweep to the zero point, then return to the fixed
+ * center position. The request is served by the PTZ worker once the mechanism
+ * is idle; cruise and cruise configuration stay disabled until it completes. */
+bk_err_t pt_ptz_session_request_boot_calibration(void);
+
 /* True only while IDLE and not in privacy: PRESET / CRUISE / CALIB suppress
  * follow pulses so an internal module cannot stop or fight the motor behind
  * the owner's back. */
 bool pt_ptz_session_can_follow(void);
-/* True only while the calibration sequence is running. */
+/* True while the calibration sequence is running or a boot calibration is
+ * pending. */
 bool pt_ptz_session_is_calibrating(void);
 /* True only while cruise is inside an active time window and actually moving. */
 bool pt_ptz_session_is_cruising(void);

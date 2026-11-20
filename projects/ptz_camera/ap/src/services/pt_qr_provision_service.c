@@ -281,6 +281,11 @@ static bk_err_t pt_qr_provision_service_open_buffers(void)
         s_qr_service.results[i].payload_len = 0;
     }
 
+    /* zbar's per-frame binarization buffer (640x360 = 225KB) goes to the
+     * PSRAM uncoded slab (MEM_SLAB_HEAP_UNCODED): the internal SRAM heap is
+     * too small and Wi-Fi/MQTT allocations would make it fail. */
+    zbar_qr_set_mem_type(ZBAR_QR_MEM_TYPE_PSRAM_UNCODED);
+
     s_qr_service.decoder = zbar_qr_create();
     if (s_qr_service.decoder == NULL) {
         LOGE("zbar_qr_create failed\r\n");

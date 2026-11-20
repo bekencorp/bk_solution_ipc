@@ -9,6 +9,7 @@
 #include "pt_settings.h"
 #include "pt_state_machine.h"
 #include "pt_state_store.h"
+#include "pt_ptz_session.h"
 
 #define TAG "pt_privacy"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -122,6 +123,15 @@ bk_err_t pt_privacy_service_set(bool enabled)
 
     if (!s_privacy.initialized) {
         return BK_ERR_STATE;
+    }
+
+    /* Entering privacy aborts the mechanism, which would cut the one-shot boot
+     * calibration short. Reject the transition before the setting is committed;
+     * disabling privacy is always allowed. */
+    if (enabled && !pt_privacy_service_is_enabled() &&
+        pt_ptz_session_is_calibrating()) {
+        LOGW("privacy enable rejected: calibration in progress\r\n");
+        return BK_ERR_BUSY;
     }
 
     if (rtos_lock_mutex(&s_privacy.lock) != BK_OK) {

@@ -678,6 +678,11 @@ static void pt_state_machine_handle_unprovisioned(const pt_event_t *event)
 
     case PT_EVT_CLOUD_CONNECTED:
         pt_state_machine_enter_working();
+        if (s_pt_state_machine.state == PT_STATE_WORKING) {
+            /* First cloud connection after provisioning: rebuild the PTZ zero
+             * point in the background and return to the center position. */
+            (void)pt_ptz_session_request_boot_calibration();
+        }
         break;
 
     case PT_EVT_CLOUD_CONNECT_FAILED:
@@ -714,6 +719,9 @@ static void pt_state_machine_handle_working(const pt_event_t *event)
 
     case PT_EVT_CLOUD_CONNECTED:
         LOGI("TODO sync pending alarms\r\n");
+        /* Already in WORKING (saved-profile boot): the first MQTT ONLINE is the
+         * signal to run the one-shot PTZ calibration. */
+        (void)pt_ptz_session_request_boot_calibration();
         break;
 
     case PT_EVT_CLOUD_CONNECT_FAILED:

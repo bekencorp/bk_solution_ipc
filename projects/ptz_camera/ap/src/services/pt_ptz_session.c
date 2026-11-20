@@ -53,6 +53,11 @@ static volatile uint8_t s_job_index;
 static volatile bool s_cruise_stop;
 static volatile bool s_cruise_active;
 static volatile bool s_abort;
+/* One-shot boot calibration state. s_boot_cal_done is set once the worker has
+ * served the request, regardless of the sweep result: the mechanism is then
+ * treated as trustworthy and cruise may start. */
+static volatile bool s_boot_cal_pending;
+static volatile bool s_boot_cal_done;
 static const char *s_last_error = "none";
 static pt_ptz_done_cb_t s_done_cb;
 static pt_ptz_cruise_ctx_t s_cruise;
@@ -194,25 +199,20 @@ static bool pt_ptz_session_delay(uint32_t delay_ms, bool cruise)
     return true;
 }
 
-static pt_ptz_result_t pt_ptz_session_do_calibration(void)
+static pt_ptz_result_t pt_ptz_session_do_calibration_to(int target_pan,
+                                                        int target_tilt)
 {
-    pt_motor_pos_t saved;
     bk_err_t ret;
     pt_ptz_result_t result = PT_PTZ_RESULT_OK;
 
-    if (pt_motor_get_pos(&saved) != BK_OK) {
-        s_last_error = "internal";
-        return PT_PTZ_RESULT_FAILED;
-    }
-
-    LOGI("calibration start: saved pan=%d tilt=%d\r\n", saved.pan, saved.tilt);
+    LOGI("calibration start: target pan=%d tilt=%d\r\n", target_pan, target_tilt);
     pt_motor_set_self_check_fast(true);
     ret = pt_motor_self_check();
     if (ret == BK_OK) {
         ret = pt_ptz_session_wait_idle(PT_PTZ_CALIB_TIMEOUT_MS, false);
     }
     if (ret == BK_OK) {
-        ret = pt_motor_go_pos(saved.pan, saved.tilt);
+        ret = pt_motor_go_pos(target_pan, target_tilt);
     }
     if (ret == BK_OK) {
         ret = pt_ptz_session_wait_idle(PT_PTZ_CALIB_TIMEOUT_MS, false);
@@ -230,7 +230,7 @@ static pt_ptz_result_t pt_ptz_session_do_calibration(void)
         result = PT_PTZ_RESULT_FAILED;
     } else {
         s_last_error = "none";
-        LOGI("calibration done: pan=%d tilt=%d\r\n", saved.pan, saved.tilt);
+        LOGI("calibration done: pan=%d tilt=%d\r\n", target_pan, target_tilt);
     }
 
     if (result != PT_PTZ_RESULT_OK) {
@@ -240,6 +240,18 @@ static pt_ptz_result_t pt_ptz_session_do_calibration(void)
         LOGW("calibration aborted: %d\r\n", (int)result);
     }
     return result;
+}
+
+static pt_ptz_result_t pt_ptz_session_do_calibration(void)
+{
+    pt_motor_pos_t saved;
+
+    if (pt_motor_get_pos(&saved) != BK_OK) {
+        s_last_error = "internal";
+        return PT_PTZ_RESULT_FAILED;
+    }
+
+    return pt_ptz_session_do_calibration_to(saved.pan, saved.tilt);
 }
 
 static pt_ptz_result_t pt_ptz_session_do_goto_preset(uint8_t index)
@@ -377,6 +389,11 @@ static bool pt_ptz_session_cruise_due(void)
 {
     pt_cruise_t windows;
 
+    /* Cruise drives absolute step positions, so it must wait for the first
+     * calibration that rebuilds the zero point after power-up. */
+    if (!s_boot_cal_done) {
+        return false;
+    }
     if (s_cruise_stop || pt_privacy_service_is_active() ||
         pt_settings_get_u8(PT_SLOT_CRUISE_ENABLE) == 0u) {
         return false;
@@ -413,6 +430,29 @@ static void pt_ptz_session_worker(void *arg)
             pt_ptz_session_leave(PT_PTZ_STATE_PRESET);
             if (s_done_cb != NULL) {
                 s_done_cb(PT_PTZ_JOB_DONE_PRESET, index, result);
+            }
+        } else if (s_boot_cal_pending && !s_boot_cal_done &&
+                   s_state == PT_PTZ_STATE_IDLE) {
+            /* First calibration after the cloud connection is up. It returns to
+             * the fixed center position, unlike the APP calibration which
+             * restores the pre-calibration position. */
+            s_boot_cal_pending = false;
+            if (!pt_ptz_session_enter(PT_PTZ_STATE_CALIB)) {
+                /* Another owner won the race; retry on a later poll. */
+                s_boot_cal_pending = true;
+            } else {
+                /* Privacy may already be enabled at boot; like the APP
+                 * calibration job, clear the abort so the sweep can run. */
+                pt_ptz_result_t result;
+
+                s_abort = false;
+                result = pt_ptz_session_do_calibration_to(
+                    PT_MOTOR_DEFAULT_PAN_STEP, PT_MOTOR_DEFAULT_TILT_STEP);
+
+                s_abort = false;
+                pt_ptz_session_leave(PT_PTZ_STATE_CALIB);
+                s_boot_cal_done = true;
+                LOGI("boot calibration done result=%d\r\n", (int)result);
             }
         } else if (s_state == PT_PTZ_STATE_CRUISE) {
             if (s_cruise_stop || s_abort) {
@@ -454,6 +494,8 @@ bk_err_t pt_ptz_session_init(void)
     }
 
     s_state = PT_PTZ_STATE_IDLE;
+    s_boot_cal_pending = false;
+    s_boot_cal_done = false;
     ret = rtos_create_thread(&s_thread, BEKEN_DEFAULT_WORKER_PRIORITY, "pt_ptz",
                              (beken_thread_function_t)pt_ptz_session_worker,
                              PT_PTZ_WORKER_STACK, NULL);
@@ -465,8 +507,9 @@ bk_err_t pt_ptz_session_init(void)
         return ret;
     }
 
-    /* A persisted cruise is resumed by the worker as soon as the RTC is valid
-     * and the current time falls inside a configured window. */
+    /* A persisted cruise is resumed by the worker once the first calibration has
+     * rebuilt the zero point, the RTC is valid and the current time falls inside
+     * a configured window. */
     s_cruise.row = 0u;
     s_cruise.forward = 0u;
     s_cruise.preset_idx = (uint8_t)(PT_PRESET_NUM - 1u);
@@ -593,6 +636,10 @@ bk_err_t pt_ptz_session_cruise_configure(bool enabled, uint8_t mode,
          mode != PT_PTZ_CRUISE_MODE_PRESET)) {
         return BK_ERR_PARAM;
     }
+    if (enabled && !s_boot_cal_done) {
+        LOGW("cruise enable rejected: boot calibration pending\r\n");
+        return BK_ERR_BUSY;
+    }
 
     if (enabled) {
         /* Re-sending the configuration while already cruising only updates the
@@ -671,6 +718,21 @@ bk_err_t pt_ptz_session_calibrate(void)
     return BK_OK;
 }
 
+bk_err_t pt_ptz_session_request_boot_calibration(void)
+{
+    if (s_lock == NULL) {
+        return BK_ERR_STATE;
+    }
+    if (s_boot_cal_done || s_boot_cal_pending) {
+        return BK_OK;
+    }
+
+    s_boot_cal_pending = true;
+    pt_ptz_session_wake();
+    LOGI("boot calibration requested\r\n");
+    return BK_OK;
+}
+
 void pt_ptz_session_set_done_callback(pt_ptz_done_cb_t cb)
 {
     s_done_cb = cb;
@@ -721,7 +783,10 @@ bool pt_ptz_session_can_follow(void)
 
 bool pt_ptz_session_is_calibrating(void)
 {
-    return s_state == PT_PTZ_STATE_CALIB;
+    /* A requested-but-not-started boot calibration counts as calibrating: the
+     * position is not trustworthy yet and privacy must not abort the sweep. */
+    return s_state == PT_PTZ_STATE_CALIB ||
+           (s_boot_cal_pending && !s_boot_cal_done);
 }
 
 bool pt_ptz_session_is_cruising(void)
