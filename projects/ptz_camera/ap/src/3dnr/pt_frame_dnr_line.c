@@ -150,7 +150,6 @@ typedef struct {
 
 	isp_control_t *isp_control;
 	bk_isp_camera_ctlr_handle_t cam_handle;
-	uint8_t channel_acquired;
 
 	/* Copied by value: the caller's struct usually lives on its stack. */
 	pt_frame_dnr_ops_t ops;
@@ -967,14 +966,6 @@ static bk_err_t pt_frame_dnr_buffers_alloc(pt_frame_dnr_ctx_t *ctx)
 	return BK_OK;
 }
 
-static avdk_err_t pt_frame_dnr_channel_control(pt_frame_dnr_ctx_t *ctx,
-					       bk_cam_interface_ioctl_t command)
-{
-	uint8_t channel = ISP_MP_CHN_ID;
-
-	return bk_isp_camera_ctlr_ioctl(ctx->cam_handle, command, &channel);
-}
-
 bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 				 const pt_frame_dnr_ops_t *ops)
 {
@@ -1049,17 +1040,6 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 	rtos_get_semaphore(&ctx->worker_sem, BEKEN_WAIT_FOREVER);
 
 	/*
-	 * Take the MP channel away from the stock camera reader. In flexa mode the
-	 * reader cannot consume the channel at all and logs an error every second;
-	 * marking the channel as externally owned makes it idle quietly instead.
-	 */
-	if (pt_frame_dnr_channel_control(ctx, BK_CAM_IOCTL_CHANNEL_ACQUIRE) == AVDK_ERR_OK) {
-		ctx->channel_acquired = 1;
-	} else {
-		LOGW("MP channel acquire failed, camera reader will log flexa errors\r\n");
-	}
-
-	/*
 	 * The line ISR has to retire within (buf_cnt - 1) segment periods. At the
 	 * default priority a single long peer ISR can push it past that, so raise
 	 * ISP_MI above the other peripherals. The stop path restores the platform
@@ -1092,10 +1072,6 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 fail_channel:
 	/* Undo the boost applied above; stop() will not run for a failed start. */
 	arch_interrupt_set_priority(INT_SRC_ISP_MI, PT_DNR_ISP_MI_IRQ_PRIO_DEFAULT);
-	if (ctx->channel_acquired) {
-		(void)pt_frame_dnr_channel_control(ctx, BK_CAM_IOCTL_CHANNEL_RELEASE);
-		ctx->channel_acquired = 0;
-	}
 	ctx->worker_run = 0;
 	rtos_set_semaphore(&ctx->frame_sem);
 	rtos_get_semaphore(&ctx->worker_sem, BEKEN_WAIT_FOREVER);
@@ -1126,11 +1102,6 @@ bk_err_t pt_frame_dnr_line_stop(void)
 	 * following stock (non-3DNR) session runs with the same interrupt
 	 * priorities as before the 3DNR session. */
 	arch_interrupt_set_priority(INT_SRC_ISP_MI, PT_DNR_ISP_MI_IRQ_PRIO_DEFAULT);
-
-	if (ctx->channel_acquired) {
-		(void)pt_frame_dnr_channel_control(ctx, BK_CAM_IOCTL_CHANNEL_RELEASE);
-		ctx->channel_acquired = 0;
-	}
 
 	ctx->worker_run = 0;
 	rtos_set_semaphore(&ctx->frame_sem);
