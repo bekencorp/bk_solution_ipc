@@ -129,6 +129,14 @@ static bk_err_t doorbell_stop_current_service(void)
     return ret;
 }
 
+/* Persist the transport selected by the phone. Rewriting the same value on
+ * every start would add an EasyFlash entry per boot, so only write on change.
+ * doorbell_set_transport_service() also serializes the RMW across threads. */
+static void doorbell_save_transport_service(uint8_t service)
+{
+    (void)doorbell_set_transport_service(service);
+}
+
 bk_err_t doorbell_send_msg(doorbell_msg_t *msg)
 {
     bk_err_t ret = BK_OK;
@@ -249,12 +257,6 @@ static void doorbell_message_handle(void *param)
 
                     db_info->service = DOORBELL_SERVICE_LAN_UDP;
 
-#if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
-                    db_ntwk_service_info_t service_info;
-                    service_info.db_service = db_info->service;
-                    doorbell_save_ntwk_service_info_to_flash(&service_info);
-#endif
-
                     ret = doorbell_bk_network_transfer_init("udp_service", NULL);
                     if (ret != BK_OK)
                     {
@@ -275,6 +277,11 @@ static void doorbell_message_handle(void *param)
                         LOGW("start udp sdp failed: %d\n", result);
                     }
 #endif
+                    if (result == BK_OK)
+                    {
+                        /* Record the transport only after the service is up. */
+                        doorbell_save_transport_service(DOORBELL_SERVICE_LAN_UDP);
+                    }
                     doorbell_emit_event(DBEVT_LAN_UDP_SERVICE_START_RESPONSE, result);
                 }
                 break;
@@ -313,12 +320,6 @@ static void doorbell_message_handle(void *param)
 
                     db_info->service = DOORBELL_SERVICE_LAN_TCP;
 
-                    #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
-                    db_ntwk_service_info_t service_info;
-                    service_info.db_service = db_info->service;
-                    doorbell_save_ntwk_service_info_to_flash(&service_info);
-                    #endif
-
                     ret = doorbell_bk_network_transfer_init("tcp_service", NULL);
                     if (ret != BK_OK)
                     {
@@ -340,6 +341,11 @@ static void doorbell_message_handle(void *param)
                     }
                     #endif
 
+                    if (result == BK_OK)
+                    {
+                        /* Record the transport only after the service is up. */
+                        doorbell_save_transport_service(DOORBELL_SERVICE_LAN_TCP);
+                    }
                     doorbell_emit_event(DBEVT_LAN_TCP_SERVICE_START_RESPONSE, result);
                 }
                 break;
@@ -351,12 +357,9 @@ static void doorbell_message_handle(void *param)
                     if (db_info->service != DOORBELL_SERVICE_NONE)
                     {
                         LOGW("DBEVT_P2P_CS2_SERVICE_START_REQUEST service: %d already start up\n", db_info->service);
-                        if (db_info->service == DOORBELL_SERVICE_P2P_CS2)
-                        {
-                            doorbell_emit_event(DBEVT_P2P_CS2_SERVICE_START_RESPONSE, BK_OK);
-                            break;
-                        }
 
+                        /* Stop the old listener before the credential struct is
+                         * used again; the CS2 engine keeps a pointer to it. */
                         ret = doorbell_stop_current_service();
                         if (ret != BK_OK)
                         {
@@ -368,13 +371,70 @@ static void doorbell_message_handle(void *param)
 
                     db_info->service = DOORBELL_SERVICE_P2P_CS2;
 
-                   //p2p_cs2_key_t *key = (p2p_cs2_key_t *)msg.param;
                     ret = doorbell_bk_network_transfer_init("cs2_service", (void *)msg.param);
                     if (ret != BK_OK)
                     {
                         db_info->service = DOORBELL_SERVICE_NONE;
+                        doorbell_clear_p2p_cs2_started();
                         LOGE("start cs2_service failed: %d\n", ret);
                         doorbell_emit_event(DBEVT_P2P_CS2_SERVICE_START_RESPONSE, ret);
+                    }
+                    else
+                    {
+                        /* Remember the phone's transport choice only after the
+                         * listener is actually up, so a failed start cannot make
+                         * a later boot skip a working LAN transport. */
+                        doorbell_save_transport_service(DOORBELL_SERVICE_P2P_CS2);
+                    }
+                }
+                break;
+
+                case DBEVT_P2P_CS2_SERVICE_RESTART_REQUEST:
+                {
+                    LOGI("DBEVT_P2P_CS2_SERVICE_RESTART_REQUEST\n");
+
+                    if (!doorbell_pending_p2p_cs2_key_valid())
+                    {
+                        /* A newer restart event already consumed the pending
+                         * credentials; this one is stale, keep the listener. */
+                        LOGI("no pending CS2 credentials, restart already handled\n");
+                        doorbell_emit_event(DBEVT_P2P_CS2_SERVICE_START_RESPONSE, BK_OK);
+                        break;
+                    }
+
+                    /* Rebind: stop the listener registered with the old DID
+                     * before the boarding layer replaces the live credential
+                     * struct, then register the new credentials. */
+                    ret = doorbell_stop_current_service();
+                    if (ret != BK_OK)
+                    {
+                        LOGE("stop old CS2 listener failed: %d\n", ret);
+                        doorbell_emit_event(DBEVT_P2P_CS2_SERVICE_START_RESPONSE, ret);
+                        break;
+                    }
+
+                    ret = doorbell_apply_pending_p2p_cs2_key();
+                    if (ret != BK_OK)
+                    {
+                        LOGE("apply pending CS2 credentials failed: %d\n", ret);
+                        doorbell_emit_event(DBEVT_P2P_CS2_SERVICE_START_RESPONSE, ret);
+                        break;
+                    }
+
+                    db_info->service = DOORBELL_SERVICE_P2P_CS2;
+
+                    ret = doorbell_bk_network_transfer_init(
+                        "cs2_service", doorbell_get_p2p_cs2_key());
+                    if (ret != BK_OK)
+                    {
+                        db_info->service = DOORBELL_SERVICE_NONE;
+                        doorbell_clear_p2p_cs2_started();
+                        LOGE("restart cs2_service failed: %d\n", ret);
+                        doorbell_emit_event(DBEVT_P2P_CS2_SERVICE_START_RESPONSE, ret);
+                    }
+                    else
+                    {
+                        doorbell_save_transport_service(DOORBELL_SERVICE_P2P_CS2);
                     }
                 }
                 break;
@@ -584,6 +644,11 @@ exit:
 void doorbell_core_init(void)
 {
     bk_err_t ret = BK_OK;
+
+    (void)doorbell_network_sync_init();
+#if CONFIG_BLE_BOARDING_JSON_PROFILE
+    doorbell_boarding_cs2_state_init();
+#endif
 
     if (db_info == NULL)
     {

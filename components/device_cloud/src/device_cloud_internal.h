@@ -114,6 +114,17 @@ typedef struct {
  * profile as invalid, wipes the project env entries and re-provisions */
 #define DEVICE_CLOUD_PROFILE_VERSION   1u
 
+/* CS2 credentials as delivered by the binding result. They are persisted in a
+ * dedicated AES-256-GCM entry keyed from the chip UID, so a raw flash dump does
+ * not reveal the DID/API license/key/init string, and the device can rebuild its
+ * PPCS listener after a reboot or a Wi-Fi switch. */
+typedef struct {
+    char p2p_did[DEVICE_CLOUD_P2P_DID_SIZE];
+    char p2p_api_license[DEVICE_CLOUD_P2P_API_LICENSE_SIZE];
+    char p2p_key[DEVICE_CLOUD_P2P_KEY_SIZE];
+    char p2p_init_string[DEVICE_CLOUD_P2P_INIT_STRING_SIZE];
+} device_cloud_cs2_credentials_t;
+
 typedef struct {
     bool registered;
     int device_id;
@@ -146,10 +157,29 @@ bk_err_t device_cloud_save_string(char *dst, size_t dst_len, const char *src);
 
 bk_err_t device_cloud_register_wifi_events(void);
 void device_cloud_unregister_wifi_events(void);
+void device_cloud_wait_cs2_idle(void);
 bk_err_t device_cloud_wifi_connect_with_ready_cb(device_cloud_wifi_ready_cb_t ready_cb);
 bk_err_t device_cloud_save_profile_to_flash(void);
 bk_err_t device_cloud_save_mqtt_credentials_to_flash(void);
 bk_err_t device_cloud_load_profile_from_flash(device_cloud_profile_config_t *profile);
+
+/* Serializes access to the shared profile/MQTT credential blobs
+ * (device_cloud_store.c). Called from device_cloud_init/deinit(). */
+bk_err_t device_cloud_store_init(void);
+void device_cloud_store_deinit(void);
+
+/* Encrypted CS2 credential store (device_cloud_cs2.c). The lock must be
+ * created by device_cloud_cs2_init() before any other CS2 API runs. */
+bk_err_t device_cloud_cs2_init(void);
+void device_cloud_cs2_deinit(void);
+bool device_cloud_cs2_credentials_ready(void);
+bk_err_t device_cloud_cs2_snapshot(device_cloud_cs2_credentials_t *creds);
+bk_err_t device_cloud_cs2_save(const device_cloud_cs2_credentials_t *creds);
+bk_err_t device_cloud_cs2_save_identity(void);
+bk_err_t device_cloud_cs2_load(device_cloud_cs2_credentials_t *creds);
+bk_err_t device_cloud_cs2_clear(void);
+bk_err_t device_cloud_cs2_autostart(void);
+bool device_cloud_is_provisioning(void);
 
 #ifdef __cplusplus
 }

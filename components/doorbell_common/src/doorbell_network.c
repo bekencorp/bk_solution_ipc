@@ -117,7 +117,8 @@ int doorbell_wifi_sta_connect(char *ssid, char *key)
 
     os_strcpy(sta_config.password, key);
 
-    LOGE("ssid:%s key:%s\r\n", sta_config.ssid, sta_config.password);
+    LOGE("sta config, ssid:%s key_len=%u\r\n",
+         sta_config.ssid, (unsigned int)os_strlen(sta_config.password));
     BK_LOG_ON_ERR(bk_wifi_sta_set_config(&sta_config));
     BK_LOG_ON_ERR(bk_wifi_sta_start());
 
@@ -150,7 +151,8 @@ int doorbell_wifi_soft_ap_start(char *ssid, char *key, uint16_t channel)
 
     bk_wlan_status_register_cb(doorbell_wifi_event_cb);
 
-    BK_LOGI(TAG, "ssid:%s  key:%s\r\n", ap_config.ssid, ap_config.password);
+    BK_LOGI(TAG, "ssid:%s key_len=%u\r\n",
+            ap_config.ssid, (unsigned int)os_strlen(ap_config.password));
     BK_LOG_ON_ERR(bk_wifi_ap_set_config(&ap_config));
 
     return bk_wifi_ap_start();
@@ -343,6 +345,91 @@ bk_err_t doorbell_del_ntwk_service_info_from_flash(void)
     }
 
     return BK_OK;
+}
+
+/* The transport record is written by the cloud MQTT thread, the doorbell core
+ * thread and the CS2 autostart worker. Serialize the read-modify-write so a
+ * concurrent update cannot be lost. Created by doorbell_core_init(). */
+static beken_mutex_t s_service_info_lock;
+
+bk_err_t doorbell_network_sync_init(void)
+{
+    if (s_service_info_lock != NULL)
+    {
+        return BK_OK;
+    }
+    if (rtos_init_mutex(&s_service_info_lock) != BK_OK)
+    {
+        s_service_info_lock = NULL;
+        return BK_FAIL;
+    }
+    return BK_OK;
+}
+
+bk_err_t doorbell_set_transport_service(uint8_t service)
+{
+    db_ntwk_service_info_t service_info;
+    bk_err_t ret = BK_OK;
+
+    if (s_service_info_lock != NULL &&
+        rtos_lock_mutex(&s_service_info_lock) != BK_OK)
+    {
+        return BK_FAIL;
+    }
+
+    os_memset(&service_info, 0, sizeof(service_info));
+    if (doorbell_get_ntwk_service_info_from_flash(&service_info) == BK_OK &&
+        service_info.db_service == service)
+    {
+        /* No change: avoid an EasyFlash write on every preview request. */
+        goto out;
+    }
+
+    service_info.db_service = service;
+    if (doorbell_save_ntwk_service_info_to_flash(&service_info) != BK_OK)
+    {
+        LOGW("save transport service=%u failed\n", (unsigned int)service);
+        ret = BK_FAIL;
+    }
+
+out:
+    if (s_service_info_lock != NULL)
+    {
+        (void)rtos_unlock_mutex(&s_service_info_lock);
+    }
+    return ret;
+}
+
+/* Read the transport record under the same lock as the writer, so a caller
+ * cannot observe the transient empty value of a delete+rewrite. */
+bk_err_t doorbell_get_transport_service(uint8_t *service)
+{
+    db_ntwk_service_info_t service_info;
+    bk_err_t ret;
+
+    if (service == NULL)
+    {
+        return BK_ERR_PARAM;
+    }
+
+    if (s_service_info_lock != NULL &&
+        rtos_lock_mutex(&s_service_info_lock) != BK_OK)
+    {
+        return BK_FAIL;
+    }
+
+    os_memset(&service_info, 0, sizeof(service_info));
+    ret = doorbell_get_ntwk_service_info_from_flash(&service_info);
+    if (ret == BK_OK)
+    {
+        *service = service_info.db_service;
+    }
+
+    if (s_service_info_lock != NULL)
+    {
+        (void)rtos_unlock_mutex(&s_service_info_lock);
+    }
+    return ret;
 }
 
 bk_err_t doorbell_save_keepalive_interval_to_flash(uint32_t interval_ms)

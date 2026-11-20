@@ -2,6 +2,7 @@
 
 #include <components/log.h>
 #include <os/mem.h>
+#include <os/os.h>
 #include <os/str.h>
 
 #include "bk_ef.h"
@@ -60,6 +61,48 @@ typedef struct {
 /* Placed in .bss rather than the stack so the caller's task stack is untouched */
 static device_cloud_profile_blob_t s_profile_blob;
 static device_cloud_mqtt_cred_blob_t s_mqtt_cred_blob;
+/* Serializes every save/load that touches the two shared blobs. The switch
+ * thread persists the new network while the state machine may be loading the
+ * saved profile after WIFI_LOST; without this, one can observe a half-written
+ * blob. Created before any cloud flow can run. */
+static beken_mutex_t s_store_lock;
+
+bk_err_t device_cloud_store_init(void)
+{
+    if (s_store_lock != NULL) {
+        return BK_OK;
+    }
+    if (rtos_init_mutex(&s_store_lock) != BK_OK) {
+        s_store_lock = NULL;
+        return BK_FAIL;
+    }
+    return BK_OK;
+}
+
+void device_cloud_store_deinit(void)
+{
+    if (s_store_lock != NULL) {
+        rtos_deinit_mutex(&s_store_lock);
+        s_store_lock = NULL;
+    }
+}
+
+static void device_cloud_store_lock(void)
+{
+    if (s_store_lock != NULL) {
+        (void)rtos_lock_mutex(&s_store_lock);
+    }
+}
+
+static void device_cloud_store_unlock(void)
+{
+    if (s_store_lock != NULL) {
+        (void)rtos_unlock_mutex(&s_store_lock);
+    }
+}
+
+/* Caller must hold s_store_lock. */
+static bk_err_t device_cloud_store_save_mqtt_locked(void);
 
 static bk_err_t device_cloud_save_env_string(const char *key,
                                              const char *value,
@@ -206,6 +249,8 @@ static const char *const s_project_env_keys[] = {
     DEVICE_CLOUD_ENV_PROFILE,        /* device_cloud_store.c */
     DEVICE_CLOUD_ENV_MQTT_CRED,      /* device_cloud_store.c */
     DEVICE_CLOUD_ENV_VIDEO_3DNR,     /* device_cloud_store.c */
+    "dc_cs2_key",                    /* device_cloud_cs2.c */
+    "bk_wifi_bk",                    /* bk_wifi_backup.c */
     "db_wifi_info",                  /* doorbell_network.c */
     "db_server_net_info",            /* doorbell_network.c */
     "db_ntwk_service_info",          /* doorbell_network.c */
@@ -313,6 +358,11 @@ static bk_err_t device_cloud_store_read_mqtt_credentials(void)
         return BK_ERR_NOT_FOUND;
     }
 
+    /* The cached copy is compared with os_strcmp() before the next write. */
+    s_mqtt_cred_blob.mqtt_broker_url[sizeof(s_mqtt_cred_blob.mqtt_broker_url) - 1] = '\0';
+    s_mqtt_cred_blob.mqtt_client_id[sizeof(s_mqtt_cred_blob.mqtt_client_id) - 1] = '\0';
+    s_mqtt_cred_blob.mqtt_username[sizeof(s_mqtt_cred_blob.mqtt_username) - 1] = '\0';
+    s_mqtt_cred_blob.mqtt_password[sizeof(s_mqtt_cred_blob.mqtt_password) - 1] = '\0';
     return BK_OK;
 #else
     return BK_ERR_NOT_SUPPORT;
@@ -324,8 +374,11 @@ bk_err_t device_cloud_save_profile_to_flash(void)
 #if CONFIG_EASY_FLASH
     int ret;
 
+    device_cloud_store_lock();
+
     if (g_cloud_profile_cleared) {
         LOGW("profile already cleared, skip save\r\n");
+        device_cloud_store_unlock();
         return BK_ERR_STATE;
     }
 
@@ -359,23 +412,33 @@ bk_err_t device_cloud_save_profile_to_flash(void)
         device_cloud_store_copy_string(s_profile_blob.msg_server_url,
                                        sizeof(s_profile_blob.msg_server_url),
                                        g_cloud_identity->msg_server_url,
-                                       "msg_server_url") != BK_OK ||
-        device_cloud_store_copy_string(s_profile_blob.p2p_did,
-                                       sizeof(s_profile_blob.p2p_did),
-                                       g_cloud_identity->p2p_did,
-                                       "p2p_did") != BK_OK ||
-        device_cloud_store_copy_string(s_profile_blob.p2p_api_license,
-                                       sizeof(s_profile_blob.p2p_api_license),
-                                       g_cloud_identity->p2p_api_license,
-                                       "p2p_api_license") != BK_OK ||
-        device_cloud_store_copy_string(s_profile_blob.p2p_key,
-                                       sizeof(s_profile_blob.p2p_key),
-                                       g_cloud_identity->p2p_key,
-                                       "p2p_key") != BK_OK ||
-        device_cloud_store_copy_string(s_profile_blob.p2p_init_string,
-                                       sizeof(s_profile_blob.p2p_init_string),
-                                       g_cloud_identity->p2p_init_string,
-                                       "p2p_init_string") != BK_OK) {
+                                       "msg_server_url") != BK_OK) {
+        device_cloud_store_unlock();
+        return BK_FAIL;
+    }
+
+    /* CS2 credentials live in their own AES-256-GCM entry; keeping a plaintext
+     * copy in dc_profile would defeat that. The profile copy is only written
+     * when the encrypted entry is unavailable (e.g. the secure save failed),
+     * so a device never loses its listener because of a storage failure. */
+    if (!device_cloud_cs2_credentials_ready() &&
+        (device_cloud_store_copy_string(s_profile_blob.p2p_did,
+                                        sizeof(s_profile_blob.p2p_did),
+                                        g_cloud_identity->p2p_did,
+                                        "p2p_did") != BK_OK ||
+         device_cloud_store_copy_string(s_profile_blob.p2p_api_license,
+                                        sizeof(s_profile_blob.p2p_api_license),
+                                        g_cloud_identity->p2p_api_license,
+                                        "p2p_api_license") != BK_OK ||
+         device_cloud_store_copy_string(s_profile_blob.p2p_key,
+                                        sizeof(s_profile_blob.p2p_key),
+                                        g_cloud_identity->p2p_key,
+                                        "p2p_key") != BK_OK ||
+         device_cloud_store_copy_string(s_profile_blob.p2p_init_string,
+                                        sizeof(s_profile_blob.p2p_init_string),
+                                        g_cloud_identity->p2p_init_string,
+                                        "p2p_init_string") != BK_OK)) {
+        device_cloud_store_unlock();
         return BK_FAIL;
     }
 
@@ -384,6 +447,7 @@ bk_err_t device_cloud_save_profile_to_flash(void)
                              (int)sizeof(s_profile_blob));
     if (ret != BK_OK) {
         LOGE("save profile failed: %d\r\n", ret);
+        device_cloud_store_unlock();
         return BK_FAIL;
     }
 
@@ -394,7 +458,8 @@ bk_err_t device_cloud_save_profile_to_flash(void)
 
     /* Credentials live in their own entry; failing here still leaves a valid
      * registration, the next connect just refreshes them again */
-    (void)device_cloud_save_mqtt_credentials_to_flash();
+    (void)device_cloud_store_save_mqtt_locked();
+    device_cloud_store_unlock();
     return BK_OK;
 #else
     LOGW("CONFIG_EASY_FLASH is disabled, skip profile save\r\n");
@@ -402,7 +467,8 @@ bk_err_t device_cloud_save_profile_to_flash(void)
 #endif
 }
 
-bk_err_t device_cloud_save_mqtt_credentials_to_flash(void)
+/* Caller must hold s_store_lock. */
+static bk_err_t device_cloud_store_save_mqtt_locked(void)
 {
 #if CONFIG_EASY_FLASH
     int ret;
@@ -410,6 +476,32 @@ bk_err_t device_cloud_save_mqtt_credentials_to_flash(void)
     if (g_cloud_profile_cleared) {
         LOGW("profile already cleared, skip mqtt credential save\r\n");
         return BK_ERR_STATE;
+    }
+
+    /* Nothing to persist yet. Return before touching the cached blob: a
+     * WIFI_LOST during boot can reach the profile save while g_cloud_mqtt is
+     * still empty, and the cache read from flash must stay valid. */
+    if (g_cloud_mqtt.mqtt_broker_url[0] == '\0' ||
+        g_cloud_mqtt.mqtt_client_id[0] == '\0' ||
+        g_cloud_mqtt.mqtt_username[0] == '\0' ||
+        g_cloud_mqtt.mqtt_password[0] == '\0') {
+        return BK_ERR_STATE;
+    }
+
+    /* The switch-success path rewrites the profile on every switch; skip the
+     * extra EasyFlash write when the credentials did not change. */
+    if (s_mqtt_cred_blob.magic == DEVICE_CLOUD_MQTT_CRED_MAGIC &&
+        s_mqtt_cred_blob.size == (uint16_t)sizeof(s_mqtt_cred_blob) &&
+        s_mqtt_cred_blob.version == DEVICE_CLOUD_PROFILE_VERSION &&
+        os_strcmp(s_mqtt_cred_blob.mqtt_broker_url,
+                  g_cloud_mqtt.mqtt_broker_url) == 0 &&
+        os_strcmp(s_mqtt_cred_blob.mqtt_client_id,
+                  g_cloud_mqtt.mqtt_client_id) == 0 &&
+        os_strcmp(s_mqtt_cred_blob.mqtt_username,
+                  g_cloud_mqtt.mqtt_username) == 0 &&
+        os_strcmp(s_mqtt_cred_blob.mqtt_password,
+                  g_cloud_mqtt.mqtt_password) == 0) {
+        return BK_OK;
     }
 
     os_memset(&s_mqtt_cred_blob, 0, sizeof(s_mqtt_cred_blob));
@@ -441,6 +533,8 @@ bk_err_t device_cloud_save_mqtt_credentials_to_flash(void)
                              (int)sizeof(s_mqtt_cred_blob));
     if (ret != BK_OK) {
         LOGE("save mqtt credential failed: %d\r\n", ret);
+        /* Force the next save to retry instead of skipping as "unchanged". */
+        os_memset(&s_mqtt_cred_blob, 0, sizeof(s_mqtt_cred_blob));
         return BK_FAIL;
     }
 
@@ -452,9 +546,22 @@ bk_err_t device_cloud_save_mqtt_credentials_to_flash(void)
 #endif
 }
 
+bk_err_t device_cloud_save_mqtt_credentials_to_flash(void)
+{
+    bk_err_t ret;
+
+    device_cloud_store_lock();
+    ret = device_cloud_store_save_mqtt_locked();
+    device_cloud_store_unlock();
+    return ret;
+}
+
 bk_err_t device_cloud_clear_saved_profile(void)
 {
     bk_err_t result = BK_OK;
+
+    /* Serialize with a concurrent save/load of the same blobs. */
+    device_cloud_store_lock();
 
     /* Set the cleared flag and wipe the in-RAM copies first, so concurrent or
      * later cloud flows cannot persist them, otherwise the just-deleted profile
@@ -467,6 +574,7 @@ bk_err_t device_cloud_clear_saved_profile(void)
     }
     os_memset(&s_profile_blob, 0, sizeof(s_profile_blob));
     os_memset(&s_mqtt_cred_blob, 0, sizeof(s_mqtt_cred_blob));
+    (void)device_cloud_cs2_clear();
 
     /* Unbinding is a factory reset: every project entry goes back to default,
      * including the pan/tilt settings. SDK entries are left untouched */
@@ -480,7 +588,29 @@ bk_err_t device_cloud_clear_saved_profile(void)
         LOGE("saved registration profile clear incomplete\r\n");
     }
 
+    device_cloud_store_unlock();
     return result;
+}
+
+/* Drop the CS2 fields from the on-flash profile blob. Used after the encrypted
+ * entry has been written, so no flash dump keeps a plaintext copy of the DID /
+ * API license / key / init string. */
+static void device_cloud_store_drop_plaintext_cs2(void)
+{
+    os_memset(s_profile_blob.p2p_did, 0, sizeof(s_profile_blob.p2p_did));
+    os_memset(s_profile_blob.p2p_api_license, 0,
+              sizeof(s_profile_blob.p2p_api_license));
+    os_memset(s_profile_blob.p2p_key, 0, sizeof(s_profile_blob.p2p_key));
+    os_memset(s_profile_blob.p2p_init_string, 0,
+              sizeof(s_profile_blob.p2p_init_string));
+
+#if CONFIG_EASY_FLASH
+    if (bk_set_env_enhance(DEVICE_CLOUD_ENV_PROFILE,
+                           &s_profile_blob,
+                           (int)sizeof(s_profile_blob)) != BK_OK) {
+        LOGW("rewrite profile without plaintext CS2 failed\r\n");
+    }
+#endif
 }
 
 bk_err_t device_cloud_load_profile_from_flash(device_cloud_profile_config_t *profile)
@@ -491,7 +621,9 @@ bk_err_t device_cloud_load_profile_from_flash(device_cloud_profile_config_t *pro
 
     os_memset(profile, 0, sizeof(*profile));
 
+    device_cloud_store_lock();
     if (device_cloud_store_read_profile() != BK_OK) {
+        device_cloud_store_unlock();
         return BK_ERR_NOT_FOUND;
     }
 
@@ -515,6 +647,49 @@ bk_err_t device_cloud_load_profile_from_flash(device_cloud_profile_config_t *pro
     os_memcpy(profile->p2p_init_string, s_profile_blob.p2p_init_string,
               sizeof(profile->p2p_init_string));
 
+    /* Prefer the encrypted CS2 entry. Devices upgraded from the plaintext-only
+     * layout still carry the fields in dc_profile: migrate them once, after
+     * which the plaintext copy is dropped from flash. */
+    {
+        device_cloud_cs2_credentials_t cs2;
+        bool have_plaintext = profile->p2p_did[0] != '\0' ||
+                              profile->p2p_api_license[0] != '\0' ||
+                              profile->p2p_key[0] != '\0' ||
+                              profile->p2p_init_string[0] != '\0';
+
+        os_memset(&cs2, 0, sizeof(cs2));
+        if (device_cloud_cs2_load(&cs2) == BK_OK) {
+            os_memcpy(profile->p2p_did, cs2.p2p_did, sizeof(profile->p2p_did));
+            os_memcpy(profile->p2p_api_license, cs2.p2p_api_license,
+                      sizeof(profile->p2p_api_license));
+            os_memcpy(profile->p2p_key, cs2.p2p_key, sizeof(profile->p2p_key));
+            os_memcpy(profile->p2p_init_string, cs2.p2p_init_string,
+                      sizeof(profile->p2p_init_string));
+            if (have_plaintext) {
+                /* Retry a rewrite that failed on the boot that performed the
+                 * migration; the encrypted entry is the source of truth. */
+                device_cloud_store_drop_plaintext_cs2();
+            }
+        } else if (profile->p2p_did[0] != '\0' &&
+                   profile->p2p_api_license[0] != '\0' &&
+                   profile->p2p_key[0] != '\0' &&
+                   profile->p2p_init_string[0] != '\0') {
+            os_memcpy(cs2.p2p_did, profile->p2p_did, sizeof(cs2.p2p_did));
+            os_memcpy(cs2.p2p_api_license, profile->p2p_api_license,
+                      sizeof(cs2.p2p_api_license));
+            os_memcpy(cs2.p2p_key, profile->p2p_key, sizeof(cs2.p2p_key));
+            os_memcpy(cs2.p2p_init_string, profile->p2p_init_string,
+                      sizeof(cs2.p2p_init_string));
+            if (device_cloud_cs2_save(&cs2) == BK_OK) {
+                LOGI("legacy CS2 credentials migrated to encrypted store\r\n");
+                device_cloud_store_drop_plaintext_cs2();
+            } else {
+                LOGW("CS2 credential migration failed, keeping profile copy\r\n");
+            }
+        }
+        os_memset(&cs2, 0, sizeof(cs2));
+    }
+
     /* Credentials are stored apart; without them the connect is rejected once
      * and device_cloud_connect_online() refreshes and saves them again */
     if (device_cloud_store_read_mqtt_credentials() == BK_OK) {
@@ -533,14 +708,21 @@ bk_err_t device_cloud_load_profile_from_flash(device_cloud_profile_config_t *pro
          profile->device_uid,
          profile->mqtt_client_id,
          profile->p2p_did);
+    device_cloud_store_unlock();
     return BK_OK;
 }
 
 bool device_cloud_is_registered(void)
 {
+    bool registered;
+
+    device_cloud_store_lock();
     if (device_cloud_store_read_profile() != BK_OK) {
+        device_cloud_store_unlock();
         return false;
     }
 
-    return s_profile_blob.registered != 0;
+    registered = s_profile_blob.registered != 0;
+    device_cloud_store_unlock();
+    return registered;
 }

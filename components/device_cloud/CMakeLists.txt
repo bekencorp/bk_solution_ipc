@@ -6,6 +6,7 @@ if (CONFIG_DEVICE_CLOUD)
         src/device_cloud_core.c
         src/device_cloud_store.c
         src/device_cloud_wifi.c
+        src/device_cloud_cs2.c
     )
 endif()
 
@@ -19,6 +20,7 @@ set(req
     bk_wifi_driver
     lwip_intf_v2_1
     easy_flash
+    bk_wifi_backup
 )
 
 armino_component_register(SRCS "${srcs}" INCLUDE_DIRS "${incs}" REQUIRES "${req}")

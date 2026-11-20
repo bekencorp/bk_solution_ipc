@@ -1,6 +1,7 @@
 #ifndef __DOORBELL_COMM_H__
 #define __DOORBELL_COMM_H__
 
+#include <stdbool.h>
 #include <common/bk_err.h>
 
 #define UVC_DEVICE_ID (0xFDF6)
@@ -42,6 +43,12 @@ typedef enum
     DBEVT_LAN_UDP_SERVICE_STOP,
     DBEVT_LAN_TCP_SERVICE_STOP_RESPONSE,
     DBEVT_LAN_UDP_SERVICE_STOP_RESPONSE,
+
+    /* Rebind: the phone sent a new DID while a CS2 listener is still running.
+     * The new credentials wait in the boarding layer until the core has stopped
+     * the old listener, because the running service keeps a pointer to the
+     * live credential struct. */
+    DBEVT_P2P_CS2_SERVICE_RESTART_REQUEST,
 } dbevt_t;
 
 typedef enum
@@ -80,6 +87,18 @@ bk_err_t doorbell_start_p2p_cs2_service(const char *did,
                                         const char *key,
                                         const char *init_string);
 void doorbell_clear_p2p_cs2_started(void);
+
+/* Live CS2 credential struct owned by the boarding layer. The pointer stays
+ * valid for the lifetime of the listener. */
+void *doorbell_get_p2p_cs2_key(void);
+
+/* True while credentials parked by a restart request are waiting to be applied.
+ * False means the restart was already handled (or never requested). */
+bool doorbell_pending_p2p_cs2_key_valid(void);
+
+/* Promote the credentials parked by a restart request. The caller must have
+ * stopped the previous listener first. */
+bk_err_t doorbell_apply_pending_p2p_cs2_key(void);
 
 void doorbell_core_init(void);
 

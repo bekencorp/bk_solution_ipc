@@ -59,6 +59,9 @@ void doorbell_boarding_event_notify_with_data(uint16_t opcode, int status, char 
 void doorbell_boarding_operation_handle(uint16_t opcode, uint16_t length, uint8_t *data);
 #if CONFIG_BLE_BOARDING_JSON_PROFILE
 void doorbell_register_json_rx_cb(doorbell_json_rx_cb_t cb, void *user_data);
+/* Creates the mutex that serializes the CS2 start/restart/stop state machine.
+ * Must be called before the first doorbell_start_p2p_cs2_service(). */
+void doorbell_boarding_cs2_state_init(void);
 #endif
 
 #endif

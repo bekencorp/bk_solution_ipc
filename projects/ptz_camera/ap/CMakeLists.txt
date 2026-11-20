@@ -48,6 +48,7 @@ set(priv_req
     bk_peripheral
     bk_cli
     device_cloud
+    bk_wifi_backup
     easy_flash
     prompt_tone
     audio_output

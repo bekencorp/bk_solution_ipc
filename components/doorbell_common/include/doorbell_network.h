@@ -26,6 +26,10 @@ bk_err_t doorbell_del_wifi_info_from_flash(void);
 bk_err_t doorbell_save_ntwk_service_info_to_flash(db_ntwk_service_info_t *service_info);
 bk_err_t doorbell_get_ntwk_service_info_from_flash(db_ntwk_service_info_t *service_info);
 bk_err_t doorbell_del_ntwk_service_info_from_flash(void);
+/* Serializes the transport record shared by the cloud/core/autostart threads. */
+bk_err_t doorbell_network_sync_init(void);
+bk_err_t doorbell_set_transport_service(uint8_t service);
+bk_err_t doorbell_get_transport_service(uint8_t *service);
 bk_err_t doorbell_save_keepalive_interval_to_flash(uint32_t interval_ms);
 bk_err_t doorbell_get_keepalive_interval_from_flash(uint32_t *interval_ms);
 bk_err_t doorbell_del_keepalive_interval_from_flash(void);

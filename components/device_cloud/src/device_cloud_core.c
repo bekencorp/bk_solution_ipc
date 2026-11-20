@@ -16,7 +16,7 @@
 #include <os/str.h>
 
 #include "core_mqtt_client.h"
-#if CONFIG_INTEGRATION_DOORBELL
+#if defined(CONFIG_INTEGRATION_DOORBELL) && (CONFIG_INTEGRATION_DOORBELL)
 #include "doorbell_comm.h"
 #endif
 
@@ -1380,6 +1380,9 @@ static void device_cloud_ble_json_rx_cb(const uint8_t *data, uint16_t length, vo
 
     (void)user_data;
 
+    if (!s_device_cloud.initialized) {
+        return;
+    }
     if (!data || length == 0) {
         return;
     }
@@ -1475,6 +1478,13 @@ static bk_err_t device_cloud_save_binding_result(cJSON *params)
         return BK_FAIL;
     }
 
+    /* Persist the CS2 credentials in their own encrypted entry so the listener
+     * can be rebuilt after a reboot or a Wi-Fi switch. A failure here does not
+     * fail the binding: dc_profile keeps a plaintext copy as a fallback. */
+    if (device_cloud_cs2_save_identity() != BK_OK) {
+        LOGW("CS2 credentials not saved, listener will be RAM-only\r\n");
+    }
+
     /* Video pipeline is delivered once at registration and persisted permanently */
     {
         int video_3dnr = device_cloud_get_json_int(params, "3dnr", 0);
@@ -1560,13 +1570,16 @@ static void device_cloud_clear_lan_preview(void)
     os_memset(s_device_cloud.preview.lan_preview_transport, 0, sizeof(s_device_cloud.preview.lan_preview_transport));
 }
 
-#if CONFIG_INTEGRATION_DOORBELL
+#if defined(CONFIG_INTEGRATION_DOORBELL) && (CONFIG_INTEGRATION_DOORBELL)
 static void device_cloud_doorbell_event_cb(dbevt_t event, bk_err_t result, void *user_data)
 {
     bool matched = false;
 
     (void)user_data;
 
+    if (!s_device_cloud.initialized) {
+        return;
+    }
     if (event == DBEVT_P2P_CS2_SERVICE_START_RESPONSE) {
         (void)device_cloud_publish_preview_ready(
             s_device_cloud.preview.p2p_preview_session_id,
@@ -1597,7 +1610,7 @@ static void device_cloud_doorbell_event_cb(dbevt_t event, bk_err_t result, void 
 
 static bk_err_t device_cloud_start_p2p_service(void)
 {
-#if CONFIG_INTEGRATION_DOORBELL
+#if defined(CONFIG_INTEGRATION_DOORBELL) && (CONFIG_INTEGRATION_DOORBELL)
     if (!g_cloud_identity ||
         !g_cloud_identity->p2p_did[0] ||
         !g_cloud_identity->p2p_api_license[0] ||
@@ -1619,7 +1632,7 @@ static bk_err_t device_cloud_start_p2p_service(void)
 
 static bk_err_t device_cloud_start_preview(const char *preview_session_id, const char *transport)
 {
-#if CONFIG_INTEGRATION_DOORBELL
+#if defined(CONFIG_INTEGRATION_DOORBELL) && (CONFIG_INTEGRATION_DOORBELL)
     doorbell_msg_t msg = { 0 };
     bk_err_t ret;
 
@@ -1635,6 +1648,9 @@ static bk_err_t device_cloud_start_preview(const char *preview_session_id, const
                 preview_session_id) != BK_OK) {
             return BK_ERR_PARAM;
         }
+        /* The doorbell core records the CS2 transport once the listener is
+         * actually up, so a boot cannot auto-start from a choice the device
+         * never managed to serve. */
         ret = device_cloud_start_p2p_service();
         if (ret != BK_OK) {
             device_cloud_clear_p2p_preview();
@@ -1820,9 +1836,24 @@ bk_err_t device_cloud_init(void)
 
     os_memset(&s_device_cloud, 0, sizeof(s_device_cloud));
     os_memset(&g_cloud_mqtt, 0, sizeof(g_cloud_mqtt));
+
+    ret = device_cloud_store_init();
+    if (ret != BK_OK) {
+        LOGE("create store mutex failed: %d\r\n", ret);
+        return ret;
+    }
+    ret = device_cloud_cs2_init();
+    if (ret != BK_OK) {
+        LOGE("create CS2 mutex failed: %d\r\n", ret);
+        device_cloud_store_deinit();
+        return ret;
+    }
+
     ret = device_cloud_alloc_identity_context();
     if (ret != BK_OK) {
         LOGE("create identity context failed: %d\r\n", ret);
+        device_cloud_cs2_deinit();
+        device_cloud_store_deinit();
         return ret;
     }
 
@@ -1830,9 +1861,11 @@ bk_err_t device_cloud_init(void)
     if (ret != BK_OK) {
         LOGE("register WiFi events failed: %d\r\n", ret);
         device_cloud_free_identity_context();
+        device_cloud_cs2_deinit();
+        device_cloud_store_deinit();
         return ret;
     }
-#if CONFIG_INTEGRATION_DOORBELL
+#if defined(CONFIG_INTEGRATION_DOORBELL) && (CONFIG_INTEGRATION_DOORBELL)
     (void)doorbell_register_event_cb(device_cloud_doorbell_event_cb, NULL);
 #endif
     (void)doorbell_register_json_rx_cb(device_cloud_ble_json_rx_cb, NULL);
@@ -1850,14 +1883,24 @@ bk_err_t device_cloud_deinit(void)
     if (!s_device_cloud.initialized) {
         device_cloud_free_provision_context();
         device_cloud_free_identity_context();
+        device_cloud_cs2_deinit();
+        device_cloud_store_deinit();
         return BK_OK;
     }
 
-#if CONFIG_INTEGRATION_DOORBELL
+    /* Stop the event paths from scheduling new work before we drain the
+     * in-flight CS2 worker. */
+    s_device_cloud.initialized = false;
+
+#if defined(CONFIG_INTEGRATION_DOORBELL) && (CONFIG_INTEGRATION_DOORBELL)
     (void)doorbell_register_event_cb(NULL, NULL);
 #endif
     (void)doorbell_register_json_rx_cb(NULL, NULL);
+    /* Stop new GOT_IP events first, then drain the worker that may already be
+     * running; otherwise a late event could spawn a worker after the wait and
+     * touch the locks we are about to destroy. */
     device_cloud_unregister_wifi_events();
+    device_cloud_wait_cs2_idle();
     core_mqtt_client_set_message_callback(NULL, NULL);
     (void)core_mqtt_client_destroy();
     g_cloud_mqtt.mqtt_connected = false;
@@ -1867,12 +1910,19 @@ bk_err_t device_cloud_deinit(void)
     os_memset(&s_device_cloud, 0, sizeof(s_device_cloud));
     s_device_cloud.event_cb = cb;
     s_device_cloud.event_user_data = user_data;
+    device_cloud_cs2_deinit();
+    device_cloud_store_deinit();
     return BK_OK;
 }
 
 bool device_cloud_is_online(void)
 {
     return s_device_cloud.initialized && g_cloud_mqtt.mqtt_connected;
+}
+
+bool device_cloud_is_provisioning(void)
+{
+    return s_provision != NULL;
 }
 
 static void device_cloud_link_changed(bool connected)

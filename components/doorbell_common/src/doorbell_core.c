@@ -154,13 +154,10 @@ static void doorbell_message_handle(void *param)
 
                     db_info->service = DOORBELL_SERVICE_LAN_UDP;
 
-#if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
-                    db_ntwk_service_info_t service_info;
-                    service_info.db_service = db_info->service;
-                    doorbell_save_ntwk_service_info_to_flash(&service_info);
-#endif
-
-                    doorbell_bk_network_transfer_init("udp_service", NULL);
+                    if (doorbell_bk_network_transfer_init("udp_service", NULL) == BK_OK)
+                    {
+                        doorbell_set_transport_service(DOORBELL_SERVICE_LAN_UDP);
+                    }
                 }
                 break;
 
@@ -186,13 +183,10 @@ static void doorbell_message_handle(void *param)
 
                     db_info->service = DOORBELL_SERVICE_LAN_TCP;
 
-                    #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
-                    db_ntwk_service_info_t service_info;
-                    service_info.db_service = db_info->service;
-                    doorbell_save_ntwk_service_info_to_flash(&service_info);
-                    #endif
-
-                    doorbell_bk_network_transfer_init("tcp_service", NULL);
+                    if (doorbell_bk_network_transfer_init("tcp_service", NULL) == BK_OK)
+                    {
+                        doorbell_set_transport_service(DOORBELL_SERVICE_LAN_TCP);
+                    }
                 }
                 break;
 
@@ -422,6 +416,8 @@ exit:
 void doorbell_core_init(void)
 {
     bk_err_t ret = BK_OK;
+
+    (void)doorbell_network_sync_init();
 
     if (db_info == NULL)
     {

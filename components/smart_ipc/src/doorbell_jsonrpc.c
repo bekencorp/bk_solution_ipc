@@ -98,9 +98,9 @@ static bk_err_t db_rpc_send_json(cJSON *root)
     }
 
     len = (uint32_t)os_strlen(text);
-    /* Log outgoing JSON so CLI loopback self-test (no network send) can still
-     * observe result/error responses on the serial console. */
-    LOGI("TX: %s\n", text);
+    /* Full-body logging is debug-only: a discovery response is several KB and
+     * would block the TX path at 115200 baud. */
+    LOGD("TX: %s\n", text);
     /* The control-channel TX buffer is shared and not re-entrant; responses
      * (CTRL RX thread) and playback notifications (worker threads) can race. */
     if (s_tx_lock != NULL)
@@ -356,14 +356,12 @@ void doorbell_jsonrpc_handle_cmd(const char *json, uint32_t length)
         return;
     }
 
-    /* Log incoming JSON so APP requests (including malformed ones) can be
-     * matched against the TX responses on the serial console. */
-    LOGI("RX: %s\n", json);
-
+    /* Never log the raw request: backup.add/set/switchNew carry a plaintext
+     * Wi-Fi password. Log only the method and the request id. */
     root = cJSON_Parse(json);
     if (root == NULL)
     {
-        LOGE("%s: parse error\n", __func__);
+        LOGE("%s: parse error, len=%u\n", __func__, (unsigned int)length);
         doorbell_rpc_send_error(NULL, DB_RPC_ERR_PARSE, "parse error", NULL);
         return;
     }
@@ -373,8 +371,8 @@ void doorbell_jsonrpc_handle_cmd(const char *json, uint32_t length)
     {
         params = cJSON_GetObjectItem(root, "params");
         id = cJSON_GetObjectItem(root, "id");
-        LOGD("%s: method=%s%s\n", __func__, method->valuestring,
-             id ? " (request)" : " (notify)");
+        LOGI("RX: method=%s%s len=%u\n", method->valuestring,
+             id ? " (request)" : " (notify)", (unsigned int)length);
         db_rpc_dispatch_request(method->valuestring, params, id);
     }
     else

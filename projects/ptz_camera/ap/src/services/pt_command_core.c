@@ -19,6 +19,10 @@
 #include "pt_siren.h"
 #include "pt_state_store.h"
 
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+#include "bk_wifi_backup.h"
+#endif
+
 #define TAG "pt_cmd"
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -101,6 +105,11 @@ static const pt_cmd_capability_t s_capabilities[] = {
     { "device.reboot", true, NULL },
     { "device.networkInfo", true, NULL },
     { "storage.download", false, NULL },
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+    { "wifi.getInfo", true, NULL },
+    { "wifi.backup", true, "{\"maxNum\":3}" },
+    { "wifi.switch", true, NULL },
+#endif
 };
 
 /* limit 0 means unlimited; returns serialized length, 0 means serialization failed. */
@@ -146,6 +155,8 @@ static const char *pt_cmd_error_message(const char *code)
 {
     if (!strcmp(code, "INVALID_PARAM")) return "invalid param";
     if (!strcmp(code, "NOT_SUPPORTED")) return "not supported";
+    if (!strcmp(code, "NOT_FOUND")) return "not found";
+    if (!strcmp(code, "SWITCH_FAILED")) return "switch failed";
     if (!strcmp(code, "BUSY")) return "busy";
     if (!strcmp(code, "PTZ_BUSY")) return "ptz busy";
     if (!strcmp(code, "PRIVACY")) return "privacy mode";
@@ -986,6 +997,508 @@ static void pt_cmd_ptz_done(pt_ptz_done_job_t job, uint8_t index,
     }
 }
 
+/* --------------------------------------------------------------------------
+ * Wi-Fi settings and backup network (ipc.wifi.*)
+ * -------------------------------------------------------------------------- */
+
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+
+#define PT_WIFI_HASH_HEX_LEN    64u
+#define PT_WIFI_HASH_BUF_LEN    (PT_WIFI_HASH_HEX_LEN + 1u)
+#define PT_WIFI_TASK_STACK      6144u
+
+/* Result codes kept in "resCode" for compatibility with the existing App
+ * Wi-Fi page; the JSON-RPC envelope also carries the string "code". */
+#define PT_WIFI_RES_OK          0
+#define PT_WIFI_RES_PARAM       (-1)
+#define PT_WIFI_RES_NOT_FOUND   (-2)
+#define PT_WIFI_RES_BUSY        (-3)
+#define PT_WIFI_RES_FAIL        (-4)
+
+typedef enum {
+    PT_WIFI_OP_SWITCH = 0,
+    PT_WIFI_OP_SWITCH_NEW,
+} pt_wifi_op_t;
+
+typedef struct {
+    pt_wifi_op_t op;
+    char id[PT_CMD_ID_MAX + 1u];
+    char method[PT_CMD_METHOD_MAX + 1u];
+    char ssid[33];
+    char pwd[65];
+    uint8_t hash[32];
+} pt_wifi_job_t;
+
+static volatile bool s_wifi_job_busy;
+static const char s_wifi_hex[] = "0123456789abcdef";
+
+static void pt_wifi_hash_to_hex(const uint8_t hash[32],
+                                char out[PT_WIFI_HASH_BUF_LEN])
+{
+    uint32_t i;
+
+    for (i = 0u; i < 32u; i++) {
+        out[i * 2u] = s_wifi_hex[hash[i] >> 4];
+        out[i * 2u + 1u] = s_wifi_hex[hash[i] & 0x0Fu];
+    }
+    out[PT_WIFI_HASH_HEX_LEN] = '\0';
+}
+
+static int pt_wifi_hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static bool pt_wifi_hex_to_hash(const char *hex, uint8_t out[32])
+{
+    uint32_t i;
+
+    if (hex == NULL || strlen(hex) != PT_WIFI_HASH_HEX_LEN) {
+        return false;
+    }
+
+    for (i = 0u; i < 32u; i++) {
+        int hi = pt_wifi_hex_nibble(hex[i * 2u]);
+        int lo = pt_wifi_hex_nibble(hex[i * 2u + 1u]);
+
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static const char *pt_wifi_json_string(const cJSON *obj, const char *key)
+{
+    const cJSON *item = obj != NULL ? cJSON_GetObjectItem(obj, key) : NULL;
+
+    if (item != NULL && cJSON_IsString(item) && item->valuestring != NULL) {
+        return item->valuestring;
+    }
+    return NULL;
+}
+
+static bool pt_wifi_valid_ssid(const char *ssid)
+{
+    size_t len = ssid != NULL ? strlen(ssid) : 0u;
+
+    return len > 0u && len <= 32u;
+}
+
+static bool pt_wifi_valid_pwd(const char *pwd)
+{
+    return pwd != NULL && strlen(pwd) <= 64u;
+}
+
+static void pt_wifi_reply(const char *id, const char *method, int res)
+{
+    cJSON *result = cJSON_CreateObject();
+    const char *code;
+
+    if (result == NULL) {
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+    cJSON_AddNumberToObject(result, "resCode", res);
+    if (res == PT_WIFI_RES_OK) {
+        pt_cmd_send_ok(id, method, result);
+        return;
+    }
+
+    code = res == PT_WIFI_RES_PARAM ? "INVALID_PARAM" :
+           res == PT_WIFI_RES_NOT_FOUND ? "NOT_FOUND" :
+           res == PT_WIFI_RES_BUSY ? "BUSY" : "INTERNAL";
+    pt_cmd_send_result(id, method, code, res == PT_WIFI_RES_BUSY, result, false);
+}
+
+static void pt_cmd_handle_wifi_get_info(const char *id, const char *method,
+                                        const cJSON *params)
+{
+    bk_wifi_backup_info_t info;
+    cJSON *result;
+    char hex[PT_WIFI_HASH_BUF_LEN];
+
+    if (!pt_cmd_params_empty(params, id, method)) {
+        return;
+    }
+
+    os_memset(&info, 0, sizeof(info));
+    if (bk_wifi_backup_get_info(&info) != BK_OK) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_FAIL);
+        return;
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+    pt_wifi_hash_to_hex(info.hash, hex);
+    cJSON_AddNumberToObject(result, "resCode", PT_WIFI_RES_OK);
+    cJSON_AddStringToObject(result, "ssid", info.ssid);
+    cJSON_AddNumberToObject(result, "rssi", info.rssi);
+    cJSON_AddNumberToObject(result, "network", info.network);
+    cJSON_AddStringToObject(result, "hash", info.ssid[0] != '\0' ? hex : "");
+    cJSON_AddNumberToObject(result, "flags", info.flags);
+    pt_cmd_send_ok(id, method, result);
+}
+
+static void pt_cmd_handle_wifi_backup_list(const char *id, const char *method,
+                                           const cJSON *params)
+{
+    bk_wifi_backup_ap_t aps[BK_WIFI_BACKUP_MAX];
+    bk_wifi_backup_info_t current;
+    cJSON *result;
+    cJSON *list;
+    char hex[PT_WIFI_HASH_BUF_LEN];
+    bool have_current;
+    int count;
+    int i;
+
+    if (!pt_cmd_params_empty(params, id, method)) {
+        return;
+    }
+
+    os_memset(aps, 0, sizeof(aps));
+    os_memset(&current, 0, sizeof(current));
+    have_current = bk_wifi_backup_get_info(&current) == BK_OK &&
+                   current.ssid[0] != '\0';
+    count = bk_wifi_backup_list(aps, BK_WIFI_BACKUP_MAX);
+    if (count < 0) {
+        os_memset(aps, 0, sizeof(aps));
+        pt_wifi_reply(id, method, PT_WIFI_RES_FAIL);
+        return;
+    }
+
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        os_memset(aps, 0, sizeof(aps));
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+    cJSON_AddNumberToObject(result, "resCode", PT_WIFI_RES_OK);
+    cJSON_AddNumberToObject(result, "maxNum", BK_WIFI_BACKUP_MAX);
+    list = cJSON_AddArrayToObject(result, "list");
+    if (list == NULL) {
+        cJSON_Delete(result);
+        os_memset(aps, 0, sizeof(aps));
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+
+    for (i = 0; i < count; i++) {
+        cJSON *item;
+
+        /* The current network is reported by getInfo, not as a backup. */
+        if (have_current &&
+            os_memcmp(aps[i].hash, current.hash, sizeof(current.hash)) == 0) {
+            continue;
+        }
+        item = cJSON_CreateObject();
+        if (item == NULL) {
+            cJSON_Delete(result);
+            os_memset(aps, 0, sizeof(aps));
+            pt_cmd_send_error(id, method, "INTERNAL", true);
+            return;
+        }
+        pt_wifi_hash_to_hex(aps[i].hash, hex);
+        cJSON_AddStringToObject(item, "ssid", aps[i].ssid);
+        cJSON_AddStringToObject(item, "hash", hex);
+        cJSON_AddItemToArray(list, item);
+    }
+
+    /* Do not keep a second plaintext copy of the passwords around. */
+    os_memset(aps, 0, sizeof(aps));
+    pt_cmd_send_ok(id, method, result);
+}
+
+static void pt_cmd_handle_wifi_backup_add(const char *id, const char *method,
+                                          const cJSON *params)
+{
+    const char *ssid = pt_wifi_json_string(params, "ssid");
+    const char *pwd = pt_wifi_json_string(params, "pwd");
+    bk_err_t ret;
+    uint8_t hash[32];
+    char hex[PT_WIFI_HASH_BUF_LEN];
+    cJSON *result;
+
+    if (!pt_cmd_params_only(params, "ssid", "pwd", NULL) ||
+        !pt_wifi_valid_ssid(ssid) || !pt_wifi_valid_pwd(pwd)) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_PARAM);
+        return;
+    }
+    if (bk_wifi_backup_is_switching()) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_BUSY);
+        return;
+    }
+    ret = bk_wifi_backup_add(ssid, pwd);
+    if (ret == BK_ERR_BUSY) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_BUSY);
+        return;
+    }
+    if (ret != BK_OK) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_FAIL);
+        return;
+    }
+
+    os_memset(hash, 0, sizeof(hash));
+    (void)bk_wifi_backup_hash(ssid, pwd, hash);
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+    pt_wifi_hash_to_hex(hash, hex);
+    cJSON_AddNumberToObject(result, "resCode", PT_WIFI_RES_OK);
+    cJSON_AddStringToObject(result, "ssid", ssid);
+    cJSON_AddStringToObject(result, "hash", hex);
+    pt_cmd_send_ok(id, method, result);
+}
+
+static void pt_cmd_handle_wifi_backup_del(const char *id, const char *method,
+                                          const cJSON *params)
+{
+    const char *hash_hex = pt_wifi_json_string(params, "hash");
+    uint8_t hash[32];
+    bk_err_t ret;
+
+    if (!pt_cmd_params_only(params, "hash", NULL, NULL) ||
+        !pt_wifi_hex_to_hash(hash_hex, hash)) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_PARAM);
+        return;
+    }
+    if (!bk_wifi_backup_has_hash(hash)) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_NOT_FOUND);
+        return;
+    }
+    if (bk_wifi_backup_is_switching()) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_BUSY);
+        return;
+    }
+    ret = bk_wifi_backup_del(hash);
+    if (ret == BK_ERR_BUSY) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_BUSY);
+    } else if (ret == BK_ERR_NOT_FOUND) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_NOT_FOUND);
+    } else if (ret != BK_OK) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_FAIL);
+    } else {
+        pt_wifi_reply(id, method, PT_WIFI_RES_OK);
+    }
+}
+
+static void pt_cmd_handle_wifi_backup_set(const char *id, const char *method,
+                                          const cJSON *params)
+{
+    bk_wifi_backup_ap_t aps[BK_WIFI_BACKUP_MAX];
+    const cJSON *list = params != NULL ? cJSON_GetObjectItem(params, "list") : NULL;
+    bk_err_t ret;
+    int count;
+    int i;
+
+    if (!pt_cmd_params_only(params, "list", NULL, NULL) ||
+        list == NULL || !cJSON_IsArray(list)) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_PARAM);
+        return;
+    }
+    count = cJSON_GetArraySize(list);
+    if (count < 0 || count > BK_WIFI_BACKUP_MAX) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_PARAM);
+        return;
+    }
+    if (bk_wifi_backup_is_switching()) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_BUSY);
+        return;
+    }
+
+    os_memset(aps, 0, sizeof(aps));
+    for (i = 0; i < count; i++) {
+        const cJSON *item = cJSON_GetArrayItem(list, i);
+        const char *ssid = pt_wifi_json_string(item, "ssid");
+        const char *pwd = pt_wifi_json_string(item, "pwd");
+        const char *hash_hex = pt_wifi_json_string(item, "hash");
+        bk_wifi_backup_ap_t existing;
+
+        /* Existing entry: the App sends the hash obtained from the device, so
+         * the stored password can be reused and never leaves the device. */
+        if (hash_hex != NULL) {
+            if (!pt_wifi_hex_to_hash(hash_hex, aps[i].hash)) {
+                goto param_error;
+            }
+            os_memset(&existing, 0, sizeof(existing));
+            if (bk_wifi_backup_get_by_hash(aps[i].hash, &existing) == BK_OK) {
+                if (ssid != NULL && strcmp(ssid, existing.ssid) != 0) {
+                    os_memset(&existing, 0, sizeof(existing));
+                    goto param_error;
+                }
+                snprintf(aps[i].ssid, sizeof(aps[i].ssid), "%s", existing.ssid);
+                snprintf(aps[i].pwd, sizeof(aps[i].pwd), "%s", existing.pwd);
+                os_memset(&existing, 0, sizeof(existing));
+                continue;
+            }
+            os_memset(&existing, 0, sizeof(existing));
+            if (pwd == NULL) {
+                os_memset(aps, 0, sizeof(aps));
+                pt_wifi_reply(id, method, PT_WIFI_RES_NOT_FOUND);
+                return;
+            }
+        }
+
+        if (!pt_wifi_valid_ssid(ssid) || !pt_wifi_valid_pwd(pwd)) {
+            goto param_error;
+        }
+        snprintf(aps[i].ssid, sizeof(aps[i].ssid), "%s", ssid);
+        snprintf(aps[i].pwd, sizeof(aps[i].pwd), "%s", pwd);
+    }
+
+    ret = bk_wifi_backup_set_list(aps, count);
+    os_memset(aps, 0, sizeof(aps));
+    if (ret == BK_ERR_BUSY) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_BUSY);
+    } else if (ret != BK_OK) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_FAIL);
+    } else {
+        pt_wifi_reply(id, method, PT_WIFI_RES_OK);
+    }
+    return;
+
+param_error:
+    os_memset(aps, 0, sizeof(aps));
+    pt_wifi_reply(id, method, PT_WIFI_RES_PARAM);
+}
+
+static void pt_wifi_job_thread(void *arg)
+{
+    pt_wifi_job_t *job = (pt_wifi_job_t *)arg;
+    bk_err_t ret;
+
+    if (job->op == PT_WIFI_OP_SWITCH) {
+        ret = bk_wifi_backup_switch(job->hash);
+    } else {
+        ret = bk_wifi_backup_switch_new(job->ssid, job->pwd);
+    }
+
+    if (ret == BK_OK) {
+        cJSON *result = cJSON_CreateObject();
+
+        if (result == NULL) {
+            pt_cmd_send_error(job->id, job->method, "INTERNAL", true);
+        } else {
+            cJSON_AddNumberToObject(result, "resCode", PT_WIFI_RES_OK);
+            if (job->op == PT_WIFI_OP_SWITCH_NEW) {
+                uint8_t hash[32];
+                char hex[PT_WIFI_HASH_BUF_LEN];
+
+                os_memset(hash, 0, sizeof(hash));
+                (void)bk_wifi_backup_hash(job->ssid, job->pwd, hash);
+                pt_wifi_hash_to_hex(hash, hex);
+                cJSON_AddStringToObject(result, "ssid", job->ssid);
+                cJSON_AddStringToObject(result, "hash", hex);
+                os_memset(hash, 0, sizeof(hash));
+            }
+            pt_cmd_send_ok(job->id, job->method, result);
+        }
+    } else if (ret == BK_ERR_BUSY || bk_wifi_backup_is_switching()) {
+        pt_wifi_reply(job->id, job->method, PT_WIFI_RES_BUSY);
+    } else {
+        pt_wifi_reply(job->id, job->method, PT_WIFI_RES_FAIL);
+    }
+
+    os_memset(job, 0, sizeof(*job));
+    os_free(job);
+    __atomic_store_n(&s_wifi_job_busy, false, __ATOMIC_RELEASE);
+    rtos_delete_thread(NULL);
+}
+
+static void pt_wifi_start_job(const char *id, const char *method,
+                              pt_wifi_op_t op, const uint8_t hash[32],
+                              const char *ssid, const char *pwd)
+{
+    pt_wifi_job_t *job;
+    beken_thread_t thread = NULL;
+    bk_err_t ret;
+
+    if (bk_wifi_backup_is_switching() ||
+        __atomic_test_and_set(&s_wifi_job_busy, __ATOMIC_ACQUIRE)) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_BUSY);
+        return;
+    }
+
+    job = os_malloc(sizeof(*job));
+    if (job == NULL) {
+        __atomic_store_n(&s_wifi_job_busy, false, __ATOMIC_RELEASE);
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+        return;
+    }
+    os_memset(job, 0, sizeof(*job));
+    job->op = op;
+    snprintf(job->id, sizeof(job->id), "%s", id);
+    snprintf(job->method, sizeof(job->method), "%s", method);
+    if (hash != NULL) {
+        os_memcpy(job->hash, hash, sizeof(job->hash));
+    }
+    if (ssid != NULL) {
+        snprintf(job->ssid, sizeof(job->ssid), "%s", ssid);
+    }
+    if (pwd != NULL) {
+        snprintf(job->pwd, sizeof(job->pwd), "%s", pwd);
+    }
+
+    ret = rtos_create_thread(&thread, BEKEN_DEFAULT_WORKER_PRIORITY, "pt_wifi",
+                             (beken_thread_function_t)pt_wifi_job_thread,
+                             PT_WIFI_TASK_STACK, job);
+    if (ret != BK_OK) {
+        os_memset(job, 0, sizeof(*job));
+        os_free(job);
+        __atomic_store_n(&s_wifi_job_busy, false, __ATOMIC_RELEASE);
+        pt_cmd_send_error(id, method, "INTERNAL", true);
+    }
+}
+
+static void pt_cmd_handle_wifi_switch(const char *id, const char *method,
+                                      const cJSON *params)
+{
+    const char *hash_hex = pt_wifi_json_string(params, "hash");
+    uint8_t hash[32];
+
+    if (!pt_cmd_params_only(params, "hash", NULL, NULL) ||
+        !pt_wifi_hex_to_hash(hash_hex, hash)) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_PARAM);
+        return;
+    }
+    if (!bk_wifi_backup_has_hash(hash)) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_NOT_FOUND);
+        return;
+    }
+    pt_wifi_start_job(id, method, PT_WIFI_OP_SWITCH, hash, NULL, NULL);
+}
+
+static void pt_cmd_handle_wifi_switch_new(const char *id, const char *method,
+                                          const cJSON *params)
+{
+    const char *ssid = pt_wifi_json_string(params, "ssid");
+    const char *pwd = pt_wifi_json_string(params, "pwd");
+
+    if (!pt_cmd_params_only(params, "ssid", "pwd", NULL) ||
+        !pt_wifi_valid_ssid(ssid) || !pt_wifi_valid_pwd(pwd)) {
+        pt_wifi_reply(id, method, PT_WIFI_RES_PARAM);
+        return;
+    }
+    pt_wifi_start_job(id, method, PT_WIFI_OP_SWITCH_NEW, NULL, ssid, pwd);
+}
+
+#endif /* CONFIG_BK_WIFI_BACKUP */
+
 static void pt_cmd_dispatch(const char *json, size_t len)
 {
     cJSON *root = cJSON_Parse(json);
@@ -1080,6 +1593,22 @@ static void pt_cmd_dispatch(const char *json, size_t len)
         }
     } else if (!strcmp(method, "ipc.media.prepareLanPreview")) {
         pt_cmd_handle_prepare_preview(id, method, params);
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+    } else if (!strcmp(method, "ipc.wifi.getInfo")) {
+        pt_cmd_handle_wifi_get_info(id, method, params);
+    } else if (!strcmp(method, "ipc.wifi.backup.list")) {
+        pt_cmd_handle_wifi_backup_list(id, method, params);
+    } else if (!strcmp(method, "ipc.wifi.backup.add")) {
+        pt_cmd_handle_wifi_backup_add(id, method, params);
+    } else if (!strcmp(method, "ipc.wifi.backup.del")) {
+        pt_cmd_handle_wifi_backup_del(id, method, params);
+    } else if (!strcmp(method, "ipc.wifi.backup.set")) {
+        pt_cmd_handle_wifi_backup_set(id, method, params);
+    } else if (!strcmp(method, "ipc.wifi.switch")) {
+        pt_cmd_handle_wifi_switch(id, method, params);
+    } else if (!strcmp(method, "ipc.wifi.switchNew")) {
+        pt_cmd_handle_wifi_switch_new(id, method, params);
+#endif
     } else {
         pt_cmd_send_error(id, method, "NOT_SUPPORTED", false);
     }

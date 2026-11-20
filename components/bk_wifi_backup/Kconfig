@@ -1,0 +1,41 @@
+menu "Wi-Fi Backup Network"
+
+	config BK_WIFI_BACKUP
+		bool "Enable Wi-Fi backup network (AP list + auto switch)"
+		default n
+		depends on EASY_FLASH_V4 && PSA_MBEDTLS
+		help
+		  Beken-native Wi-Fi backup network support:
+
+		    - up to 3 backup SSID/password pairs
+		    - hash = SHA256(device_secret || ssid || pwd) as the entry key
+		    - switch manually (MQTT `ipc.wifi.switch`) or automatically on
+		      STA drop (scan + best RSSI), with rollback to the previous network
+		    - persisted in easyflash key "bk_wifi_bk"
+		    - optional serial CLI, enabled by CONFIG_BK_WIFI_BACKUP_CLI
+
+		  The core is transport-agnostic. The PTZ camera solution exposes it
+		  through MQTT `ipc.wifi.*` commands; `wifi_bk` is only a bench-test
+		  entry point.
+
+	config BK_WIFI_BACKUP_AUTO_COOLDOWN_MS
+		int "Automatic backup retry cooldown (ms)"
+		depends on BK_WIFI_BACKUP
+		range 3000 60000
+		default 10000
+		help
+		  Minimum interval between automatic backup-network retries after a
+		  failed switch/rollback. The first failover after a disconnect is
+		  immediate; this only throttles repeated attempts when both the
+		  primary and backup networks are unavailable.
+
+	config BK_WIFI_BACKUP_CLI
+		bool "Bench-test wifi_bk serial CLI"
+		depends on BK_WIFI_BACKUP && CLI
+		default n
+		help
+		  Registers the `wifi_bk status|list|add|del|switch|...` serial
+		  command. Test-only: it can add or switch Wi-Fi credentials from the
+		  UART, so production images must keep this disabled.
+
+endmenu

@@ -15,6 +15,7 @@
 #include "avdk_monitor.h"
 #ifdef CONFIG_INTEGRATION_DOORBELL
 #include "doorbell_comm.h"
+#include "doorbell_jsonrpc.h"
 #include "bk_smart_config.h"
 #endif
 #if CONFIG_NTWK_CLIENT_SERVICE_ENABLE
@@ -26,6 +27,10 @@
 #include "pt_state_machine.h"
 #include "audio_output.h"
 #include "prompt_tone.h"
+#include "device_cloud.h"
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+#include "bk_wifi_backup.h"
+#endif
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
 #include "pt_3dnr_bringup.h"
 #endif
@@ -33,6 +38,28 @@
 extern int cli_pt_state_init(void);
 extern int cli_pt_isp_luma_init(void);
 extern int cli_pt_siren_init(void);
+
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+/*
+ * Persist the network the backup module just switched to, so the next boot and
+ * the next reconnect use the reachable AP instead of the failed primary one.
+ * The backup list itself is stored separately by bk_wifi_backup.
+ */
+static void pt_wifi_backup_on_switch_success(const char *ssid,
+                                             const char *pwd,
+                                             void *user)
+{
+    (void)user;
+
+    if (ssid == NULL || pwd == NULL || ssid[0] == '\0') {
+        return;
+    }
+
+    if (device_cloud_wifi_apply_switched_network(ssid, pwd) != BK_OK) {
+        BK_LOGW(NULL, "persist switched network %s failed\r\n", ssid);
+    }
+}
+#endif
 
 static void pt_psram_qos_config(void)
 {
@@ -106,6 +133,18 @@ int main(void)
     /* doorbell_core_init() is deferred until after the self-test completes (see
      * pt_hardware_service_boot_init), so the BLE provisioning broadcast is not
      * started during the self-test. */
+
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+    /* Load the encrypted backup list, start the auto-switch worker and register
+     * the wifi_bk CLI. Wi-Fi connects later through the cloud flow, so this only
+     * needs to observe STA events from here on. */
+    if (bk_wifi_backup_init() != BK_OK) {
+        BK_LOGW(NULL, "wifi backup init failed\r\n");
+    } else if (bk_wifi_backup_set_switch_success_cb(
+                   pt_wifi_backup_on_switch_success, NULL) != BK_OK) {
+        BK_LOGW(NULL, "register wifi backup switch callback failed\r\n");
+    }
+#endif
 
 #if CONFIG_ASR_SERVICE_WITH_MIC
     extern int doorbell_asr_turn_on(void);

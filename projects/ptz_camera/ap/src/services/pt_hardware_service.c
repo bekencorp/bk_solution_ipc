@@ -22,6 +22,9 @@
 #include "audio_frame_pump.h"
 #include "doorbell_comm.h"
 #endif
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+#include "bk_wifi_backup.h"
+#endif
 #include "pt_motor.h"
 #include "pt_ptz_session.h"
 #include "pt_settings.h"
@@ -107,6 +110,16 @@ static void pt_hardware_service_reset_key_task(void *arg)
                     LOGE("clear saved profile failed: %d\r\n", ret);
                     break;
                 }
+
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+                /* A factory reset must not leave the previous owner's backup
+                 * Wi-Fi credentials behind. The env entry is also deleted by
+                 * device_cloud_clear_saved_profile() as a safety net. */
+                ret = bk_wifi_backup_clear();
+                if (ret != BK_OK) {
+                    LOGE("clear backup Wi-Fi list failed: %d\r\n", ret);
+                }
+#endif
 
                 LOGI("saved profile cleared, reboot\r\n");
                 bk_reboot();
@@ -542,10 +555,14 @@ static bk_err_t pt_hardware_service_boot_init(const pt_command_t *cmd)
     }
 
     /*
-     * TODO: Read persisted registration information from flash/NVS.
-     * For now, keep bring-up behavior deterministic and return unregistered.
+     * Report the real persisted registration state so a provisioned device
+     * follows the saved-profile boot path instead of always starting
+     * UNPROVISIONED. device_cloud_init() has already run in
+     * pt_state_machine_init(), so reading the profile here is safe.
      */
-    info->status = PT_REGISTER_STATUS_UNREGISTERED;
+    info->status = device_cloud_is_registered()
+        ? PT_REGISTER_STATUS_REGISTERED
+        : PT_REGISTER_STATUS_UNREGISTERED;
     return BK_OK;
 }
 

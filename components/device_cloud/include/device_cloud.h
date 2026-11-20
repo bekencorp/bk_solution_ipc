@@ -40,6 +40,11 @@ bk_err_t device_cloud_wifi_set_config(
 bk_err_t device_cloud_wifi_connect(void);
 bk_err_t device_cloud_wifi_disconnect(void);
 
+/* Persist the network that the Wi-Fi backup module switched to. It becomes the
+ * saved SSID/password used by the next boot and reconnect. */
+bk_err_t device_cloud_wifi_apply_switched_network(const char *ssid,
+                                                  const char *pwd);
+
 bk_err_t device_cloud_start_provisioning_flow(
     const device_cloud_provision_config_t *config);
 bool device_cloud_is_registered(void);

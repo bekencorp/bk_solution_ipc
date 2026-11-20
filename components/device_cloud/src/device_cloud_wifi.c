@@ -9,12 +9,23 @@
 #include <os/os.h>
 #include <os/str.h>
 
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+#include "bk_wifi_backup.h"
+#endif
+
 #define TAG "dev_cloud_wifi"
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
 #define DEVICE_CLOUD_FLOW_TASK_STACK 4096
+/* The autostart worker only snapshots the cached credentials and queues the
+ * doorbell CS2 start request; it does not decrypt flash. 3 KB covers the
+ * credential copies while trimming the previous generous 4 KB. */
+#define DEVICE_CLOUD_CS2_TASK_STACK  3072
+/* One-shot guard for the CS2 restore worker. The SDK event task only has a
+ * 3 KB stack, so the decrypt/flash/queue work must not run in its context. */
+static volatile bool s_cs2_autostart_running;
 
 typedef struct {
     device_cloud_wifi_ready_cb_t callback;
@@ -76,6 +87,63 @@ static void device_cloud_handle_network_ready(void)
     device_cloud_start_wifi_ready_callback(callback);
 }
 
+static void device_cloud_cs2_autostart_task(void *arg)
+{
+    (void)arg;
+
+    (void)device_cloud_cs2_autostart();
+    __atomic_store_n(&s_cs2_autostart_running, false, __ATOMIC_RELEASE);
+    rtos_delete_thread(NULL);
+}
+
+/* Restore the CS2 listener after a reboot or a Wi-Fi switch. The credentials
+ * are already cached by the profile load path, so this only needs a small
+ * worker for the flash/queue work instead of the 3 KB event task. */
+static void device_cloud_schedule_cs2_autostart(void)
+{
+    beken_thread_t thread = NULL;
+    bk_err_t ret;
+
+    /* Claim the one-shot slot first, then check the lifecycle flag. deinit
+     * clears the flag before it waits for this slot, so either the worker is
+     * visible to the wait or it refuses to start; no new thread can be created
+     * after the locks are destroyed. */
+    if (__atomic_test_and_set(&s_cs2_autostart_running, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (!s_device_cloud.initialized) {
+        __atomic_store_n(&s_cs2_autostart_running, false, __ATOMIC_RELEASE);
+        return;
+    }
+
+    ret = rtos_create_thread(&thread,
+                             BEKEN_DEFAULT_WORKER_PRIORITY,
+                             "dc_cs2",
+                             (beken_thread_function_t)device_cloud_cs2_autostart_task,
+                             DEVICE_CLOUD_CS2_TASK_STACK,
+                             NULL);
+    if (ret != BK_OK) {
+        __atomic_store_n(&s_cs2_autostart_running, false, __ATOMIC_RELEASE);
+        LOGE("create CS2 autostart task failed: %d\r\n", ret);
+    }
+}
+
+/* Wait for the one-shot CS2 autostart worker before the caller destroys the
+ * CS2/store mutexes. Bounded, because a stuck worker must not hang shutdown. */
+void device_cloud_wait_cs2_idle(void)
+{
+    uint32_t waited = 0;
+
+    while (__atomic_load_n(&s_cs2_autostart_running, __ATOMIC_ACQUIRE) &&
+           waited < 3000) {
+        rtos_delay_milliseconds(10);
+        waited += 10;
+    }
+    if (__atomic_load_n(&s_cs2_autostart_running, __ATOMIC_ACQUIRE)) {
+        LOGW("CS2 autostart worker still running at deinit\r\n");
+    }
+}
+
 static int device_cloud_wifi_event_cb(void *arg,
                                       event_module_t event_module,
                                       int event_id,
@@ -83,6 +151,10 @@ static int device_cloud_wifi_event_cb(void *arg,
 {
     (void)arg;
     (void)event_module;
+
+    if (!s_device_cloud.initialized) {
+        return BK_OK;
+    }
 
     if (event_id == EVENT_WIFI_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *event = event_data;
@@ -110,6 +182,10 @@ static int device_cloud_netif_event_cb(void *arg,
     (void)arg;
     (void)event_module;
 
+    if (!s_device_cloud.initialized) {
+        return BK_OK;
+    }
+
     if (event_id == EVENT_NETIF_GOT_IP4) {
         netif_event_got_ip4_t *event = event_data;
 
@@ -122,6 +198,10 @@ static int device_cloud_netif_event_cb(void *arg,
             if (notify_ready) {
                 device_cloud_handle_network_ready();
             }
+            /* Restore the CS2 listener after a reboot or a Wi-Fi switch. It is
+             * a no-op when another transport was selected or the listener is
+             * already running. */
+            device_cloud_schedule_cs2_autostart();
         }
     }
 
@@ -188,6 +268,45 @@ bk_err_t device_cloud_wifi_set_config(const device_cloud_wifi_config_t *config)
     return BK_OK;
 }
 
+/* Called by the solution after bk_wifi_backup switched the STA to another AP.
+ * The new SSID/password must become the saved network, otherwise the next boot
+ * (or the next reconnect) would go back to the unreachable primary AP. */
+bk_err_t device_cloud_wifi_apply_switched_network(const char *ssid,
+                                                  const char *pwd)
+{
+    if (!ssid || ssid[0] == '\0' || !pwd) {
+        return BK_ERR_PARAM;
+    }
+    if (!s_device_cloud.initialized) {
+        return BK_ERR_STATE;
+    }
+    /* A factory reset may be racing a switch; never resurrect the profile it
+     * just cleared. Only a new provisioning flow may clear this flag. */
+    if (g_cloud_profile_cleared) {
+        LOGW("profile already cleared, ignore switched network\r\n");
+        return BK_ERR_STATE;
+    }
+
+    if (device_cloud_save_string(s_device_cloud.wifi.wifi_ssid,
+                                 sizeof(s_device_cloud.wifi.wifi_ssid),
+                                 ssid) != BK_OK ||
+        device_cloud_save_string(s_device_cloud.wifi.wifi_password,
+                                 sizeof(s_device_cloud.wifi.wifi_password),
+                                 pwd) != BK_OK) {
+        return BK_ERR_PARAM;
+    }
+
+    LOGI("active network switched to ssid=%s\r\n",
+         s_device_cloud.wifi.wifi_ssid);
+
+    if (g_cloud_identity == NULL || g_cloud_identity->device_uid[0] == '\0') {
+        /* Not registered yet: the provisioning flow persists the config. */
+        return BK_OK;
+    }
+
+    return device_cloud_save_profile_to_flash();
+}
+
 bk_err_t device_cloud_wifi_connect_with_ready_cb(device_cloud_wifi_ready_cb_t ready_cb)
 {
     bk_err_t ret;
@@ -227,6 +346,17 @@ bk_err_t device_cloud_wifi_connect(void)
         LOGI("WiFi connect already in progress\r\n");
         return BK_OK;
     }
+
+#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
+    /* The backup module owns the STA while it switches networks. Programming
+     * the old SSID at this point would cancel the switch, so keep the caller's
+     * ready callback armed: the GOT_IP produced by the switch still drives the
+     * cloud flow. */
+    if (bk_wifi_backup_is_switching()) {
+        LOGI("backup network switch in progress, defer WiFi connect\r\n");
+        return BK_OK;
+    }
+#endif
 
     LOGI("start WiFi connect ssid=%s\r\n", s_device_cloud.wifi.wifi_ssid);
     os_strncpy(config.ssid, s_device_cloud.wifi.wifi_ssid, sizeof(config.ssid) - 1);
