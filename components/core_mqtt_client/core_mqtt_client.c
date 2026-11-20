@@ -38,11 +38,16 @@
 #define CORE_MQTT_CLIENT_ID_SIZE      64
 #define CORE_MQTT_HOST_SIZE           128
 #define CORE_MQTT_KEEP_ALIVE_SECONDS  60U
+/* Per-attempt MQTT CONNECT/CONNACK timeout. */
 #define CORE_MQTT_CONNECT_TIMEOUT_MS  15000U
+/* Total wait budget of core_mqtt_client_connect_ex(): it must cover the first
+ * attempt, the reconnect delay and a retry attempt. Kept separate from the
+ * CONNACK timeout so a silent CONNACK cannot consume the whole budget. */
+#define CORE_MQTT_CONNECT_WAIT_TIMEOUT_MS 30000U
 #define CORE_MQTT_ACK_PROPS_BUF_SIZE  128U
 #define CORE_MQTT_PROCESS_LOOP_DELAY_MS     20U
 #define CORE_MQTT_DESTROY_WAIT_MS     3000U
-#define CORE_MQTT_RECONNECT_DELAY_MS  5000U
+#define CORE_MQTT_RECONNECT_DELAY_MS  2000U
 #define CORE_MQTT_NETWORK_POLL_MS     100U
 #define CORE_MQTT_SUBACK_TIMEOUT_MS   3000U
 #define CORE_MQTT_PUBLISH_QUEUE_DEPTH 8U
@@ -585,6 +590,7 @@ static int core_mqtt_client_establish_session(void)
 	const char *client_id = core_mqtt_client_get_client_id();
 	uint32_t tx_bytes = 0;
 	uint32_t rx_bytes = 0;
+	uint32_t connect_start_ms;
 
 	if (core_mqtt_transport_connect(&s_net_ctx, s_host, s_port, s_use_tls) != 0)
 		return -1;
@@ -643,6 +649,7 @@ static int core_mqtt_client_establish_session(void)
 
 	core_mqtt_transport_set_connack_mode(&s_net_ctx);
 
+	connect_start_ms = core_mqtt_client_get_time_ms();
 	status = MQTT_Connect(&s_mqtt_ctx, &connect_info, NULL,
 			      CORE_MQTT_CONNECT_TIMEOUT_MS, &session_present, NULL, NULL);
 	if (status != MQTTSuccess) {
@@ -650,9 +657,10 @@ static int core_mqtt_client_establish_session(void)
 		int32_t pending_len;
 
 		core_mqtt_transport_get_stats(&tx_bytes, &rx_bytes);
-		BK_LOGW(TAG, "MQTT_Connect fail tx=%lu rx=%lu status=%s\r\n",
+		BK_LOGW(TAG, "MQTT_Connect fail tx=%lu rx=%lu status=%s elapsed=%ums\r\n",
 			(unsigned long)tx_bytes, (unsigned long)rx_bytes,
-			MQTT_Status_strerror(status));
+			MQTT_Status_strerror(status),
+			(unsigned)(core_mqtt_client_get_time_ms() - connect_start_ms));
 
 		pending_len = core_mqtt_transport_drain(&s_net_ctx, pending, sizeof(pending));
 		if (pending_len > 0) {
@@ -813,7 +821,7 @@ int core_mqtt_client_connect_ex(const core_mqtt_client_config_t *config)
 	}
 
 	while (!s_mqtt_connected && s_mqtt_running &&
-	       waited < CORE_MQTT_CONNECT_TIMEOUT_MS) {
+	       waited < CORE_MQTT_CONNECT_WAIT_TIMEOUT_MS) {
 		rtos_delay_milliseconds(50);
 		waited += 50;
 	}
