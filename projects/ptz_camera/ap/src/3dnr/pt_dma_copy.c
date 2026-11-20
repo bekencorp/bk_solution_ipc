@@ -15,16 +15,21 @@
 /*
  * Minimal HPDMA memory-to-memory copy for the line-interrupt 3DNR path.
  *
- * The channel is reserved through the regular driver, so the controller's
+ * Two channels are reserved through the regular driver, so the controller's
  * global registers and the BAKP_DMA power votes are set up by
- * bk_hpdma_driver_init() and nothing else can be handed the same channel.
+ * bk_hpdma_driver_init() and nothing else can be handed the same channels:
+ *
+ *   channel 0 (RDMA): prefetch the next history segment out of PSRAM
+ *   channel 1 (WDMA): write the blended ring segment back to history
  *
  * Only the per-transfer kick bypasses the driver, and deliberately so:
  * bk_hpdma_init() runs directional cache maintenance over the whole transfer
- * for every call, which is both wasted work and unaffordable here. All of this
- * module's buffers live in the uncached 0x28xxxxxx SRAM view or in
- * write-through PSRAM, and the kick runs in the ISP line ISR under a sub-
- * millisecond deadline.
+ * for every call, which is both wasted work and unaffordable here. Each kick
+ * carries a two-node HPDMA linked list (luma then chroma) built with the
+ * official bk_hpdma_link_set_desc(), so the engine retires both blocks after a
+ * single start. The caller is responsible for any cache maintenance of the
+ * payload buffers. The kick runs in the ISP line ISR under a sub-millisecond
+ * deadline.
  */
 
 #include <os/os.h>
@@ -33,6 +38,7 @@
 #include <driver/hal/hal_hpdma_types.h>
 #include <soc/soc.h>
 #include <hpdma_struct.h>
+#include "cmsis_gcc.h"
 #include "pt_dma_copy.h"
 
 #define TAG "pt_dma_copy"
@@ -44,22 +50,81 @@
 #define PT_DMA_COPY_USER_ID 0x5044U
 
 #define PT_HPDMA      ((hpdma_hw_t *)(SOC_HPDMA_REG_BASE))
-#define PT_HPDMA_CHAN (&PT_HPDMA->config_group[HPDMA_ID_0])
-
-/*
- * SRAM is visible to the CPU at 0x2Cxxxxxx (cached) and to the bus masters at
- * 0x28xxxxxx; the two differ by bit 26. The DMA engine must be handed the
- * 0x28xxxxxx view. The mask is a no-op for PSRAM and for SRAM pointers that are
- * already in the peripheral view, which is what every caller here passes.
- */
-#define PT_DMA_SRAM_ALIAS_MASK (~0x04000000U)
 
 static uint8_t s_dma_copy_opened;
+static hpdma_id_t s_dma_chan[PT_DMA_COPY_CHAN_CNT];
+/* Two-node descriptor tables (luma + chroma), kept for the channel lifetime so
+ * the ISR never has to allocate. */
+static void *s_dma_desc[PT_DMA_COPY_CHAN_CNT];
+
+static hpdma_id_t pt_dma_chan_alloc(hpdma_id_t fixed_id)
+{
+	hpdma_id_t id = bk_fixed_hpdma_alloc(PT_DMA_COPY_USER_ID, fixed_id);
+
+	if (id == fixed_id) {
+		return id;
+	}
+
+	/* The fixed channel may already belong to another driver. */
+	id = bk_hpdma_alloc(PT_DMA_COPY_USER_ID);
+	if (id >= HPDMA_ID_MAX) {
+		return HPDMA_ID_MAX;
+	}
+	return id;
+}
+
+/*
+ * Everything except the descriptors is constant for the lifetime of a channel,
+ * so program it once here and let the kick only rewrite the two descriptors,
+ * arm next_ll_addr and set enable. 128-bit beats and the burst policy below
+ * apply to every node of the chain, because descriptors carry no burst/width
+ * information of their own.
+ *
+ * The register-side transfer is left at zero length (xsize 0, one row): it is
+ * only a placeholder, all real work comes from the linked list, exactly as the
+ * SDK's own bk_hpdma_link_transfer() sets it up.
+ *
+ * Burst policy mirrors the reference implementation: the history prefetch
+ * (index 0) issues 16-beat bursts, while the write-back (index 1) uses single
+ * beats. This keeps the write-back from monopolising the bus while the ISP is
+ * writing the ring.
+ */
+static void pt_dma_chan_init(uint8_t idx, hpdma_id_t id)
+{
+	hpdma_hw_t *hw = PT_HPDMA;
+
+	hw->config_group[id].ctrl.v = 0;
+	hw->config_group[id].req_mux.v = 0;
+
+	hw->config_group[id].ctrl.mode = HPDMA_WORK_MODE_SINGLE;
+	hw->config_group[id].ctrl.src_data_width = HPDMA_DATA_WIDTH_128BITS;
+	hw->config_group[id].ctrl.dest_data_width = HPDMA_DATA_WIDTH_128BITS;
+	hw->config_group[id].ctrl.src_addr_inc_en = HPDMA_ADDR_INC_ENABLE;
+	hw->config_group[id].ctrl.dest_addr_inc_en = HPDMA_ADDR_INC_ENABLE;
+	hw->config_group[id].ctrl.src_addr_loop_en = HPDMA_ADDR_LOOP_DISABLE;
+	hw->config_group[id].ctrl.dest_addr_loop_en = HPDMA_ADDR_LOOP_DISABLE;
+	hw->config_group[id].ctrl.cfg_cache = 2;
+
+	hw->config_group[id].req_mux.src_burst_len =
+		(idx == PT_DMA_COPY_RDMA_IDX) ? HPDMA_BURST_LEN_INC16 : HPDMA_BURST_LEN_SINGLE;
+	hw->config_group[id].req_mux.dtst_burst_len = HPDMA_BURST_LEN_SINGLE;
+	hw->config_group[id].req_mux.src_sec_attr = HPDMA_ATTR_SEC;
+	hw->config_group[id].req_mux.dest_sec_attr = HPDMA_ATTR_SEC;
+
+	/* Zero-length register-side placeholder; the linked list does the work. */
+	hw->config_group[id].src_start_addr = 0;
+	hw->config_group[id].dest_start_addr = 0;
+	hw->config_group[id].xsize_reg.v = 0;
+	hw->config_group[id].ysize_reg.v = 0;
+	hw->config_group[id].step_reg.v = 0;
+	hw->config_group[id].src_loop_end_addr = 0;
+	hw->config_group[id].dest_loop_end_addr = 0;
+	hw->config_group[id].next_ll_addr = 0;
+}
 
 bk_err_t pt_dma_copy_open(void)
 {
 	bk_err_t ret;
-	hpdma_id_t id;
 
 	if (s_dma_copy_opened) {
 		return BK_OK;
@@ -71,47 +136,46 @@ bk_err_t pt_dma_copy_open(void)
 		return ret;
 	}
 
-	id = bk_fixed_hpdma_alloc(PT_DMA_COPY_USER_ID, HPDMA_ID_0);
-	if (id != HPDMA_ID_0) {
-		LOGE("hpdma channel %u is already taken\r\n", HPDMA_ID_0);
+	s_dma_chan[PT_DMA_COPY_RDMA_IDX] = pt_dma_chan_alloc(HPDMA_ID_0);
+	if (s_dma_chan[PT_DMA_COPY_RDMA_IDX] >= HPDMA_ID_MAX) {
+		LOGE("no free hpdma channel for the history prefetch\r\n");
 		return BK_ERR_BUSY;
 	}
 
-	/*
-	 * Everything except the two addresses and the length is constant for the
-	 * lifetime of the channel, so program it once here and let the kick touch
-	 * three registers. 128-bit beats in bursts of 16 is the widest the engine
-	 * offers, which is what keeps a 30KB segment inside the deadline.
-	 */
-	hpdma_hw_t *hw = PT_HPDMA;
+	s_dma_chan[PT_DMA_COPY_WDMA_IDX] = pt_dma_chan_alloc(HPDMA_ID_1);
+	if (s_dma_chan[PT_DMA_COPY_WDMA_IDX] >= HPDMA_ID_MAX) {
+		LOGE("no free hpdma channel for the history write-back\r\n");
+		(void)bk_hpdma_free(PT_DMA_COPY_USER_ID, s_dma_chan[PT_DMA_COPY_RDMA_IDX]);
+		s_dma_chan[PT_DMA_COPY_RDMA_IDX] = HPDMA_ID_MAX;
+		return BK_ERR_BUSY;
+	}
 
-	hw->config_group[HPDMA_ID_0].ctrl.v = 0;
-	hw->config_group[HPDMA_ID_0].req_mux.v = 0;
+	pt_dma_chan_init(PT_DMA_COPY_RDMA_IDX, s_dma_chan[PT_DMA_COPY_RDMA_IDX]);
+	pt_dma_chan_init(PT_DMA_COPY_WDMA_IDX, s_dma_chan[PT_DMA_COPY_WDMA_IDX]);
 
-	hw->config_group[HPDMA_ID_0].ctrl.mode = HPDMA_WORK_MODE_SINGLE;
-	hw->config_group[HPDMA_ID_0].ctrl.src_data_width = HPDMA_DATA_WIDTH_128BITS;
-	hw->config_group[HPDMA_ID_0].ctrl.dest_data_width = HPDMA_DATA_WIDTH_128BITS;
-	hw->config_group[HPDMA_ID_0].ctrl.src_addr_inc_en = HPDMA_ADDR_INC_ENABLE;
-	hw->config_group[HPDMA_ID_0].ctrl.dest_addr_inc_en = HPDMA_ADDR_INC_ENABLE;
-	hw->config_group[HPDMA_ID_0].ctrl.src_addr_loop_en = HPDMA_ADDR_LOOP_DISABLE;
-	hw->config_group[HPDMA_ID_0].ctrl.dest_addr_loop_en = HPDMA_ADDR_LOOP_DISABLE;
-	hw->config_group[HPDMA_ID_0].ctrl.cfg_cache = 2;
-
-	hw->config_group[HPDMA_ID_0].req_mux.src_burst_len = HPDMA_BURST_LEN_INC16;
-	hw->config_group[HPDMA_ID_0].req_mux.dtst_burst_len = HPDMA_BURST_LEN_INC16;
-	hw->config_group[HPDMA_ID_0].req_mux.src_sec_attr = HPDMA_ATTR_SEC;
-	hw->config_group[HPDMA_ID_0].req_mux.dest_sec_attr = HPDMA_ATTR_SEC;
-
-	/* Single row per transfer: ysize 0 means one row in hardware terms. */
-	hw->config_group[HPDMA_ID_0].ysize_reg.v = 0;
-	hw->config_group[HPDMA_ID_0].step_reg.v = 0;
-	hw->config_group[HPDMA_ID_0].src_loop_end_addr = 0;
-	hw->config_group[HPDMA_ID_0].dest_loop_end_addr = 0;
-	hw->config_group[HPDMA_ID_0].next_ll_addr = 0;
+	s_dma_desc[PT_DMA_COPY_RDMA_IDX] = bk_hpdma_link_init(PT_DMA_COPY_SEG_CNT);
+	if (s_dma_desc[PT_DMA_COPY_RDMA_IDX] == NULL) {
+		goto fail_desc;
+	}
+	s_dma_desc[PT_DMA_COPY_WDMA_IDX] = bk_hpdma_link_init(PT_DMA_COPY_SEG_CNT);
+	if (s_dma_desc[PT_DMA_COPY_WDMA_IDX] == NULL) {
+		goto fail_desc;
+	}
 
 	s_dma_copy_opened = 1;
-	LOGI("hpdma chan %u reserved\r\n", HPDMA_ID_0);
+	LOGI("hpdma reserved, rdma chan %u wdma chan %u\r\n",
+	     s_dma_chan[PT_DMA_COPY_RDMA_IDX], s_dma_chan[PT_DMA_COPY_WDMA_IDX]);
 	return BK_OK;
+
+fail_desc:
+	LOGE("no memory for the linked-list descriptor tables\r\n");
+	bk_hpdma_link_deinit(s_dma_desc[PT_DMA_COPY_RDMA_IDX]);
+	s_dma_desc[PT_DMA_COPY_RDMA_IDX] = NULL;
+	(void)bk_hpdma_free(PT_DMA_COPY_USER_ID, s_dma_chan[PT_DMA_COPY_RDMA_IDX]);
+	(void)bk_hpdma_free(PT_DMA_COPY_USER_ID, s_dma_chan[PT_DMA_COPY_WDMA_IDX]);
+	s_dma_chan[PT_DMA_COPY_RDMA_IDX] = HPDMA_ID_MAX;
+	s_dma_chan[PT_DMA_COPY_WDMA_IDX] = HPDMA_ID_MAX;
+	return BK_ERR_NO_MEM;
 }
 
 void pt_dma_copy_close(void)
@@ -120,36 +184,95 @@ void pt_dma_copy_close(void)
 		return;
 	}
 
-	pt_dma_copy_wait();
+	pt_dma_copy_wait(PT_DMA_COPY_RDMA_IDX);
+	pt_dma_copy_wait(PT_DMA_COPY_WDMA_IDX);
+
 	s_dma_copy_opened = 0;
-	(void)bk_hpdma_free(PT_DMA_COPY_USER_ID, HPDMA_ID_0);
+	bk_hpdma_link_deinit(s_dma_desc[PT_DMA_COPY_RDMA_IDX]);
+	bk_hpdma_link_deinit(s_dma_desc[PT_DMA_COPY_WDMA_IDX]);
+	s_dma_desc[PT_DMA_COPY_RDMA_IDX] = NULL;
+	s_dma_desc[PT_DMA_COPY_WDMA_IDX] = NULL;
+	(void)bk_hpdma_free(PT_DMA_COPY_USER_ID, s_dma_chan[PT_DMA_COPY_RDMA_IDX]);
+	(void)bk_hpdma_free(PT_DMA_COPY_USER_ID, s_dma_chan[PT_DMA_COPY_WDMA_IDX]);
+	s_dma_chan[PT_DMA_COPY_RDMA_IDX] = HPDMA_ID_MAX;
+	s_dma_chan[PT_DMA_COPY_WDMA_IDX] = HPDMA_ID_MAX;
 }
 
-void pt_dma_copy(uint32_t src_addr, uint32_t dst_addr, uint32_t size, uint32_t flags)
+/*
+ * Idle means the engine has dropped both busy indicators. next_ll_addr is
+ * cleared only once the whole chain has been walked, so checking dma_en alone
+ * could return while the linked list is still in flight (same pair of tests as
+ * the reference dmac0 driver and hpdma_link_wait_ready()).
+ */
+static void pt_dma_chan_wait_idle(hpdma_id_t id)
 {
 	hpdma_hw_t *hw = PT_HPDMA;
+
+	while (hw->config_group[id].ctrl.enable || hw->config_group[id].next_ll_addr) {
+	}
+}
+
+void pt_dma_copy_chain(uint8_t idx, const pt_dma_seg_t segs[PT_DMA_COPY_SEG_CNT],
+		       uint32_t flags)
+{
+	hpdma_hw_t *hw = PT_HPDMA;
+	hpdma_id_t id;
+	void *table;
+	uint32_t i;
+
+	if (!s_dma_copy_opened || idx >= PT_DMA_COPY_CHAN_CNT || segs == NULL) {
+		return;
+	}
+
+	id = s_dma_chan[idx];
+	table = s_dma_desc[idx];
+	if (table == NULL) {
+		return;
+	}
 
 	if (flags & PT_DMA_COPY_CHECK_IDLE) {
-		while (hw->config_group[HPDMA_ID_0].ctrl.enable) {
-		}
+		pt_dma_chan_wait_idle(id);
 	}
 
-	hw->config_group[HPDMA_ID_0].src_start_addr = src_addr & PT_DMA_SRAM_ALIAS_MASK;
-	hw->config_group[HPDMA_ID_0].dest_start_addr = dst_addr & PT_DMA_SRAM_ALIAS_MASK;
-	hw->config_group[HPDMA_ID_0].xsize_reg.xsize.src_xsize = size;
-	hw->config_group[HPDMA_ID_0].xsize_reg.xsize.dest_xsize = size;
-	hw->config_group[HPDMA_ID_0].ctrl.enable = 1;
+	/*
+	 * One descriptor per node, walked back to back by the engine. Addresses are
+	 * still in the CPU view here: bk_hpdma_link_set_desc() applies the SRAM
+	 * 0x2C -> 0x28 bus-alias conversion (and cleans the descriptor) itself.
+	 * Finish interrupts stay off; completion is polled on dma_en.
+	 */
+	for (i = 0; i < PT_DMA_COPY_SEG_CNT; i++) {
+		hpdma_link_config_t cfg;
+
+		cfg.src_addr = segs[i].src_addr;
+		cfg.dst_addr = segs[i].dst_addr;
+		cfg.src_xsize = (uint16_t)segs[i].size;
+		cfg.dst_xsize = (uint16_t)segs[i].size;
+		cfg.src_ysize = 1;
+		cfg.dst_ysize = 1;
+		cfg.src_step = 0;
+		cfg.dst_step = 0;
+		cfg.finish_int_en = 0;
+		cfg.half_finish_int_en = 0;
+		(void)bk_hpdma_link_set_desc(table, i, &cfg);
+	}
+
+	hw->config_group[id].next_ll_addr = PT_DMA_DMA_VIEW((uint32_t)(uintptr_t)table);
+	__DSB();
+	hw->config_group[id].ctrl.enable = 1;
 
 	if (flags & PT_DMA_COPY_BLOCKING) {
-		while (hw->config_group[HPDMA_ID_0].ctrl.enable) {
-		}
+		pt_dma_copy_wait(idx);
 	}
 }
 
-void pt_dma_copy_wait(void)
+void pt_dma_copy_wait(uint8_t idx)
 {
-	hpdma_hw_t *hw = PT_HPDMA;
+	hpdma_id_t id;
 
-	while (hw->config_group[HPDMA_ID_0].ctrl.enable) {
+	if (!s_dma_copy_opened || idx >= PT_DMA_COPY_CHAN_CNT) {
+		return;
 	}
+
+	id = s_dma_chan[idx];
+	pt_dma_chan_wait_idle(id);
 }

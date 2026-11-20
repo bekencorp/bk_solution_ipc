@@ -13,14 +13,15 @@
 // limitations under the License.
 
 /*
- * Frame-mode H264 bring-up for the merged ptz_camera (3DNR framework).
+ * Software-flexa H264 bring-up for the merged ptz_camera (3DNR framework).
  *
  * The stock flexa bond lets the encoder consume the ISP ring slice by slice
  * with no denoise. When 3DNR mode is enabled (see pt_3dnr_mode_set) the ISP
- * ring is consumed by pt_frame_dnr_line.c instead, which blends it against the
- * previous frame in the 16-line interrupt and hands over whole frames; the
- * encoder therefore runs in frame mode. Everything downstream of the encoder
- * (encoded-data manager, doorbell transfer, OSD) is identical for both modes.
+ * ring is blended in place by pt_frame_dnr_line.c in the 16-line interrupt and
+ * each blend segment is published straight to a software-flexa encoder, which
+ * reads the same ring. No whole frame is assembled in PSRAM. Everything
+ * downstream of the encoder (encoded-data manager, doorbell transfer, OSD) is
+ * identical for both modes.
  *
  * Mode selection is session-level: doorbell_camera_turn_on() and
  * smart_ipc_h264_attach() read pt_3dnr_mode_enabled() once per camera
@@ -124,32 +125,21 @@ extern void *encoder_buffer_request(uint32_t buffer_len, void *args);
 /* Same GOP the stock flexa encoder uses in app_codec.c's app_h264e_turn_on(). */
 #define PTZ_FRAME_GOP_FRAME_COUNT 40
 
-/*
- * The encoder is kicked asynchronously (SET_FRAME_READY just posts to the HW
- * task), so at most one frame may be in flight. kick_pending tracks that; if the
- * encoder never reports completion we re-arm after this many assembled frames
- * rather than stalling the pipeline forever.
- */
-#define PTZ_FRAME_KICK_STALL_FRAMES 10
-
 static bk_h264_encode_ctlr_handle_t s_frame_enc = NULL;
 static volatile uint8_t s_frame_enc_ready = 0;
 static uint8_t s_dnr_line_started = 0;
 static uint32_t s_frame_width = 0;
 static uint32_t s_frame_height = 0;
-static volatile uint8_t s_kick_pending = 0;
-static uint8_t s_kick_stall = 0;
+
+/* Blocks the encoder has consumed, refreshed from the vcenc slice-done ISR.
+ * The DNR pipeline reads it from the line ISR for its lag guard. */
+static volatile uint32_t s_3dnr_rd_blocks;
 
 static uint32_t pt_3dnr_encoder_buffer_complete(bk_h264_encode_outbuf_info_t *info)
 {
 	if (info == NULL || info->outbuf == NULL) {
 		return BK_FAIL;
 	}
-
-	/* The encoder is done reading the assembled frame; hand it back before the
-	 * bitstream is queued so the next ISP frame can be published immediately. */
-	s_kick_pending = 0;
-	pt_frame_dnr_line_release();
 
 	uint32_t frame_size = ((sizeof(frame_buffer_t) + 63) >> 6) << 6;
 	frame_buffer_t *buffer = (frame_buffer_t *)((uint8_t *)info->outbuf - frame_size);
@@ -170,48 +160,96 @@ static uint32_t pt_3dnr_encoder_buffer_complete(bk_h264_encode_outbuf_info_t *in
 		bk_encoded_data_free_request((uint8_t *)buffer);
 	}
 
+	/*
+	 * The engine is free again: let the DNR pipeline hand it the next frame
+	 * right away instead of waiting for that frame's first 16-line interrupt,
+	 * which is too late for a three-segment ring.
+	 */
+	pt_frame_dnr_line_on_encode_done();
+
 	return BK_OK;
 }
 
-/* Runs on the assembler worker thread once a full NV12 frame is ready. */
-static void pt_3dnr_encode_kick(uint8_t *frame, uint32_t length,
-				  uint32_t sequence, void *user_data)
+/* Slice-done: vcenc reports how many 16-line blocks it has consumed. */
+static void pt_3dnr_flexa_done(uint32_t rd_blocks, void *arg)
 {
-	bk_h264_encode_input_t input;
+	(void)arg;
+	s_3dnr_rd_blocks = rd_blocks;
+}
 
+/* Kick one frame. Runs in the ISP line ISR (or the encode-done callback). */
+static int pt_3dnr_frame_start(uint32_t sequence, void *user_data)
+{
 	(void)sequence;
 	(void)user_data;
 
 	if (s_frame_enc == NULL || !s_frame_enc_ready) {
-		pt_frame_dnr_line_release();
-		return;
+		return -1;
 	}
 
-	if (s_kick_pending) {
-		if (++s_kick_stall < PTZ_FRAME_KICK_STALL_FRAMES) {
-			pt_frame_dnr_line_release();
-			return;
-		}
-		LOGW("encoder reported no completion for %u frames, re-arming\r\n", s_kick_stall);
-		s_kick_pending = 0;
-	}
-	s_kick_stall = 0;
-
-	input.input_buf = (uint32_t)(uintptr_t)frame;
-	input.input_size = length;
-	if (bk_h264_encode_ioctl(s_frame_enc, BK_H264_ENCODE_IOCTL_SET_INPUT_BUF,
-				 &input) != AVDK_ERR_OK) {
-		pt_frame_dnr_line_release();
-		return;
-	}
-
-	s_kick_pending = 1;
+	/* Fresh frame: the lag guard counts from zero again. */
+	s_3dnr_rd_blocks = 0;
 	if (bk_h264_encode_ioctl(s_frame_enc, BK_H264_ENCODE_IOCTL_SET_FRAME_READY,
 				 NULL) != AVDK_ERR_OK) {
-		s_kick_pending = 0;
-		pt_frame_dnr_line_release();
+		return -1;
 	}
+	return 0;
 }
+
+static void pt_3dnr_lines_ready(uint32_t line, void *user_data)
+{
+	(void)user_data;
+
+	if (s_frame_enc == NULL || !s_frame_enc_ready) {
+		return;
+	}
+	(void)bk_h264_encode_ioctl(s_frame_enc, BK_H264_ENCODE_IOCTL_SET_FLEXA_LINES_READY,
+				   (void *)(uintptr_t)line);
+}
+
+static uint32_t pt_3dnr_lines_read(void *user_data)
+{
+	(void)user_data;
+	return s_3dnr_rd_blocks;
+}
+
+/* Motion proxy for the AUTO alpha decision: intra 8x8 CUs of the last frame. */
+static uint32_t pt_3dnr_intra_cu8(void *user_data)
+{
+	bk_h264_encode_stream_info_t stream_info = {0};
+
+	(void)user_data;
+
+	if (s_frame_enc == NULL || !s_frame_enc_ready) {
+		return 0;
+	}
+	if (bk_h264_encode_ioctl(s_frame_enc, BK_H264_ENCODE_IOCTL_GET_STREAM_INFO,
+				 &stream_info) != AVDK_ERR_OK) {
+		return 0;
+	}
+	return stream_info.intra_cu8_num;
+}
+
+/* Frame is unusable: stop the encoder and make the next frame an IDR. */
+static void pt_3dnr_abort(void *user_data)
+{
+	(void)user_data;
+
+	if (s_frame_enc == NULL) {
+		return;
+	}
+	(void)bk_h264_encode_ioctl(s_frame_enc, BK_H264_ENCODE_IOCTL_STOP_ENCODE, NULL);
+	(void)bk_h264_encode_force_idr(s_frame_enc);
+}
+
+static const pt_frame_dnr_ops_t s_3dnr_ops = {
+	.frame_start = pt_3dnr_frame_start,
+	.lines_ready = pt_3dnr_lines_ready,
+	.lines_read = pt_3dnr_lines_read,
+	.intra_cu8 = pt_3dnr_intra_cu8,
+	.abort = pt_3dnr_abort,
+	.user_data = NULL,
+};
 
 static const char *pt_3dnr_mode_name(pt_frame_dnr_mode_t mode)
 {
@@ -244,8 +282,8 @@ static void pt_3dnr_print_status(void)
 	     pt_frame_dnr_alpha_get());
 	LOGI("NDR eval: iso=%u intra=%u leaf=%c alpha=%u trace=%u\r\n",
 	     eval_iso, eval_intra, eval_leaf, eval_alpha, pt_frame_dnr_trace_get());
-	LOGI("NDR published=%u drop busy=%u isp_err=%u iframe=%u\r\n",
-	     stats.published, stats.drop_busy, stats.drop_isp_err, stats.drop_iframe);
+	LOGI("NDR published=%u drop busy=%u isp_err=%u short=%u iframe=%u\r\n",
+         stats.published, stats.drop_busy, stats.drop_isp_err, stats.line_short, stats.drop_iframe);
 }
 
 static uint8_t pt_3dnr_parse_u32(const char *text, uint32_t *value)
@@ -405,6 +443,10 @@ static bk_err_t pt_3dnr_apply_h264_qp_preset(bk_h264_encode_ctlr_handle_t enc)
 int pt_camera_frame_codec_bond_start(void)
 {
 	bk_err_t ret;
+	isp_channel_config_t *chn;
+	bk_h264_encode_sw_flexa_config_t config;
+	uint32_t ring_y_size;
+	uint32_t input_size;
 
 	if (s_frame_enc != NULL || s_dnr_line_started) {
 		LOGW("already started\r\n");
@@ -417,56 +459,66 @@ int pt_camera_frame_codec_bond_start(void)
 		return BK_FAIL;
 	}
 	uint8_t chnl = ISP_MP_CHN_ID;
-	uint32_t width = isp_control->chn[chnl].chn_attr.chnFormat.width;
-	uint32_t height = isp_control->chn[chnl].chn_attr.chnFormat.height;
+	chn = &isp_control->chn[chnl];
+
+	/*
+	 * The in-place blend and the software-flexa encoder both work directly on
+	 * the ISP MP ring, so the channel must be in flexa (line) mode with a
+	 * valid ring. This is exactly the geometry the stock flexa bond uses.
+	 */
+	if (!chn->enable_flexa || chn->buf_cnt < 2 || chn->y_addr == 0 ||
+	    chn->u_addr <= chn->y_addr) {
+		LOGE("ISP MP channel is not in flexa mode, cannot run 3DNR\r\n");
+		return BK_FAIL;
+	}
+
+	uint32_t width = chn->chn_attr.chnFormat.width;
+	uint32_t height = chn->chn_attr.chnFormat.height;
+	uint32_t ring_buf_cnt = chn->buf_cnt;
+	uint32_t ring_y_addr = chn->y_addr;
+
+	/*
+	 * The encoder loops the ring, so input_flexa_cnt must equal the ring
+	 * segment count and input_size must describe the whole NV12 ring; vcenc
+	 * derives its pending line count as input_size / (width * 3 / 2).
+	 */
+	ring_y_size = chn->u_addr - chn->y_addr;
+	input_size = ring_y_size + ring_y_size / 2U;
 
 	s_frame_width = width;
 	s_frame_height = height;
-	s_kick_pending = 0;
-	s_kick_stall = 0;
+	s_3dnr_rd_blocks = 0;
 
 	bk_encoded_data_manager_init();
 
-	/*
-	 * The assembler owns the frame buffers, so start it before the encoder:
-	 * bk_h264_encode_frame_new() wants a valid input buffer up front even
-	 * though every frame re-points it through SET_INPUT_BUF.
-	 */
-	ret = pt_frame_dnr_line_start(isp_control, app_isp_camera_ctlr_handle_get(),
-				      NULL, pt_3dnr_encode_kick, NULL);
+	os_memset(&config, 0, sizeof(config));
+	config.width = width;
+	config.height = height;
+	config.input_format = BK_PIXEL_FORMAT_NV12;
+	config.gop_frame_count = PTZ_FRAME_GOP_FRAME_COUNT;
+	config.input_flexa_cnt = ring_buf_cnt;
+	config.input_buf = ring_y_addr;
+	config.input_size = input_size;
+	config.outbuf_malloc = encoder_buffer_request;
+	config.outbuf_malloc_args = NULL;
+	config.outbuf_complete = pt_3dnr_encoder_buffer_complete;
+	config.outbuf_complete_args = NULL;
+	config.flexa_done = pt_3dnr_flexa_done;
+	config.flexa_done_arg = NULL;
+
+	ret = bk_h264_encode_sw_flexa_new(&s_frame_enc, &config);
 	if (ret != BK_OK) {
-		LOGE("dnr line assembler start failed: %d\r\n", ret);
+		LOGE("sw-flexa encoder new failed: %d\r\n", ret);
 		goto err_mgr;
-	}
-	s_dnr_line_started = 1;
-
-	bk_h264_encode_frame_config_t config = {
-		.width = width,
-		.height = height,
-		.input_format = BK_PIXEL_FORMAT_NV12,
-		.gop_frame_count = PTZ_FRAME_GOP_FRAME_COUNT,
-		.input_flexa_cnt = 0, /* ISP runs in line mode; the encoder sees whole frames */
-		.input_buf = (uint32_t)(uintptr_t)pt_frame_dnr_line_buffer(0), /* re-pointed per frame */
-		.input_size = pt_frame_dnr_line_size(),
-		.outbuf_malloc = encoder_buffer_request,
-		.outbuf_malloc_args = NULL,
-		.outbuf_complete = pt_3dnr_encoder_buffer_complete,
-		.outbuf_complete_args = NULL,
-	};
-
-	ret = bk_h264_encode_frame_new(&s_frame_enc, &config);
-	if (ret != BK_OK) {
-		LOGE("frame encoder new failed: %d\r\n", ret);
-		goto err_assembler;
 	}
 	ret = bk_h264_encode_init(s_frame_enc);
 	if (ret != BK_OK) {
-		LOGE("frame encoder init failed: %d\r\n", ret);
+		LOGE("sw-flexa encoder init failed: %d\r\n", ret);
 		goto err_enc_del;
 	}
 	ret = bk_h264_encode_open(s_frame_enc);
 	if (ret != BK_OK) {
-		LOGE("frame encoder open failed: %d\r\n", ret);
+		LOGE("sw-flexa encoder open failed: %d\r\n", ret);
 		goto err_enc_deinit;
 	}
 
@@ -479,24 +531,36 @@ int pt_camera_frame_codec_bond_start(void)
 	bk_h264_encode_ioctl(s_frame_enc, BK_H264_ENCODE_IOCTL_DEBUG_START, &debug_interval);
 
 	s_frame_enc_ready = 1;
-	pt_frame_dnr_line_encoder_set(s_frame_enc);
+
+	/*
+	 * Start the pipeline last: it arms the line ISRs, and those need a live
+	 * encoder handle to kick and to query the motion statistics.
+	 */
+	ret = pt_frame_dnr_line_start(isp_control, app_isp_camera_ctlr_handle_get(),
+				      &s_3dnr_ops);
+	if (ret != BK_OK) {
+		LOGE("dnr line pipeline start failed: %d\r\n", ret);
+		s_frame_enc_ready = 0;
+		goto err_enc_close;
+	}
+	s_dnr_line_started = 1;
 
 #if CONFIG_VIDEO_OSD
 	/* Same deferred NTP retry as the flexa path. */
 	doorbell_video_osd_start(s_frame_enc);
 #endif
 
-	LOGI("ptz frame codec+bond started %ux%u\r\n", width, height);
+	LOGI("ptz sw-flexa codec+bond started %ux%u ring_seg=%u ring_bytes=%u\r\n",
+	     width, height, ring_buf_cnt, input_size);
 	return BK_OK;
 
+err_enc_close:
+	bk_h264_encode_close(s_frame_enc);
 err_enc_deinit:
 	bk_h264_encode_deinit(s_frame_enc);
 err_enc_del:
 	bk_h264_encode_delete(s_frame_enc);
 	s_frame_enc = NULL;
-err_assembler:
-	pt_frame_dnr_line_stop();
-	s_dnr_line_started = 0;
 err_mgr:
 	bk_encoded_data_manager_deinit(1);
 	return BK_FAIL;
@@ -512,8 +576,8 @@ int pt_camera_frame_codec_bond_stop(void)
 	/* Stop accepting kicks before the encoder (and its semaphores) goes away. */
 	s_frame_enc_ready = 0;
 
-	/* Disarm the ISRs before the encoder goes away: the line ISR dereferences
-	 * the encoder handle for the I-frame guard. */
+	/* Disarm the ISRs and stop the worker before the encoder goes away: the
+	 * line ISR kicks it and the worker may issue an abort against it. */
 	if (s_dnr_line_started) {
 		pt_frame_dnr_line_stop();
 		s_dnr_line_started = 0;

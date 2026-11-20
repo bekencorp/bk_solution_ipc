@@ -13,23 +13,31 @@
 // limitations under the License.
 
 /*
- * Line-interrupt temporal 3DNR frame assembler for pt_camera_frame.
+ * Line-interrupt temporal 3DNR on the ISP MP flexa ring (sw-flexa variant).
  *
- * See the line-interrupt 3DNR 200W 20fps design document. The ISP MP channel runs in flexa
- * (line) mode, so it writes into a small SRAM ring of buf_cnt 16-line segments
- * instead of whole PSRAM frames. Every 16-line interrupt takes the segment that
- * just completed and blends it against the retained history frame:
+ * The ISP MP channel runs in flexa (line) mode and writes into a small ring of
+ * buf_cnt 16-line segments. Every 16-line interrupt blends the segment that
+ * just completed against the retained history frame *in place*:
  *
- *     out = alpha/256 * current + (256 - alpha)/256 * history
+ *     ring = alpha/256 * ring + (256 - alpha)/256 * history
  *
- * History lines are pulled from PSRAM by DMA into an HSRAM staging slot so the
- * MVE kernel never reads PSRAM directly - that read is what made the previous
- * whole-frame implementation miss 20fps. The frame-end interrupt publishes the
- * assembled frame and flips the double buffer.
+ * and publishes it to a software-flexa encoder, which reads the ring directly.
+ * No whole frame is ever assembled in PSRAM: the only PSRAM traffic is the
+ * history plane, read ahead by one channel (RDMA) and written back by another
+ * (WDMA).
+ *
+ *   RDMA: history segment S+1 -> HSRAM slot B (prefetch, overlaps the blend)
+ *   MVE : ring segment S = blend(ring S, slot A)   (in place)
+ *   enc : SET_FLEXA_LINES_READY(S)                 (encoder reads ring)
+ *   WDMA: ring segment S -> history segment S      (write back)
+ *
+ * The two HSRAM slots alternate, and history access is serialised: the prefetch
+ * is waited for before the write-back is issued, so the single history frame is
+ * never read and written at the same time.
  *
  * Deadline: the ring holds buf_cnt segments and the MI restarts at segment 0
  * every frame, so a segment ISR must retire within (buf_cnt - 1) segment
- * periods. At 1920x1080@20fps one segment period is ~470us.
+ * periods. At 1920x1080@25fps one segment period is about 750us.
  */
 
 #include <os/os.h>
@@ -44,6 +52,7 @@
 #include <isp_core.h>
 #include <modules/veri_isp/mpi_isp_ae.h>
 #include <modules/private/veri_isp/mpi_isp.h>
+#include "cache.h"
 #include "pt_dma_copy.h"
 #include "pt_frame_dnr_line.h"
 #include "vsi_awb_sp_stat.h"
@@ -58,29 +67,36 @@
 #define PT_DNR_SEG_LUMA_LINES   16
 #define PT_DNR_SEG_CHROMA_LINES (PT_DNR_SEG_LUMA_LINES / 2)
 
-#define PT_DNR_FRAME_BUF_CNT    2
+#define PT_DNR_SLOT_CNT         2
 #define PT_DNR_WORKER_STACK     3072
 #define PT_DNR_WORKER_POLL_MS   100
+
+/* Frame-end tolerance for lost 16-line interrupts: the ISP reports the frame as
+ * not-ok when its line counter misses total_line, but the pixels are intact and
+ * the tail is covered by the frame-end publish. Only larger gaps are fatal. */
+#define PT_DNR_LINE_SHORT_TOL   2U
 
 #define PT_DNR_BLEND_UNITY      256U
 
 /*
- * Why the frame being assembled was abandoned. Kept apart from the "consumer
- * was still busy" case because the two say completely different things: a busy
- * consumer means the encoder or the network is the bottleneck, while an ISP
- * error means a segment ISR missed the ring wrap deadline.
+ * Near-passthrough weight. The blend asm does `vdup.8 q0, alpha`, which keeps
+ * only the low 8 bits, so alpha=256 would wrap to 0 and output black. 255 is
+ * the strongest usable "ignore history" weight (255/256 of the ring).
  */
+#define PT_DNR_BLEND_ALPHA_PASSTHROUGH 255U
+
+/* Why the frame being processed was abandoned. */
 enum {
 	PT_DNR_DROP_NONE = 0,
 	PT_DNR_DROP_ISP_ERR,
-	PT_DNR_DROP_IFRAME,
+	PT_DNR_DROP_BUSY,
 	PT_DNR_DROP_RANGE,
 };
 
 /* Not exported by any SDK header, same as in the reference project. */
 void arch_interrupt_set_priority(uint32_t int_number, uint32_t int_priority);
 
-/* ISP_MI interrupt priority while the 3DNR assembler runs (smaller is more
+/* ISP_MI interrupt priority while the 3DNR pipeline runs (smaller is more
  * urgent) and the platform default it is restored to on stop. */
 #define PT_DNR_ISP_MI_IRQ_PRIO_BOOST   5
 #define PT_DNR_ISP_MI_IRQ_PRIO_DEFAULT 6
@@ -93,27 +109,40 @@ typedef struct {
 	uint32_t ring_y_addr;
 	uint32_t ring_uv_addr;
 	uint8_t  ring_seg_cnt;
+	uint8_t  blocks_per_frame;
 
-	uint8_t *dma_buffer;
-	uint8_t *dma_buffer_aligned;
-	uint8_t *frame[PT_DNR_FRAME_BUF_CNT];
+	/* HSRAM staging: history of the segment being blended / being prefetched. */
+	uint8_t *slot_buf[PT_DNR_SLOT_CNT];
+	uint8_t *slot[PT_DNR_SLOT_CNT];
+	volatile uint8_t slot_index;
 
-	volatile uint8_t fill_index;
-	volatile uint8_t ready_index;
-	volatile uint8_t consumer_busy;
+	/* Single PSRAM history frame, updated in place segment by segment. */
+	uint8_t *history;
+	/* Set when the ISP dropped a frame: its lines are known-corrupt and were
+	 * blended in place, so the next frame runs near-passthrough to flush the
+	 * polluted reference out of history. */
+	volatile uint8_t hist_flush;
+
+	volatile uint8_t worker_run;
 	volatile uint8_t frame_corrupt;
 	volatile uint8_t corrupt_reason;
-	volatile uint8_t worker_run;
-	volatile uint32_t ready_sequence;
+	volatile uint8_t enc_active;
+	/* Set by the frame-end ISR, consumed by the worker running the abort. */
+	volatile uint8_t pending_abort;
+	/* Set between the frame-end ISR and the next frame's first line: the only
+	 * window where the next encode may be kicked early. */
+	volatile uint8_t frame_closed;
+
 	uint32_t published;
 	uint32_t drop_busy;
 	uint32_t drop_isp_err;
+	uint32_t line_short;
 	uint32_t drop_iframe;
 
 	/*
 	 * want_on is written by the per-frame policy eval on the worker thread;
 	 * blend_on/blend_alpha are latched from it in the frame-end ISR so a frame
-	 * is either fully blended or fully copied through - never half and half.
+	 * is either fully blended or fully passed through - never half and half.
 	 */
 	volatile uint8_t want_on;
 	volatile uint8_t blend_on;
@@ -121,11 +150,10 @@ typedef struct {
 
 	isp_control_t *isp_control;
 	bk_isp_camera_ctlr_handle_t cam_handle;
-	bk_h264_encode_ctlr_handle_t h264;
 	uint8_t channel_acquired;
 
-	pt_frame_dnr_line_ready_cb_t ready_cb;
-	void *user_data;
+	/* Copied by value: the caller's struct usually lives on its stack. */
+	pt_frame_dnr_ops_t ops;
 
 	beken_semaphore_t frame_sem;
 	beken_semaphore_t worker_sem;
@@ -353,14 +381,15 @@ void pt_frame_dnr_stats_get(pt_frame_dnr_stats_t *stats)
 	stats->published = s_dnr_ctx.published;
 	stats->drop_busy = s_dnr_ctx.drop_busy;
 	stats->drop_isp_err = s_dnr_ctx.drop_isp_err;
+	stats->line_short = s_dnr_ctx.line_short;
 	stats->drop_iframe = s_dnr_ctx.drop_iframe;
 }
 
 /*
  * out = rmulh(src, alpha) + rmulh(his, 256 - alpha), saturating, 64 bytes per
  * iteration. alpha is splatted with vdup.8 so it must stay <= 255; 256 would
- * truncate to 0 and blank the frame, which is why the bypass path below copies
- * instead of blending with alpha == 256.
+ * truncate to 0 and blank the frame, which is why the bypass path below skips
+ * the blend instead of using alpha == 256.
  */
 __attribute__((section(".itcm")))
 static void pt_dnr_blend(uint8_t *dst, const uint8_t *src, const uint8_t *his,
@@ -442,34 +471,10 @@ static uint32_t pt_dnr_query_iso(pt_frame_dnr_ctx_t *ctx)
 
 static uint32_t pt_dnr_query_intra_cu8(pt_frame_dnr_ctx_t *ctx)
 {
-	bk_h264_encode_stream_info_t stream_info = {0};
-
-	if (ctx->h264 == NULL) {
+	if (ctx->ops.intra_cu8 == NULL) {
 		return 0;
 	}
-	if (bk_h264_encode_ioctl(ctx->h264, BK_H264_ENCODE_IOCTL_GET_STREAM_INFO,
-				 &stream_info) != AVDK_ERR_OK) {
-		return 0;
-	}
-	return stream_info.intra_cu8_num;
-}
-
-uint32_t vcenc_h264_is_encoding_iframe(void *vcenc_inst);
-avdk_err_t bk_h264_encode_frame_ctlr_handle_to_instance(bk_h264_encode_ctlr_handle_t handle,
-							void **instance);
-
-static uint32_t pt_dnr_is_encoding_iframe(pt_frame_dnr_ctx_t *ctx)
-{
-	void *instance = NULL;
-
-	if (ctx->h264 == NULL) {
-		return 0;
-	}
-	if (bk_h264_encode_frame_ctlr_handle_to_instance(ctx->h264, &instance) != AVDK_ERR_OK ||
-	    instance == NULL) {
-		return 0;
-	}
-	return vcenc_h264_is_encoding_iframe(instance);
+	return ctx->ops.intra_cu8(ctx->ops.user_data);
 }
 
 /*
@@ -561,39 +566,48 @@ static void pt_frame_dnr_line_isr(uint32_t sequence, uint32_t line, uint8_t chnl
 				  uint8_t ok, void *param)
 {
 	pt_frame_dnr_ctx_t *ctx = (pt_frame_dnr_ctx_t *)param;
-
-	(void)sequence;
-
-	if (ctx->frame_corrupt || chnl != ISP_MP_CHN_ID || line == 0) {
-		return;
-	}
-
-	if (!ok) {
-		ctx->corrupt_reason = PT_DNR_DROP_ISP_ERR;
-		ctx->frame_corrupt = 1;
-		return;
-	}
-
 	uint32_t iwidth = ctx->width;
 	uint32_t iheight = ctx->height;
-	uint32_t seg = (line - 1) % ctx->ring_seg_cnt;
-	uint32_t row0 = (line - 1) * PT_DNR_SEG_LUMA_LINES;
+	uint32_t row0, rows, seg;
+	uint32_t next_row0, next_rows;
+	uint32_t alpha;
+	uint8_t *ring_y, *ring_uv;
+	uint8_t *slot_y, *slot_uv;
+	uint8_t *pref_y, *pref_uv;
+	uint32_t slot_idx;
 
-	if (row0 >= iheight) {
-		ctx->corrupt_reason = PT_DNR_DROP_RANGE;
-		ctx->frame_corrupt = 1;
+	if (chnl != ISP_MP_CHN_ID || line == 0) {
 		return;
 	}
 
-	uint32_t rows = iheight - row0;
+	ctx->frame_closed = 0;
+	if (!ok) {
+		return;
+	}
+
+	row0 = (line - 1) * PT_DNR_SEG_LUMA_LINES;
+	if (row0 >= iheight) {
+		if (!ctx->frame_corrupt) {
+			ctx->corrupt_reason = PT_DNR_DROP_RANGE;
+			ctx->frame_corrupt = 1;
+		}
+		return;
+	}
+
+	rows = iheight - row0;
 	if (rows > PT_DNR_SEG_LUMA_LINES) {
 		rows = PT_DNR_SEG_LUMA_LINES;
 	}
+	seg = (line - 1) % ctx->ring_seg_cnt;
 
-	uint8_t *psrc_y = (uint8_t *)(uintptr_t)(ctx->ring_y_addr + seg * iwidth * PT_DNR_SEG_LUMA_LINES);
-	uint8_t *psrc_uv = (uint8_t *)(uintptr_t)(ctx->ring_uv_addr + seg * iwidth * PT_DNR_SEG_CHROMA_LINES);
-	uint8_t *pdst_y = ctx->frame[ctx->fill_index] + row0 * iwidth;
-	uint8_t *pdst_uv = ctx->frame[ctx->fill_index] + (uint32_t)iwidth * iheight + row0 * iwidth / 2;
+	ring_y = (uint8_t *)(uintptr_t)(ctx->ring_y_addr + seg * iwidth * PT_DNR_SEG_LUMA_LINES);
+	ring_uv = (uint8_t *)(uintptr_t)(ctx->ring_uv_addr + seg * iwidth * PT_DNR_SEG_CHROMA_LINES);
+
+	slot_idx = ctx->slot_index;
+	slot_y = ctx->slot[slot_idx];
+	slot_uv = slot_y + iwidth * PT_DNR_SEG_LUMA_LINES;
+	pref_y = ctx->slot[slot_idx ^ 1U];
+	pref_uv = pref_y + iwidth * PT_DNR_SEG_LUMA_LINES;
 
 	/*
 	 * AWB block statistics: reset on the first segment, accumulate on every
@@ -604,59 +618,15 @@ static void pt_frame_dnr_line_isr(uint32_t sequence, uint32_t line, uint8_t chnl
 		if (row0 == 0U) {
 			os_memset(s_awb_sum, 0, sizeof(s_awb_sum));
 		}
-		pt_dnr_awb_stat_accumulate(psrc_y, psrc_uv, iwidth, row0, rows);
+		pt_dnr_awb_stat_accumulate(ring_y, ring_uv, iwidth, row0, rows);
 		if (row0 + PT_DNR_SEG_LUMA_LINES >= iheight && !ctx->frame_corrupt) {
 			pt_dnr_awb_stat_publish();
 		}
 	}
 
-	if (!ctx->blend_on) {
-		/*
-		 * NDR is gated off: copy the segment straight through by DMA. The
-		 * destination is also next frame's history, so the blend can be
-		 * switched back on at any frame boundary without reseeding.
-		 */
-		pt_dma_copy((uint32_t)(uintptr_t)psrc_y, (uint32_t)(uintptr_t)pdst_y,
-			    rows * iwidth, PT_DMA_COPY_CHECK_IDLE);
-		pt_dma_copy((uint32_t)(uintptr_t)psrc_uv, (uint32_t)(uintptr_t)pdst_uv,
-			    rows * iwidth / 2, PT_DMA_COPY_CHECK_IDLE);
-		if (row0 + PT_DNR_SEG_LUMA_LINES >= iheight) {
-			/* Last segment: the frame must be complete before frame end. */
-			pt_dma_copy_wait();
-		}
-		return;
-	}
-
-	/*
-	 * An I-frame encode saturates the bus for long enough that the remaining
-	 * segments of this frame would miss the ring wrap deadline. Abandon the
-	 * frame instead of assembling a torn one.
-	 *
-	 * Only the blend path needs this, which is also the only case the
-	 * reference project has: it blends unconditionally. The bypass above
-	 * moves two thirds of the bus traffic and runs no CPU work, so guarding
-	 * it would cost a frame per GOP for nothing.
-	 *
-	 * Not guarding the blend does not buy the frame back either: measured
-	 * against a 735us segment period, a blend during an I-frame takes about
-	 * 13ms instead of the usual 400us, the frame loses some twenty line
-	 * interrupts and the ISP reports it short anyway. The guard only makes
-	 * the loss deterministic, which is why it is unconditional.
-	 */
-	if (pt_dnr_is_encoding_iframe(ctx)) {
-		ctx->corrupt_reason = PT_DNR_DROP_IFRAME;
-		ctx->frame_corrupt = 1;
-		return;
-	}
-
-	uint8_t *phis_y = ctx->frame[ctx->fill_index ^ 1] + row0 * iwidth;
-	uint8_t *phis_uv = ctx->frame[ctx->fill_index ^ 1] + (uint32_t)iwidth * iheight + row0 * iwidth / 2;
-	uint8_t *slot_y = ctx->dma_buffer_aligned;
-	uint8_t *slot_uv = slot_y + iwidth * PT_DNR_SEG_LUMA_LINES;
-	uint32_t alpha = ctx->blend_alpha;
-
-	uint32_t next_row0 = row0 + PT_DNR_SEG_LUMA_LINES;
-	uint32_t next_rows = 0;
+	/* Prefetch the next history segment into the spare slot. */
+	next_row0 = row0 + PT_DNR_SEG_LUMA_LINES;
+	next_rows = 0;
 	if (next_row0 < iheight) {
 		next_rows = iheight - next_row0;
 		if (next_rows > PT_DNR_SEG_LUMA_LINES) {
@@ -664,98 +634,199 @@ static void pt_frame_dnr_line_isr(uint32_t sequence, uint32_t line, uint8_t chnl
 		}
 	}
 
-	/*
-	 * slot_y already holds this segment's Y history (prefetched by the previous
-	 * segment, or by frame end for segment 0), so start pulling the UV history
-	 * and blend Y while that transfer is in flight.
-	 */
-	pt_dma_copy((uint32_t)(uintptr_t)phis_uv, (uint32_t)(uintptr_t)slot_uv,
-		    rows * iwidth / 2, PT_DMA_COPY_CHECK_IDLE);
+	if (next_rows != 0U) {
+		uint8_t *next_his_y = ctx->history + next_row0 * iwidth;
+		uint8_t *next_his_uv = ctx->history + (uint32_t)iwidth * iheight +
+				       next_row0 * iwidth / 2U;
+		/* Y and UV chained into one linked list: a single kick, the engine
+		 * walks both nodes back to back. */
+		pt_dma_seg_t segs[PT_DMA_COPY_SEG_CNT] = {
+			{ (uint32_t)(uintptr_t)next_his_y, (uint32_t)(uintptr_t)pref_y,
+			  next_rows * iwidth },
+			{ (uint32_t)(uintptr_t)next_his_uv, (uint32_t)(uintptr_t)pref_uv,
+			  next_rows * iwidth / 2U },
+		};
 
-	pt_dnr_blend(pdst_y, psrc_y, slot_y, rows * iwidth, alpha);
-
-	/*
-	 * Refill slot_y for the next segment. CHECK_IDLE makes this kick wait for
-	 * the UV transfer above, which is also what makes the UV blend below safe;
-	 * on the last segment there is no kick, so wait explicitly instead.
-	 */
-	if (next_rows != 0) {
-		pt_dma_copy((uint32_t)(uintptr_t)phis_y + iwidth * PT_DNR_SEG_LUMA_LINES,
-			    (uint32_t)(uintptr_t)slot_y, next_rows * iwidth,
-			    PT_DMA_COPY_CHECK_IDLE);
-	} else {
-		pt_dma_copy_wait();
+		pt_dma_copy_chain(PT_DMA_COPY_RDMA_IDX, segs, PT_DMA_COPY_CHECK_IDLE);
 	}
 
-	pt_dnr_blend(pdst_uv, psrc_uv, slot_uv, rows * iwidth / 2, alpha);
+	alpha = ctx->hist_flush ? PT_DNR_BLEND_ALPHA_PASSTHROUGH : ctx->blend_alpha;
+	if (ctx->blend_on) {
+		pt_dnr_blend(ring_y, ring_y, slot_y, rows * iwidth, alpha);
+	}
+	bk_dcache_clean_for_producer(ring_y, rows * iwidth);
+
+	/*
+	 * Publish the block to the encoder. A consumer that has fallen more than
+	 * ring_seg_cnt blocks behind would read a segment the ISP is about to
+	 * overwrite, so the frame is abandoned instead.
+	 */
+	if (ctx->enc_active) {
+		uint32_t enc_line = (ctx->ops.lines_read != NULL) ?
+				    ctx->ops.lines_read(ctx->ops.user_data) : 0U;
+
+		if (!ctx->frame_corrupt && line <= enc_line + ctx->ring_seg_cnt) {
+			ctx->ops.lines_ready(line, ctx->ops.user_data);
+		} else if (!ctx->frame_corrupt) {
+			ctx->corrupt_reason = PT_DNR_DROP_BUSY;
+			ctx->frame_corrupt = 1;
+		}
+	}
+
+	if (ctx->blend_on) {
+		pt_dnr_blend(ring_uv, ring_uv, slot_uv, rows * iwidth / 2U, alpha);
+	}
+	bk_dcache_clean_for_producer(ring_uv, rows * iwidth / 2U);
+
+	ctx->slot_index = slot_idx ^ 1U;
+
+	/*
+	 * First usable block of a frame: start the encoder and publish this block.
+	 * The atomic claim keeps pt_frame_dnr_line_on_encode_done() from kicking a
+	 * second encode for the same frame.
+	 */
+	if (!ctx->frame_corrupt &&
+	    __atomic_load_n(&ctx->pending_abort, __ATOMIC_ACQUIRE) == 0U &&
+	    __atomic_exchange_n(&ctx->enc_active, 1U, __ATOMIC_ACQ_REL) == 0U) {
+		if (ctx->ops.frame_start(sequence, ctx->ops.user_data) == 0) {
+			ctx->ops.lines_ready(line, ctx->ops.user_data);
+		} else {
+			__atomic_store_n(&ctx->enc_active, 0U, __ATOMIC_RELEASE);
+		}
+	}
+
+	/*
+	 * Serialise history access: the prefetch of the next segment has retired
+	 * before the write-back of this one starts, so the single history frame is
+	 * never read and written at the same time.
+	 */
+	pt_dma_copy_wait(PT_DMA_COPY_RDMA_IDX);
+	pt_dma_copy_wait(PT_DMA_COPY_WDMA_IDX);
+
+	uint8_t *his_y = ctx->history + row0 * iwidth;
+	uint8_t *his_uv = ctx->history + (uint32_t)iwidth * iheight + row0 * iwidth / 2U;
+	pt_dma_seg_t segs[PT_DMA_COPY_SEG_CNT] = {
+		{ (uint32_t)(uintptr_t)ring_y, (uint32_t)(uintptr_t)his_y, rows * iwidth },
+		{ (uint32_t)(uintptr_t)ring_uv, (uint32_t)(uintptr_t)his_uv,
+		  rows * iwidth / 2U },
+	};
+
+	/* Y and UV chained into one linked list: a single kick. */
+	pt_dma_copy_chain(PT_DMA_COPY_WDMA_IDX, segs, PT_DMA_COPY_CHECK_IDLE);
 }
 
 static void pt_frame_dnr_end_isr(uint32_t sequence, uint32_t line, uint8_t chnl,
 				 uint8_t ok, void *param)
 {
 	pt_frame_dnr_ctx_t *ctx = (pt_frame_dnr_ctx_t *)param;
-	uint8_t corrupt = ctx->frame_corrupt;
-	uint8_t reason = ctx->corrupt_reason;
-	uint8_t published = 0;
-
-	(void)line;
+	uint32_t rows0;
+	uint8_t dropped;
 
 	if (chnl != ISP_MP_CHN_ID) {
 		return;
 	}
 
-	ctx->frame_corrupt = 0;
-	ctx->corrupt_reason = PT_DNR_DROP_NONE;
+	if (!ok && !ctx->frame_corrupt) {
+		uint32_t enc_line = (ctx->ops.lines_read != NULL) ?
+				    ctx->ops.lines_read(ctx->ops.user_data) : 0U;
+		uint32_t shortfall = (line < ctx->blocks_per_frame) ?
+				     (ctx->blocks_per_frame - line) : 0U;
 
-	/*
-	 * Incomplete frame, or the consumer still owns the other buffer: keep the
-	 * same fill buffer so the next frame simply overwrites this one. History
-	 * then still points at the last successfully published frame.
-	 */
-	if (!ok || corrupt) {
-		if (reason == PT_DNR_DROP_IFRAME) {
-			ctx->drop_iframe++;
+		/*
+		 * The ISP marks the frame invalid at frame end (isp_core.c:
+		 * ok = !force_drop && line == total_line). With only 1~2 missing
+		 * 16-line interrupts the pixels are still intact, the segment ISRs
+		 * were merely merged or lost, and the frame-end publish covers the
+		 * tail with blocks_per_frame, so the encoder still produces a good
+		 * frame: do not drop it and do not stop the encoder. Only a larger
+		 * shortfall (e.g. a startup truncation) or an ISP forced drop
+		 * (line == total_line) abandons the whole frame.
+		 */
+		if (shortfall != 0U && shortfall <= PT_DNR_LINE_SHORT_TOL &&
+		    ctx->enc_active && (enc_line + ctx->ring_seg_cnt) >= line) {
+			ctx->line_short++;
+			if ((ctx->line_short % 32U) == 1U) {
+				LOGW("frame short %u blk: seq=%u line=%u total=%u enc_line=%u n=%u\r\n",
+				     shortfall, sequence, line, ctx->blocks_per_frame,
+				     enc_line, ctx->line_short);
+			}
+		} else {
+			LOGW("frame not ok: seq=%u line=%u total=%u enc_line=%u\r\n",
+			     sequence, line, ctx->blocks_per_frame, enc_line);
+			ctx->corrupt_reason = PT_DNR_DROP_ISP_ERR;
+			ctx->frame_corrupt = 1;
+		}
+	}
+
+	if (ctx->frame_corrupt) {
+		if (ctx->corrupt_reason == PT_DNR_DROP_BUSY) {
+			ctx->drop_busy++;
 		} else {
 			ctx->drop_isp_err++;
 		}
-	} else if (ctx->consumer_busy) {
+		if (ctx->enc_active) {
+			/* The encoder is mid-frame on corrupt input: let the worker
+			 * stop it and force an IDR rather than publishing garbage. */
+			__atomic_store_n(&ctx->pending_abort, 1U, __ATOMIC_RELEASE);
+		}
+	} else if (!ctx->enc_active) {
 		ctx->drop_busy++;
 	} else {
-		ctx->ready_index = ctx->fill_index;
-		ctx->ready_sequence = sequence;
-		ctx->consumer_busy = 1;
-		ctx->fill_index ^= 1;
+		/* Cover the trailing block shorter than 16 lines. */
+		ctx->ops.lines_ready(ctx->blocks_per_frame, ctx->ops.user_data);
 		ctx->published++;
-		published = 1;
 	}
+
+	/* Whether this frame was really abandoned (as opposed to an ok==0 frame
+	 * whose only defect was a couple of merged 16-line interrupts and that was
+	 * published normally). Only a real drop leaves a polluted reference in
+	 * history, so only a real drop asks the next frame to flush it. */
+	dropped = ctx->frame_corrupt;
+	ctx->frame_corrupt = 0;
+	ctx->corrupt_reason = PT_DNR_DROP_NONE;
+	ctx->enc_active = 0;
+	ctx->frame_closed = 1;
 
 	/* Latch the gate for the frame that starts next, so it stays consistent
 	 * across all of that frame's segments. */
 	ctx->blend_on = ctx->want_on;
 	ctx->blend_alpha = __atomic_load_n(&s_dnr_alpha, __ATOMIC_RELAXED);
 
+	/* The write-back of the last segment must retire before history is read
+	 * again for the next frame. */
+	pt_dma_copy_wait(PT_DMA_COPY_WDMA_IDX);
+	ctx->hist_flush = dropped;
+
 	/*
 	 * Prefetch segment 0 of the history the next frame will blend against.
 	 * Done on the drop path too, otherwise the first segment of the next frame
 	 * would blend against whatever the previous frame left in the slot.
 	 */
-	if (ctx->blend_on) {
-		pt_dma_copy((uint32_t)(uintptr_t)ctx->frame[ctx->fill_index ^ 1],
-			    (uint32_t)(uintptr_t)ctx->dma_buffer_aligned,
-			    PT_DNR_SEG_LUMA_LINES * ctx->width, PT_DMA_COPY_CHECK_IDLE);
+	rows0 = (ctx->height < PT_DNR_SEG_LUMA_LINES) ? ctx->height : PT_DNR_SEG_LUMA_LINES;
+	if (rows0 != 0U) {
+		uint8_t *slot_y = ctx->slot[ctx->slot_index];
+		uint8_t *slot_uv = slot_y + ctx->width * PT_DNR_SEG_LUMA_LINES;
+		/* Y and UV chained into one linked list: a single kick. */
+		pt_dma_seg_t segs[PT_DMA_COPY_SEG_CNT] = {
+			{ (uint32_t)(uintptr_t)ctx->history, (uint32_t)(uintptr_t)slot_y,
+			  rows0 * ctx->width },
+			{ (uint32_t)(uintptr_t)(ctx->history +
+						(uint32_t)ctx->width * ctx->height),
+			  (uint32_t)(uintptr_t)slot_uv, rows0 * ctx->width / 2U },
+		};
+
+		pt_dma_copy_chain(PT_DMA_COPY_RDMA_IDX, segs, PT_DMA_COPY_CHECK_IDLE);
 	}
 
-	if (published) {
-		rtos_set_semaphore(&ctx->frame_sem);
-	}
+	rtos_set_semaphore(&ctx->frame_sem);
 }
 
 /*
- * Per-frame alpha decision, on the assembler worker: the ISO and intra-CU
- * queries are far too heavy for the line ISR. AUTO blends every frame, like
- * the reference project, and the tree owns the strength. Results take effect
- * from the frame after next: the frame-end ISR latches want_on and the alpha
- * so every frame blends at one consistent strength.
+ * Per-frame alpha decision, on the worker: the ISO and intra-CU queries are far
+ * too heavy for the line ISR. AUTO blends every frame and the tree owns the
+ * strength. Results take effect from the frame after next: the frame-end ISR
+ * latches want_on and the alpha so every frame blends at one consistent
+ * strength.
  */
 static void pt_dnr_auto_eval(pt_frame_dnr_ctx_t *ctx)
 {
@@ -817,14 +888,13 @@ static void pt_frame_dnr_worker(beken_thread_arg_t arg)
 			break;
 		}
 
-		pt_dnr_auto_eval(ctx);
-
-		if (ctx->ready_cb != NULL) {
-			ctx->ready_cb(ctx->frame[ctx->ready_index], ctx->frame_size,
-				      ctx->ready_sequence, ctx->user_data);
-		} else {
-			ctx->consumer_busy = 0;
+		if (__atomic_exchange_n(&ctx->pending_abort, 0U, __ATOMIC_ACQ_REL) != 0U) {
+			if (ctx->ops.abort != NULL) {
+				ctx->ops.abort(ctx->ops.user_data);
+			}
 		}
+
+		pt_dnr_auto_eval(ctx);
 	}
 
 	ctx->worker = NULL;
@@ -832,12 +902,38 @@ static void pt_frame_dnr_worker(beken_thread_arg_t arg)
 	rtos_delete_thread(NULL);
 }
 
+void pt_frame_dnr_line_on_encode_done(void)
+{
+	pt_frame_dnr_ctx_t *ctx = &s_dnr_ctx;
+
+	if (!ctx->started || !ctx->frame_closed || ctx->frame_corrupt ||
+	    ctx->ops.frame_start == NULL) {
+		return;
+	}
+	if (__atomic_load_n(&ctx->pending_abort, __ATOMIC_ACQUIRE) != 0U) {
+		return;
+	}
+	if (__atomic_exchange_n(&ctx->enc_active, 1U, __ATOMIC_ACQ_REL) != 0U) {
+		return;
+	}
+
+	if (ctx->ops.frame_start(0, ctx->ops.user_data) != 0) {
+		__atomic_store_n(&ctx->enc_active, 0U, __ATOMIC_RELEASE);
+	}
+}
+
 static void pt_frame_dnr_buffers_free(pt_frame_dnr_ctx_t *ctx)
 {
-	for (uint8_t i = 0; i < PT_DNR_FRAME_BUF_CNT; i++) {
-		if (ctx->frame[i] != NULL) {
-			bk_frame_buffer_free(ctx->frame[i]);
-			ctx->frame[i] = NULL;
+	if (ctx->history != NULL) {
+		bk_frame_buffer_free(ctx->history);
+		ctx->history = NULL;
+	}
+
+	for (uint8_t i = 0; i < PT_DNR_SLOT_CNT; i++) {
+		if (ctx->slot_buf[i] != NULL) {
+			hsram_free(ctx->slot_buf[i]);
+			ctx->slot_buf[i] = NULL;
+			ctx->slot[i] = NULL;
 		}
 	}
 }
@@ -845,21 +941,27 @@ static void pt_frame_dnr_buffers_free(pt_frame_dnr_ctx_t *ctx)
 static bk_err_t pt_frame_dnr_buffers_alloc(pt_frame_dnr_ctx_t *ctx)
 {
 	uint32_t luma_size = (uint32_t)ctx->width * ctx->height;
+	uint32_t slot_size = (uint32_t)ctx->width * PT_DNR_SEG_LUMA_LINES * 3U / 2U + 32U;
 
-	for (uint8_t i = 0; i < PT_DNR_FRAME_BUF_CNT; i++) {
-		ctx->frame[i] = (uint8_t *)bk_frame_buffer_malloc(MEM_SLAB_HEAP_UNCODED,
-								 ctx->frame_size);
-		if (ctx->frame[i] == NULL) {
-			LOGE("alloc frame buffer %u failed, size %u\r\n", i, ctx->frame_size);
+	ctx->history = (uint8_t *)bk_frame_buffer_malloc(MEM_SLAB_HEAP_UNCODED,
+							 ctx->frame_size);
+	if (ctx->history == NULL) {
+		LOGE("alloc history buffer failed, size %u\r\n", ctx->frame_size);
+		return BK_ERR_NO_MEM;
+	}
+
+	/* Neutral black, so the very first blend cannot pick up stale PSRAM. */
+	os_memset(ctx->history, 0x10, luma_size);
+	os_memset(ctx->history + luma_size, 0x80, ctx->frame_size - luma_size);
+
+	for (uint8_t i = 0; i < PT_DNR_SLOT_CNT; i++) {
+		ctx->slot_buf[i] = (uint8_t *)hsram_malloc(slot_size);
+		if (ctx->slot_buf[i] == NULL) {
+			LOGE("alloc dma staging slot %u failed\r\n", i);
 			pt_frame_dnr_buffers_free(ctx);
 			return BK_ERR_NO_MEM;
 		}
-
-		/* Neutral black, so the very first encode cannot pick up stale PSRAM. */
-		os_memset(ctx->frame[i], 0x10, luma_size);
-		os_memset(ctx->frame[i] + luma_size, 0x80, ctx->frame_size - luma_size);
-
-		// (void)bk_frame_buffer_set(ctx->frame[i], BK_FRAME_BUFFER_FLAG_WRITE_THROUGH);
+		ctx->slot[i] = (uint8_t *)(((uint32_t)(uintptr_t)ctx->slot_buf[i] + 31) & ~31U);
 	}
 
 	return BK_OK;
@@ -874,15 +976,15 @@ static avdk_err_t pt_frame_dnr_channel_control(pt_frame_dnr_ctx_t *ctx,
 }
 
 bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
-				 bk_h264_encode_ctlr_handle_t h264,
-				 pt_frame_dnr_line_ready_cb_t cb, void *user_data)
+				 const pt_frame_dnr_ops_t *ops)
 {
 	pt_frame_dnr_ctx_t *ctx = &s_dnr_ctx;
 	isp_control_t *isp_control = (isp_control_t *)isp_handle;
 	isp_channel_config_t *chn;
 	bk_err_t ret;
 
-	if (isp_handle == NULL || camera == NULL || cb == NULL) {
+	if (isp_handle == NULL || camera == NULL || ops == NULL ||
+	    ops->frame_start == NULL || ops->lines_ready == NULL) {
 		return BK_ERR_PARAM;
 	}
 	if (ctx->started) {
@@ -899,16 +1001,16 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 	os_memset(ctx, 0, sizeof(*ctx));
 	ctx->isp_control = isp_control;
 	ctx->cam_handle = (bk_isp_camera_ctlr_handle_t)camera;
-	ctx->h264 = h264;
 	ctx->width = chn->chn_attr.chnFormat.width;
 	ctx->height = chn->chn_attr.chnFormat.height;
 	ctx->frame_size = (uint32_t)ctx->width * ctx->height * 3U / 2U;
 	ctx->ring_y_addr = chn->y_addr;
 	ctx->ring_uv_addr = chn->u_addr;
 	ctx->ring_seg_cnt = chn->buf_cnt;
-	ctx->ready_cb = cb;
-	ctx->user_data = user_data;
-	/* First frame has no usable history yet: copy it through. */
+	ctx->blocks_per_frame = (uint8_t)((ctx->height + PT_DNR_SEG_LUMA_LINES - 1U) /
+					  PT_DNR_SEG_LUMA_LINES);
+	ctx->ops = *ops;
+	/* First frame has no usable history yet: pass it through. */
 	ctx->want_on = 0;
 	ctx->blend_on = 0;
 	ctx->blend_alpha = pt_frame_dnr_alpha_get();
@@ -929,22 +1031,9 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 		goto fail_frame_sem;
 	}
 
-	/*
-	 * One 16-line Y slot plus one 8-line UV slot, staged in HSRAM so the blend
-	 * never reads history straight out of PSRAM. Must exist before the ISRs
-	 * are armed.
-	 */
-	ctx->dma_buffer = (uint8_t *)hsram_malloc((uint32_t)ctx->width * PT_DNR_SEG_LUMA_LINES * 3U / 2U + 32U);
-	if (ctx->dma_buffer == NULL) {
-		LOGE("alloc dma staging buffer failed\r\n");
-		ret = BK_ERR_NO_MEM;
-		goto fail_worker_sem;
-	}
-	ctx->dma_buffer_aligned = (uint8_t *)(((uint32_t)(uintptr_t)ctx->dma_buffer + 31) & ~31U);
-
 	ret = pt_dma_copy_open();
 	if (ret != BK_OK) {
-		goto fail_dma_buffer;
+		goto fail_worker_sem;
 	}
 
 	ctx->worker_run = 1;
@@ -971,10 +1060,10 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 	}
 
 	/*
-	 * The line ISR has to retire within (buf_cnt - 1) segment periods (~940us
-	 * at 1080p20). At the default priority a single long peer ISR can push it
-	 * past that, so raise ISP_MI above the other peripherals. The stop path
-	 * restores the platform default (6) so later stock sessions are unaffected.
+	 * The line ISR has to retire within (buf_cnt - 1) segment periods. At the
+	 * default priority a single long peer ISR can push it past that, so raise
+	 * ISP_MI above the other peripherals. The stop path restores the platform
+	 * default (6) so later stock sessions are unaffected.
 	 */
 	arch_interrupt_set_priority(INT_SRC_ISP_MI, PT_DNR_ISP_MI_IRQ_PRIO_BOOST);
 
@@ -995,12 +1084,14 @@ bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
 	}
 
 	ctx->started = 1;
-	LOGI("assembler started %ux%u frame=%u ring_seg=%u total_seg=%u\r\n",
+	LOGI("pipeline started %ux%u frame=%u ring_seg=%u blocks=%u\r\n",
 	     ctx->width, ctx->height, ctx->frame_size, ctx->ring_seg_cnt,
-	     chn->total_line);
+	     ctx->blocks_per_frame);
 	return BK_OK;
 
 fail_channel:
+	/* Undo the boost applied above; stop() will not run for a failed start. */
+	arch_interrupt_set_priority(INT_SRC_ISP_MI, PT_DNR_ISP_MI_IRQ_PRIO_DEFAULT);
 	if (ctx->channel_acquired) {
 		(void)pt_frame_dnr_channel_control(ctx, BK_CAM_IOCTL_CHANNEL_RELEASE);
 		ctx->channel_acquired = 0;
@@ -1010,10 +1101,6 @@ fail_channel:
 	rtos_get_semaphore(&ctx->worker_sem, BEKEN_WAIT_FOREVER);
 fail_dma_copy:
 	pt_dma_copy_close();
-fail_dma_buffer:
-	hsram_free(ctx->dma_buffer);
-	ctx->dma_buffer = NULL;
-	ctx->dma_buffer_aligned = NULL;
 fail_worker_sem:
 	rtos_deinit_semaphore(&ctx->worker_sem);
 fail_frame_sem:
@@ -1049,8 +1136,8 @@ bk_err_t pt_frame_dnr_line_stop(void)
 	rtos_set_semaphore(&ctx->frame_sem);
 	rtos_get_semaphore(&ctx->worker_sem, BEKEN_WAIT_FOREVER);
 
-	/* A prefetch may still be reading a frame buffer; let it retire before the
-	 * source and destination are handed back to the heaps. */
+	/* A prefetch or write-back may still be in flight; let both retire before
+	 * the source and destination are handed back to the heaps. */
 	pt_dma_copy_close();
 
 	rtos_deinit_semaphore(&ctx->worker_sem);
@@ -1058,40 +1145,15 @@ bk_err_t pt_frame_dnr_line_stop(void)
 
 	pt_frame_dnr_buffers_free(ctx);
 
-	hsram_free(ctx->dma_buffer);
-	ctx->dma_buffer = NULL;
-	ctx->dma_buffer_aligned = NULL;
-
-	LOGI("assembler stopped, published=%u drop busy=%u isp_err=%u iframe=%u\r\n",
-	     ctx->published, ctx->drop_busy, ctx->drop_isp_err, ctx->drop_iframe);
+	LOGI("pipeline stopped, published=%u drop busy=%u isp_err=%u short=%u iframe=%u\r\n",
+        ctx->published, ctx->drop_busy, ctx->drop_isp_err, ctx->line_short, ctx->drop_iframe);
 
 	ctx->started = 0;
-	ctx->ready_cb = NULL;
+	ctx->enc_active = 0;
+	ctx->pending_abort = 0;
+	ctx->frame_closed = 0;
+	os_memset(&ctx->ops, 0, sizeof(ctx->ops));
 	ctx->cam_handle = NULL;
 	ctx->isp_control = NULL;
-	ctx->h264 = NULL;
 	return BK_OK;
-}
-
-void pt_frame_dnr_line_encoder_set(bk_h264_encode_ctlr_handle_t h264)
-{
-	s_dnr_ctx.h264 = h264;
-}
-
-void pt_frame_dnr_line_release(void)
-{
-	s_dnr_ctx.consumer_busy = 0;
-}
-
-uint8_t *pt_frame_dnr_line_buffer(uint8_t index)
-{
-	if (index >= PT_DNR_FRAME_BUF_CNT) {
-		return NULL;
-	}
-	return s_dnr_ctx.frame[index];
-}
-
-uint32_t pt_frame_dnr_line_size(void)
-{
-	return s_dnr_ctx.frame_size;
 }

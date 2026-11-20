@@ -16,7 +16,6 @@
 
 #include <stdint.h>
 #include <common/bk_err.h>
-#include <components/bk_encode/bk_h264_encode_ctlr.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,72 +26,78 @@ extern "C" {
 
 typedef enum {
 	PT_FRAME_DNR_MODE_AUTO = 0,   /**< Blend every frame; alpha from the decision tree. */
-	PT_FRAME_DNR_MODE_MANUAL_OFF, /**< Bypass: segments are copied through unblended. */
+	PT_FRAME_DNR_MODE_MANUAL_OFF, /**< Bypass: the ring is published unblended. */
 	PT_FRAME_DNR_MODE_MANUAL_ON,  /**< Blend every frame with the manual alpha. */
 } pt_frame_dnr_mode_t;
 
 typedef struct {
-	uint32_t published;    /**< Frames handed to the consumer. */
-	uint32_t drop_busy;    /**< Consumer had not returned the previous frame:
-				*   the encoder or the network is the bottleneck. */
-	uint32_t drop_isp_err; /**< ISP reported a bad frame: a segment ISR very
-				*   likely missed the ring wrap deadline. */
-	uint32_t drop_iframe;  /**< Deliberately dropped by the I-frame guard. */
+	uint32_t published;    /**< Frames handed to the encoder. */
+	uint32_t drop_busy;    /**< Encoder fell more than ring_seg_cnt blocks behind. */
+	uint32_t drop_isp_err; /**< ISP reported a bad frame. */
+	uint32_t line_short;   /**< Frames with 1~2 missing 16-line interrupts, still published. */
+	uint32_t drop_iframe;  /**< Reserved, always 0: the I-frame guard is gone. */
 } pt_frame_dnr_stats_t;
 
 /**
- * @brief One complete NV12 frame has been assembled.
+ * @brief Sink for the ring-based 3DNR pipeline.
  *
- * Raised from the assembler worker thread, not from the ISP ISR. The buffer
- * stays owned by the consumer until pt_frame_dnr_line_release() is called, so a
- * consumer that forgets to release stalls the pipeline instead of having a
- * buffer overwritten underneath it.
+ * The module never assembles whole frames: it blends the ISP MP ring in place
+ * and publishes 16-line blocks to a software-flexa encoder. All callbacks may
+ * be invoked from the ISP MI interrupt except @ref abort, which runs on the
+ * worker thread.
  */
-typedef void (*pt_frame_dnr_line_ready_cb_t)(uint8_t *frame, uint32_t length,
-					     uint32_t sequence, void *user_data);
+typedef struct {
+	/**
+	 * @brief One frame is starting; kick it. ISR context, return 0 on success.
+	 *
+	 * Called once per frame at the first usable block, or from
+	 * pt_frame_dnr_line_on_encode_done() in the frame gap.
+	 */
+	int (*frame_start)(uint32_t sequence, void *user_data);
+
+	/** @brief Block @p line (1-based) is coherent in the ring. ISR context. */
+	void (*lines_ready)(uint32_t line, void *user_data);
+
+	/** @brief Blocks the encoder has consumed (0-based); for the lag guard. */
+	uint32_t (*lines_read)(void *user_data);
+
+	/** @brief Intra 8x8 CU count of the last encoded frame; motion proxy. */
+	uint32_t (*intra_cu8)(void *user_data);
+
+	/** @brief The current frame is corrupt: stop and resync. Worker context. */
+	void (*abort)(void *user_data);
+
+	void *user_data;
+} pt_frame_dnr_ops_t;
 
 /**
- * @brief Start assembling full frames out of the ISP MP flexa ring buffer.
+ * @brief Start blending the ISP MP flexa ring in place.
  *
  * The MP channel must already be open in flexa (line) mode. Every 16-line
  * interrupt blends one ring segment against the retained history frame and
- * writes it into the frame being filled; the frame-end interrupt publishes it
- * to the worker thread.
+ * immediately publishes it to the sw-flexa encoder; nothing is assembled into
+ * a whole PSRAM frame.
  *
  * @param isp_handle ISP handle from app_isp_handle_get() (isp_control_t *).
  * @param camera     ISP camera controller handle, used to arm the ISRs and to
  *                   take the MP channel away from the stock camera reader.
- * @param h264       Frame-mode encoder handle; used for the motion (intra CU)
- *                   gate and for the I-frame deadline guard. Normally NULL here
- *                   because the encoder is built on top of this module's
- *                   buffers; attach it afterwards with
- *                   pt_frame_dnr_line_encoder_set().
- * @param cb         Frame-ready notification, may not be NULL.
- * @param user_data  Opaque pointer handed back to cb.
+ * @param ops        Consumer callbacks, copied by value; may not be NULL and
+ *                   frame_start/lines_ready must be set.
  */
 bk_err_t pt_frame_dnr_line_start(void *isp_handle, void *camera,
-				 bk_h264_encode_ctlr_handle_t h264,
-				 pt_frame_dnr_line_ready_cb_t cb, void *user_data);
-
-/**
- * @brief Attach or detach the encoder used by the motion gate and I-frame guard.
- *
- * Separate from _start() because the encoder is created against this module's
- * frame buffers and therefore cannot exist yet at start time.
- */
-void pt_frame_dnr_line_encoder_set(bk_h264_encode_ctlr_handle_t h264);
+				 const pt_frame_dnr_ops_t *ops);
 
 /** @brief Disarm the ISRs, stop the threads and release all buffers. */
 bk_err_t pt_frame_dnr_line_stop(void);
 
-/** @brief Hand the published frame back to the assembler. */
-void pt_frame_dnr_line_release(void);
-
-/** @brief Frame buffer by index, valid while the assembler is started. */
-uint8_t *pt_frame_dnr_line_buffer(uint8_t index);
-
-/** @brief Assembled frame size in bytes (NV12, width * height * 3 / 2). */
-uint32_t pt_frame_dnr_line_size(void);
+/**
+ * @brief Notify that the encoder has finished the current frame.
+ *
+ * Called by the consumer after the output buffer is released. If the ISP is
+ * already between frames, the next encode is kicked immediately instead of
+ * waiting for the next frame's first segment.
+ */
+void pt_frame_dnr_line_on_encode_done(void);
 
 /**
  * @brief Set the temporal blend weight of the current frame, alpha in [1,255].
@@ -144,19 +149,19 @@ void pt_frame_dnr_mode_set(pt_frame_dnr_mode_t mode);
 /** @brief Return the currently selected NDR operation mode. */
 pt_frame_dnr_mode_t pt_frame_dnr_mode_get(void);
 
-/** @brief Whether the blend is currently running (0 = segments are copied through). */
+/** @brief Whether the blend is currently running (0 = the ring is passed through). */
 uint8_t pt_frame_dnr_is_active(void);
 
 /**
  * @brief Gate state the current policy (manual mode or the per-frame AUTO
- *        eval on the assembler worker) is asking for.
+ *        eval on the worker) is asking for.
  *
  * The ISR only latches this at a frame boundary, so right after a mode change
  * this can lead @ref pt_frame_dnr_is_active by up to one frame.
  */
 uint8_t pt_frame_dnr_is_requested(void);
 
-/** @brief Read the cumulative assembler counters. */
+/** @brief Read the cumulative pipeline counters. */
 void pt_frame_dnr_stats_get(pt_frame_dnr_stats_t *stats);
 
 #ifdef __cplusplus
