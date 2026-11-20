@@ -122,6 +122,17 @@ typedef struct {
     ipc_device_ctrl_status_t (*get_alarm_sound)(bool *enabled);
     ipc_device_ctrl_status_t (*set_alarm_sound)(bool enabled,
                                                  bool *final_enabled);
+    ipc_device_ctrl_status_t (*get_siren)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_siren)(bool enabled, bool *final_enabled);
+    ipc_device_ctrl_status_t (*get_speaker_volume)(uint8_t *volume);
+    ipc_device_ctrl_status_t (*set_speaker_volume)(uint8_t volume,
+                                                   uint8_t *final_volume);
+    ipc_device_ctrl_status_t (*get_sound_detection)(bool *enabled);
+    ipc_device_ctrl_status_t (*set_sound_detection)(bool enabled,
+                                                    bool *final_enabled);
+    ipc_device_ctrl_status_t (*get_sound_sensitivity)(uint8_t *level);
+    ipc_device_ctrl_status_t (*set_sound_sensitivity)(uint8_t level,
+                                                      uint8_t *final_level);
     /* Record mode (served by ipc.config.set field record.mode). */
     ipc_device_ctrl_status_t (*get_record_mode)(ipc_record_mode_t *mode);
     ipc_device_ctrl_status_t (*set_record_mode)(ipc_record_mode_t mode,

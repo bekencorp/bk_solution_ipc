@@ -65,6 +65,8 @@ bk_err_t device_cloud_upload_image(const void *image_data,
                                    device_cloud_upload_done_cb_t cb,
                                    void *user_data);
 
+bk_err_t device_cloud_publish_sound_event(bool start);
+
 #ifdef __cplusplus
 }
 #endif

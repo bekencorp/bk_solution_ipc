@@ -28,14 +28,14 @@ extern "C" {
 #define PT_CFG_SLOT_NUM        32
 
 /*
- * Number of allocated slots. Only these 19 bits are set when writing to flash,
- * bits [19, 32) stay 0. When a later firmware assigns a meaning to one of the
+ * Number of allocated slots. Only these 20 bits are set when writing to flash,
+ * bits [20, 32) stay 0. When a later firmware assigns a meaning to one of the
  * free slots, those bits read back as 0 from old data, so the new default is
  * used instead of a value frozen to 0.
  * Adding a field only needs +1 here plus a default in the table; the struct
  * itself does not change.
  */
-#define PT_SLOT_ALLOCATED      19
+#define PT_SLOT_ALLOCATED      20
 
 #define PT_PRESET_NUM          4
 #define PT_CRUISE_WIN_NUM      4
@@ -63,7 +63,8 @@ extern "C" {
 #define PT_SLOT_ALARM_SOUND       16   /* 0/1, default 0 */
 #define PT_SLOT_CRUISE_ENABLE     17   /* 0/1, default 0 */
 #define PT_SLOT_CRUISE_MODE       18   /* 0 panorama / 1 preset, default 0 */
-/* 19..31 free, reserved for future scalars */
+#define PT_SLOT_SIREN_DURATION    19   /* siren length in seconds, 10..240, default 15 */
+/* 20..31 free, reserved for future scalars */
 
 /* Enum values match the app protocol: store the protocol enum, not the physical
  * value (never store 50/60) */

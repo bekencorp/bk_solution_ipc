@@ -24,6 +24,7 @@
 #include "pt_device_control.h"
 #include "pt_command_core.h"
 #include "pt_state_machine.h"
+#include "audio_output.h"
 #include "prompt_tone.h"
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
 #include "pt_3dnr_bringup.h"
@@ -31,6 +32,7 @@
 
 extern int cli_pt_state_init(void);
 extern int cli_pt_isp_luma_init(void);
+extern int cli_pt_siren_init(void);
 
 static void pt_psram_qos_config(void)
 {
@@ -76,6 +78,9 @@ int main(void)
     /* Board config for Multimedia config */
     app_camera_board_config_set(&camera_board);
 
+    if (audio_output_init() != BK_OK) {
+        BK_LOGE(NULL, "audio output init failed\r\n");
+    }
     if (pt_state_machine_init() != BK_OK) {
         BK_LOGE(NULL, "pt state machine init failed\r\n");
     }
@@ -118,6 +123,7 @@ int main(void)
     }
     cli_pt_state_init();
     cli_pt_isp_luma_init();
+    cli_pt_siren_init();
 #if CONFIG_PTZ_CAMERA_3DNR_SUPPORT
     pt_3dnr_cli_init();
 #endif

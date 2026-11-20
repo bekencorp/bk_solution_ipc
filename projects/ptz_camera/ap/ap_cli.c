@@ -6,6 +6,7 @@
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
 #include "pt_qr_provision_service.h"
+#include "pt_siren.h"
 #include "pt_state_machine.h"
 #include <components/system.h>
 #include <os/os.h>
@@ -298,14 +299,88 @@ out:
     }
 }
 
+static void pt_siren_cli_print(void)
+{
+    bool on = false;
+    uint16_t sec = 0u;
+
+    (void)pt_siren_get(&on);
+    (void)pt_siren_get_duration(&sec);
+    bk_printf("[pt_siren] state=%s duration=%us range=[%u,%u]\r\n",
+              on ? "on" : "off", (unsigned int)sec,
+              (unsigned int)PT_SIREN_MIN_SEC, (unsigned int)PT_SIREN_MAX_SEC);
+}
+
+static void pt_siren_cli_usage(void)
+{
+    bk_printf("usage:\r\n");
+    bk_printf("  pt_siren state\r\n");
+    bk_printf("  pt_siren on | off\r\n");
+    bk_printf("  pt_siren motion\r\n");
+    bk_printf("  pt_siren dur [sec]\r\n");
+    bk_printf("example:\r\n");
+    bk_printf("  pt_siren dur 60\r\n");
+    bk_printf("  pt_siren on\r\n");
+}
+
+static void pt_siren_cli_cmd(char *pcWriteBuffer, int xWriteBufferLen, int argc, char **argv)
+{
+    bk_err_t ret = BK_FAIL;
+    uint32_t value = 0u;
+
+    if (argc < 2) {
+        pt_siren_cli_usage();
+        goto out;
+    }
+
+    if (os_strcmp(argv[1], "state") == 0) {
+        pt_siren_cli_print();
+        ret = BK_OK;
+    } else if (os_strcmp(argv[1], "on") == 0) {
+        ret = pt_siren_set(true);
+        bk_printf("[pt_siren] manual on ret=%d\r\n", ret);
+    } else if (os_strcmp(argv[1], "off") == 0) {
+        ret = pt_siren_set(false);
+        bk_printf("[pt_siren] off ret=%d\r\n", ret);
+    } else if (os_strcmp(argv[1], "motion") == 0) {
+        pt_siren_on_motion();
+        ret = BK_OK;
+    } else if (os_strcmp(argv[1], "dur") == 0) {
+        if (argc < 3) {
+            pt_siren_cli_print();
+            ret = BK_OK;
+            goto out;
+        }
+        if (!pt_state_cli_parse_u32(argv[2], &value) || value > 0xFFFFu) {
+            pt_siren_cli_usage();
+            goto out;
+        }
+        ret = pt_siren_set_duration((uint16_t)value);
+        bk_printf("[pt_siren] set duration=%u ret=%d\r\n",
+                  (unsigned int)value, ret);
+    } else {
+        pt_siren_cli_usage();
+    }
+
+out:
+    if (pcWriteBuffer) {
+        os_snprintf(pcWriteBuffer, xWriteBufferLen, "%s",
+                    ret == BK_OK ? CLI_CMD_RSP_SUCCEED : CLI_CMD_RSP_ERROR);
+    }
+}
+
 static const struct cli_command s_pt_state_commands[] =
 {
     {"pt_state", "pt_state status | list | set <state> | post <event> [result] [value]", pt_state_cli_cmd},
 };
-
 static const struct cli_command s_pt_isp_luma_commands[] =
 {
     {"pt_isp_luma", "query current ISP exposure luminance", pt_isp_luma_cli_cmd},
+};
+
+static const struct cli_command s_pt_siren_commands[] =
+{
+    {"pt_siren", "pt_siren state | on | off | motion | dur [sec]", pt_siren_cli_cmd},
 };
 
 int cli_pt_state_init(void)
@@ -319,4 +394,11 @@ int cli_pt_isp_luma_init(void)
     return cli_register_commands(
         s_pt_isp_luma_commands,
         sizeof(s_pt_isp_luma_commands) / sizeof(s_pt_isp_luma_commands[0]));
+}
+
+int cli_pt_siren_init(void)
+{
+    return cli_register_commands(
+        s_pt_siren_commands,
+        sizeof(s_pt_siren_commands) / sizeof(s_pt_siren_commands[0]));
 }

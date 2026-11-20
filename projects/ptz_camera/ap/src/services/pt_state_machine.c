@@ -12,6 +12,7 @@
 #include <os/str.h>
 
 #include "prompt_tone.h"
+#include "audio_output.h"
 #include "doorbell_audio_device.h"
 #include "pt_hardware_service.h"
 #include "pt_light_service.h"
@@ -23,6 +24,7 @@
 #include "pt_qr_provision_service.h"
 #include "pt_record_service.h"
 #include "pt_settings.h"
+#include "pt_sound_service.h"
 #include "pt_state_store.h"
 #include "pt_state_types.h"
 #include "doorbell_devices.h"
@@ -421,7 +423,7 @@ static void pt_state_machine_enter_privacy(void)
     }
 
     /* The siren is independent of the capture pipeline but must stop too. */
-    (void)prompt_tone_stop();
+    (void)audio_output_stop_all(3000U);
 
     /* Privacy owns the media resources: stop playback and talkback, and make
      * any in-flight PTZ operation unwind before the pipeline goes away. */
@@ -911,6 +913,7 @@ bk_err_t pt_state_machine_init(void)
     /* Load the config before cloud and hardware init, so both can already read
      * the user settings when they start up */
     (void)pt_settings_init();
+    (void)audio_output_set_volume(pt_settings_get_u8(PT_SLOT_SPEAKER_VOLUME));
     pt_state_store_init();
 
     ret = pt_privacy_service_init();
@@ -939,10 +942,16 @@ bk_err_t pt_state_machine_init(void)
         goto fail_hardware;
     }
 
+    ret = pt_sound_service_init();
+    if (ret != BK_OK) {
+        LOGE("sound service init failed: %d\r\n", ret);
+        goto fail_monitor;
+    }
+
     ret = pt_qr_provision_service_init();
     if (ret != BK_OK) {
         LOGE("qr provision init failed: %d\r\n", ret);
-        goto fail_monitor;
+        goto fail_sound;
     }
 
     ret = pt_record_service_init();
@@ -956,6 +965,8 @@ bk_err_t pt_state_machine_init(void)
 
 fail_qr:
     (void)pt_qr_provision_service_deinit();
+fail_sound:
+    pt_sound_service_deinit();
 fail_monitor:
     (void)pt_monitor_service_deinit();
 fail_hardware:
@@ -1019,6 +1030,7 @@ bk_err_t pt_state_machine_deinit(void)
     (void)pt_record_service_deinit();
     (void)pt_monitor_service_deinit();
     (void)pt_qr_provision_service_deinit();
+    pt_sound_service_deinit();
     pt_light_service_set_transition_callback(NULL, NULL);
     (void)pt_light_service_deinit();
     (void)pt_hardware_service_deinit();

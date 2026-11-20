@@ -11,6 +11,7 @@ endif()
 set(reqs
     avdk_driver
     bk_peripheral
+    audio_output
 )
 
 armino_component_register(

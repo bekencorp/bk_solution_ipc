@@ -7,6 +7,7 @@
 #include <os/os.h>
 
 #include "components/log.h"
+#include "audio_output.h"
 #include "ipc_device_control.h"
 #include "pt_motor.h"
 #include "pt_privacy_service.h"
@@ -14,6 +15,7 @@
 #include "pt_record_service.h"
 #include "pt_sd_storage_service.h"
 #include "pt_settings.h"
+#include "pt_siren.h"
 
 #define TAG "pt_state"
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
@@ -42,6 +44,9 @@ static const char *const s_all_fields[] = {
     "image.antiFlicker", "image.privacy",  "image.privacyState",
     "motion.enable",  "motion.sensitivity",
     "alarm.sound",    "ptz.follow",
+    "sound.detection", "sound.sensitivity", "speaker.volume",
+    "siren.state",
+    "siren.duration",
     "ptz.cruise.mode", "ptz.cruise.windows", "ptz.cruise.enabled",
     "ptz.presets",    "ptz.state", "ptz.position", "ptz.lastError",
     "storage.status", "storage.totalKB", "storage.usedKB",
@@ -223,6 +228,28 @@ cJSON *pt_state_store_field_json(const char *name)
     }
     if (!strcmp(name, "ptz.follow")) {
         return cJSON_CreateBool(pt_settings_get_u8(PT_SLOT_FOLLOW_ENABLE) != 0u);
+    }
+    if (!strcmp(name, "sound.detection")) {
+        return cJSON_CreateBool(pt_settings_get_u8(PT_SLOT_SOUND_ENABLE) != 0u);
+    }
+    if (!strcmp(name, "sound.sensitivity")) {
+        return cJSON_CreateNumber(
+            pt_settings_get_u8(PT_SLOT_SOUND_SENS));
+    }
+    if (!strcmp(name, "speaker.volume")) {
+        return cJSON_CreateNumber(audio_output_get_volume());
+    }
+    if (!strcmp(name, "siren.state")) {
+        bool on = false;
+
+        (void)pt_siren_get(&on);
+        return cJSON_CreateBool(on);
+    }
+    if (!strcmp(name, "siren.duration")) {
+        uint16_t sec = 0u;
+
+        (void)pt_siren_get_duration(&sec);
+        return cJSON_CreateNumber(sec);
     }
     if (!strcmp(name, "ptz.cruise.mode")) {
         return cJSON_CreateString(
@@ -407,6 +434,8 @@ bool pt_state_store_is_config(const char *name)
         "image.privacy",
         "motion.enable", "motion.sensitivity",
         "alarm.sound", "ptz.follow",
+        "sound.detection", "sound.sensitivity", "speaker.volume",
+        "siren.duration",
         "ptz.cruise.mode", "ptz.cruise.windows",
     };
     uint8_t i;
@@ -478,6 +507,9 @@ static bk_err_t pt_state_apply_bool(const char *name, const cJSON *value,
     if (!strcmp(name, "alarm.sound")) {
         return pt_state_status_err(ops->set_alarm_sound(enabled, &final));
     }
+    if (!strcmp(name, "sound.detection")) {
+        return pt_state_status_err(ops->set_sound_detection(enabled, &final));
+    }
     if (!strcmp(name, "ptz.follow")) {
         return pt_state_status_err(ops->set_follow(enabled, &final));
     }
@@ -535,6 +567,44 @@ static bk_err_t pt_state_apply_enum(const char *name, const cJSON *value,
         v = pt_state_enum_from_string(value->valuestring, cruise_modes, 2u);
         return v < 0 ? BK_ERR_PARAM :
             pt_settings_set_u8(PT_SLOT_CRUISE_MODE, (uint8_t)v);
+    }
+    return BK_ERR_NOT_SUPPORT;
+}
+
+static bk_err_t pt_state_apply_number(const char *name, const cJSON *value,
+                                      const ipc_device_control_ops_t *ops)
+{
+    double number;
+
+    if (!cJSON_IsNumber(value)) {
+        return BK_ERR_PARAM;
+    }
+    number = value->valuedouble;
+    if (!strcmp(name, "speaker.volume")) {
+        uint8_t final = 0u;
+
+        if (number < 0.0 || number > 100.0 || number != (double)(int)number) {
+            return BK_ERR_PARAM;
+        }
+        return pt_state_status_err(
+            ops->set_speaker_volume((uint8_t)number, &final));
+    }
+    if (!strcmp(name, "sound.sensitivity")) {
+        uint8_t final = 0u;
+
+        if (number < 0.0 || number > 1.0 || number != (double)(int)number) {
+            return BK_ERR_PARAM;
+        }
+        return pt_state_status_err(
+            ops->set_sound_sensitivity((uint8_t)number, &final));
+    }
+    if (!strcmp(name, "siren.duration")) {
+        if (number < (double)PT_SIREN_MIN_SEC ||
+            number > (double)PT_SIREN_MAX_SEC ||
+            number != (double)(int)number) {
+            return BK_ERR_PARAM;
+        }
+        return pt_siren_set_duration((uint16_t)number);
     }
     return BK_ERR_NOT_SUPPORT;
 }
@@ -611,6 +681,8 @@ bk_err_t pt_state_store_apply_config(const char *name, const cJSON *value)
         ret = pt_state_apply_bool(name, value, ops);
     } else if (cJSON_IsString(value)) {
         ret = pt_state_apply_enum(name, value, ops);
+    } else if (cJSON_IsNumber(value)) {
+        ret = pt_state_apply_number(name, value, ops);
     } else {
         return BK_ERR_PARAM;
     }

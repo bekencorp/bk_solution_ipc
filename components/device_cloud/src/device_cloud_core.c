@@ -1056,6 +1056,56 @@ static bk_err_t device_cloud_publish_motion_event(const char *object_key)
     return BK_OK;
 }
 
+bk_err_t device_cloud_publish_sound_event(bool start)
+{
+    char topic[DEVICE_CLOUD_MQTT_TOPIC_SIZE];
+    char payload[DEVICE_CLOUD_MQTT_PAYLOAD_SIZE];
+    char msg_id[DEVICE_CLOUD_DEVICE_UID_SIZE + 18];
+    char timestamp[15];
+    uint64_t random_value;
+    int len;
+    int ret;
+
+    if (!g_cloud_mqtt.mqtt_connected) {
+        return BK_ERR_STATE;
+    }
+    if (device_cloud_build_topic(topic, sizeof(topic), "event") != BK_OK) {
+        return BK_ERR_PARAM;
+    }
+    if (app_time_timestr_get(timestamp, sizeof(timestamp)) != 0) {
+        return BK_FAIL;
+    }
+    if (bk_fill_rand(&random_value, sizeof(random_value)) != 0) {
+        return BK_FAIL;
+    }
+
+    len = os_snprintf(msg_id, sizeof(msg_id), "%s-%016llx",
+                      g_cloud_identity->device_uid,
+                      (unsigned long long)random_value);
+    if (len < 0 || (size_t)len >= sizeof(msg_id)) {
+        return BK_ERR_PARAM;
+    }
+
+    len = os_snprintf(payload, sizeof(payload),
+                      "{\"method\":\"%s\",\"params\":{\"msgId\":\"%s\",\"timestamp\":%s,\"state\":\"%s\"}}",
+                      DEVICE_CLOUD_SOUND_METHOD,
+                      msg_id,
+                      timestamp,
+                      start ? "start" : "stop");
+    if (len < 0 || (size_t)len >= sizeof(payload)) {
+        return BK_ERR_PARAM;
+    }
+
+    ret = core_mqtt_client_publish(topic, payload, (size_t)len);
+    if (ret != 0) {
+        LOGE("publish sound event failed: %d\r\n", ret);
+        return BK_FAIL;
+    }
+
+    LOGI("publish sound event payload=%s\r\n", payload);
+    return BK_OK;
+}
+
 static void device_cloud_mqtt_message_cb(const char *topic, size_t topic_len, const void *payload, size_t payload_len, void *user_data)
 {
     char expected_topic[DEVICE_CLOUD_MQTT_TOPIC_SIZE];

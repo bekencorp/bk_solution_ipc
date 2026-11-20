@@ -24,6 +24,11 @@ bk_err_t prompt_tone_wait_idle(uint32_t timeout_ms);
 bool prompt_tone_is_busy(void);
 const char *prompt_tone_name(prompt_tone_id_t tone);
 
+bk_err_t prompt_tone_loop_start(prompt_tone_id_t tone, uint32_t max_ms);
+
+bk_err_t prompt_tone_loop_stop(void);
+bool prompt_tone_loop_is_active(void);
+
 #ifdef __cplusplus
 }
 #endif

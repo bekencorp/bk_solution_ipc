@@ -13,6 +13,7 @@
 #include "ipc_device_control.h"
 #include "network_transfer.h"
 #include "prompt_tone.h"
+#include "audio_output.h"
 #include "pt_hardware_service.h"
 #include "pt_light_service.h"
 #include "pt_monitor_service.h"
@@ -24,6 +25,8 @@
 #include "pt_record_service.h"
 #include "pt_sd_storage_service.h"
 #include "pt_settings.h"
+#include "pt_siren.h"
+#include "pt_sound_service.h"
 #include "pt_state_store.h"
 #if CONFIG_VIDEO_OSD
 #include "video_osd.h"
@@ -491,6 +494,131 @@ static ipc_device_ctrl_status_t pt_device_control_set_alarm_sound(
     LOGI("APP set alarm sound: request=%u ret=%d final=%u\r\n",
          (unsigned int)enabled, ret,
          final_enabled != NULL ? (unsigned int)*final_enabled : 0);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_get_siren(bool *enabled)
+{
+    bool on = false;
+    bk_err_t ret = pt_siren_get(&on);
+
+    if (ret == BK_OK && enabled != NULL) {
+        *enabled = on;
+    }
+    LOGI("APP get siren: ret=%d on=%u\r\n", ret, on ? 1u : 0u);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_siren(
+    bool enabled, bool *final_enabled)
+{
+    bk_err_t ret = pt_siren_set(enabled);
+
+    if (ret == BK_OK) {
+        (void)pt_siren_get(final_enabled);
+    }
+    LOGI("APP set siren: request=%u ret=%d final=%u\r\n",
+         (unsigned int)enabled, ret,
+         (final_enabled != NULL && *final_enabled) ? 1u : 0u);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_get_speaker_volume(
+    uint8_t *volume)
+{
+    if (volume == NULL) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    *volume = audio_output_get_volume();
+    LOGI("APP get speaker volume: %u\r\n", (unsigned int)*volume);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_speaker_volume(
+    uint8_t volume, uint8_t *final_volume)
+{
+    bk_err_t ret;
+
+    if (volume > 100U) {
+        return IPC_DEVICE_CTRL_INVALID_PARAM;
+    }
+    ret = audio_output_set_volume(volume);
+    if (ret == BK_OK) {
+        (void)pt_settings_set_u8(PT_SLOT_SPEAKER_VOLUME, volume);
+    }
+    if (final_volume != NULL) {
+        *final_volume = audio_output_get_volume();
+    }
+    LOGI("APP set speaker volume: request=%u ret=%d final=%u\r\n",
+         (unsigned int)volume, ret,
+         final_volume != NULL ? (unsigned int)*final_volume : 0);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_get_sound_detection(
+    bool *enabled)
+{
+    bk_err_t ret = pt_sound_service_get_enabled(enabled);
+
+    if (ret != BK_OK) {
+        return pt_device_control_status(ret);
+    }
+    LOGI("APP get sound detection: %u\r\n", enabled != NULL && *enabled ? 1U : 0U);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_sound_detection(
+    bool enabled, bool *final_enabled)
+{
+    bool current = false;
+    bk_err_t ret;
+
+    if (pt_sound_service_get_enabled(&current) == BK_OK && current == enabled) {
+        if (final_enabled != NULL) {
+            *final_enabled = current;
+        }
+        LOGI("APP set sound detection: already %u\r\n",
+             current ? 1U : 0U);
+        return IPC_DEVICE_CTRL_ALREADY;
+    }
+
+    ret = pt_sound_service_set_enabled(enabled, final_enabled);
+    LOGI("APP set sound detection: request=%u ret=%d\r\n",
+         enabled ? 1U : 0U, ret);
+    return pt_device_control_status(ret);
+}
+
+static ipc_device_ctrl_status_t pt_device_control_get_sound_sensitivity(
+    uint8_t *level)
+{
+    bk_err_t ret = pt_sound_service_get_sensitivity(level);
+
+    if (ret != BK_OK) {
+        return pt_device_control_status(ret);
+    }
+    LOGI("APP get sound sensitivity: %u\r\n", (unsigned int)*level);
+    return IPC_DEVICE_CTRL_OK;
+}
+
+static ipc_device_ctrl_status_t pt_device_control_set_sound_sensitivity(
+    uint8_t level, uint8_t *final_level)
+{
+    uint8_t current = 0;
+    bk_err_t ret;
+
+    if (pt_sound_service_get_sensitivity(&current) == BK_OK &&
+        current == level) {
+        if (final_level != NULL) {
+            *final_level = current;
+        }
+        LOGI("APP set sound sensitivity: already %u\r\n",
+             (unsigned int)current);
+        return IPC_DEVICE_CTRL_ALREADY;
+    }
+
+    ret = pt_sound_service_set_sensitivity(level, final_level);
+    LOGI("APP set sound sensitivity: request=%u ret=%d\r\n",
+         (unsigned int)level, ret);
     return pt_device_control_status(ret);
 }
 
@@ -1338,6 +1466,14 @@ static const ipc_device_control_ops_t s_ipc_control_ops = {
     .set_follow = pt_device_control_set_follow,
     .get_alarm_sound = pt_device_control_get_alarm_sound,
     .set_alarm_sound = pt_device_control_set_alarm_sound,
+    .get_siren = pt_device_control_get_siren,
+    .set_siren = pt_device_control_set_siren,
+    .get_speaker_volume = pt_device_control_get_speaker_volume,
+    .set_speaker_volume = pt_device_control_set_speaker_volume,
+    .get_sound_detection = pt_device_control_get_sound_detection,
+    .set_sound_detection = pt_device_control_set_sound_detection,
+    .get_sound_sensitivity = pt_device_control_get_sound_sensitivity,
+    .set_sound_sensitivity = pt_device_control_set_sound_sensitivity,
     .get_motion_detection = pt_device_control_get_motion,
     .set_motion_detection = pt_device_control_set_motion,
     .get_record_mode = pt_record_service_get_mode,

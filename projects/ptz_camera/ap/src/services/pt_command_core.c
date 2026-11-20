@@ -16,6 +16,7 @@
 #include "pt_ptz_session.h"
 #include "pt_sd_storage_service.h"
 #include "pt_settings.h"
+#include "pt_siren.h"
 #include "pt_state_store.h"
 
 #define TAG "pt_cmd"
@@ -92,11 +93,11 @@ static const pt_cmd_capability_t s_capabilities[] = {
     { "image.privacy", true, NULL },
     { "motion.detection", true, NULL },
     { "motion.area", false, NULL },
-    { "sound.detection", false, NULL },
-    { "siren", false, NULL },
+    { "sound.detection", true, "{\"sensitivityValues\":[0,1]}" },
+    { "siren", true, "{\"durationMin\":10,\"durationMax\":240}" },
     { "alarm.sound", true, NULL },
     { "light.control", false, NULL },
-    { "speaker.volume", false, NULL },
+    { "speaker.volume", true, "{\"min\":0,\"max\":100,\"step\":10}" },
     { "device.reboot", true, NULL },
     { "device.networkInfo", true, NULL },
     { "storage.download", false, NULL },
@@ -386,6 +387,59 @@ static void pt_cmd_handle_capability(const char *id, const char *method)
     cJSON_AddBoolToObject(root, "retryable", false);
     cJSON_AddNumberToObject(root, "revision", pt_state_store_revision());
     pt_cmd_publish("result", root);
+}
+
+static void pt_cmd_handle_siren_get(const char *id, const char *method)
+{
+    bool on = false;
+    cJSON *result;
+
+    (void)pt_siren_get(&on);
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        pt_cmd_send_error(id, method, "INTERNAL", false);
+        return;
+    }
+    cJSON_AddBoolToObject(result, "enabled", on);
+    pt_cmd_send_ok(id, method, result);
+}
+
+static void pt_cmd_handle_siren_set(const char *id, const char *method,
+                                    const cJSON *params)
+{
+    const cJSON *enabled_item;
+    bool enabled;
+    bool final = false;
+    bk_err_t ret;
+    cJSON *result;
+
+    if (pt_cmd_privacy_blocked(id, method)) {
+        return;
+    }
+    if (!pt_cmd_params_only(params, "enabled", NULL, NULL)) {
+        pt_cmd_send_error(id, method, "INVALID_PARAM", false);
+        return;
+    }
+    enabled_item = params != NULL ? cJSON_GetObjectItem(params, "enabled") : NULL;
+    if (!cJSON_IsBool(enabled_item)) {
+        pt_cmd_send_error(id, method, "INVALID_PARAM", false);
+        return;
+    }
+    enabled = cJSON_IsTrue(enabled_item);
+    ret = pt_siren_set(enabled);
+    if (ret != BK_OK) {
+        pt_cmd_send_err(id, method, ret);
+        return;
+    }
+
+    (void)pt_siren_get(&final);
+    result = cJSON_CreateObject();
+    if (result == NULL) {
+        pt_cmd_send_error(id, method, "INTERNAL", false);
+        return;
+    }
+    cJSON_AddBoolToObject(result, "enabled", final);
+    pt_cmd_send_ok(id, method, result);
 }
 
 static void pt_cmd_handle_state_get(const char *id, const char *method,
@@ -1009,6 +1063,12 @@ static void pt_cmd_dispatch(const char *json, size_t len)
     } else if (!strcmp(method, "ipc.ptz.cruise.stop")) {
         if (pt_cmd_params_empty(params, id, method)) {
             pt_cmd_handle_cruise_stop(id, method);
+        }
+    } else if (!strcmp(method, "ipc.siren.setState")) {
+        pt_cmd_handle_siren_set(id, method, params);
+    } else if (!strcmp(method, "ipc.siren.getState")) {
+        if (pt_cmd_params_empty(params, id, method)) {
+            pt_cmd_handle_siren_get(id, method);
         }
     } else if (!strcmp(method, "ipc.storage.format")) {
         if (pt_cmd_params_empty(params, id, method)) {

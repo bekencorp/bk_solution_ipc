@@ -24,6 +24,7 @@ extern "C" {
 #define DEVICE_CLOUD_PROVISION_PAYLOAD_SIZE   512
 #define DEVICE_CLOUD_PRODUCT_ID               "ipc"
 #define DEVICE_CLOUD_MOTION_METHOD            "ipc.alarm.motionDetected"
+#define DEVICE_CLOUD_SOUND_METHOD             "ipc.alarm.soundDetected"
 #define DEVICE_CLOUD_PROVISION_READY_METHOD   "ipc.provision.readyToBind"
 #define DEVICE_CLOUD_PROVISION_BOUND_METHOD   "ipc.provision.bound"
 #define DEVICE_CLOUD_MEDIA_PREPARE_PREVIEW_METHOD "ipc.media.prepareLanPreview"

@@ -9,6 +9,7 @@
 
 #include "doorbell_cmd.h"
 #include "doorbell_audio_device.h"
+#include "audio_output.h"
 #include "audio_param_hooks.h"
 
 
@@ -31,15 +32,6 @@
 #include <components/bk_audio/audio_streams/onboard_speaker_stream_v2.h>
 #include <components/bk_audio/audio_streams/raw_stream.h>
 #include <modules/aec_v3_1.h>
-
-/*
- * Implemented by the prompt_tone component when it is part of the image.
- * Declared locally to keep doorbell_common free of a hard component dependency.
- */
-#if CONFIG_PROMPT_TONE
-bk_err_t prompt_tone_stop(void);
-bk_err_t prompt_tone_wait_idle(uint32_t timeout_ms);
-#endif
 #endif
 
 #define TAG "db-aud-dev"
@@ -489,10 +481,8 @@ bk_err_t doorbell_audio_event_handle(voice_evt_t event, void *param, void *args)
 #define DB_AUDIO_TALK_CHANNELS        1
 #define DB_AUDIO_TALK_FRAME_BYTES     (DB_AUDIO_TALK_RATE * (DB_AUDIO_TALK_BITS / 8) * 20 / 1000)
 #define DB_AUDIO_TALK_FRAME_SAMPLES   (DB_AUDIO_TALK_FRAME_BYTES / 2)
-#define DB_AUDIO_TALK_DIG_GAIN_DB     (-16.0f)
-#define DB_AUDIO_TALK_ANA_GAIN_DB     4
 #define DB_AUDIO_TALK_PA_ON_DELAY_MS  2
-#define DB_AUDIO_TALK_TONE_STOP_MS    3000
+#define DB_AUDIO_TALK_ACQUIRE_MS      3000
 
 /* AEC reference delay window and local ring (100 ms of 16 kHz mono). */
 #define DB_AUDIO_AEC_MAX_DELAY        1000
@@ -531,6 +521,41 @@ bool doorbell_audio_is_talking(void)
 {
     return s_talk_active;
 }
+
+static void db_talk_apply_gain(void *arg, float gain_db)
+{
+    (void)arg;
+
+    if (s_talk_lock == NULL || rtos_lock_mutex(&s_talk_lock) != BK_OK)
+    {
+        return;
+    }
+    /* Hold the lock so that db_talk_speaker_close() cannot release the element
+     * while the gain is being written. */
+    if (s_talk_speaker.speaker != NULL)
+    {
+        (void)onboard_speaker_stream_set_digital_gain(s_talk_speaker.speaker,
+                                                      gain_db);
+    }
+    (void)rtos_unlock_mutex(&s_talk_lock);
+}
+
+static void db_talk_request_stop(void *arg)
+{
+    (void)arg;
+
+    /* Only used by audio_output_stop_all(): tear the talk session down
+     * synchronously.  TALK is never preempted by another speaker user. */
+    (void)doorbell_audio_turn_off();
+    /* Idempotent: also covers the already-closed early return above. */
+    (void)audio_output_release(AUDIO_OUTPUT_USER_TALK);
+}
+
+static const audio_output_client_t s_talk_client = {
+    .request_stop = db_talk_request_stop,
+    .apply_gain = db_talk_apply_gain,
+    .arg = NULL,
+};
 
 static void db_talk_ref_reset(void)
 {
@@ -740,8 +765,8 @@ static bk_err_t db_talk_speaker_open(void)
     speaker_cfg.dac_source_bitmap = (1U << AUD_DAC_SOURCE_CALL);
     speaker_cfg.main_dac_source = AUD_DAC_SOURCE_CALL;
     speaker_cfg.bits = DB_AUDIO_TALK_BITS;
-    speaker_cfg.dig_gain = DB_AUDIO_TALK_DIG_GAIN_DB;
-    speaker_cfg.ana_gain = DB_AUDIO_TALK_ANA_GAIN_DB;
+    speaker_cfg.dig_gain = audio_output_get_dig_gain_db();
+    speaker_cfg.ana_gain = AUDIO_OUTPUT_ANA_GAIN_DB;
     speaker_cfg.pa_ctrl_en = true;
     speaker_cfg.pa_ctrl_gpio = DB_AUDIO_PA_GPIO;
     speaker_cfg.pa_on_level = 1;
@@ -819,6 +844,8 @@ int doorbell_audio_turn_off(void)
         (void)rtos_unlock_mutex(&s_talk_lock);
     }
     bk_gpio_set_output_low(DB_AUDIO_PA_GPIO);
+    /* Speaker pipeline is closed and the PA is off: give the DAC back. */
+    (void)audio_output_release(AUDIO_OUTPUT_USER_TALK);
 
     service_name = ntwk_trans_get_service_name();
 
@@ -932,20 +959,19 @@ int doorbell_audio_turn_on(audio_parameters_t *parameters)
         return BK_FAIL;
     }
 
-    /* The prompt tone drives the same DAC; let it finish before taking over. */
-#if CONFIG_PROMPT_TONE
-    (void)prompt_tone_stop();
-    /* BK_FAIL here only means the tone component is not initialised. */
-    if (prompt_tone_wait_idle(DB_AUDIO_TALK_TONE_STOP_MS) == BK_ERR_TIMEOUT)
+    /* Talk has the highest priority: tones are dropped, a siren loop is
+     * preempted and finishes its teardown before the DAC is taken over. */
+    if (audio_output_acquire(AUDIO_OUTPUT_USER_TALK, &s_talk_client,
+                             DB_AUDIO_TALK_ACQUIRE_MS) != BK_OK)
     {
-        LOGE("%s, prompt tone still busy\n", __func__);
+        LOGE("%s, speaker busy\n", __func__);
         return BK_FAIL;
     }
-#endif
 
     if (s_talk_lock == NULL || rtos_lock_mutex(&s_talk_lock) != BK_OK)
     {
         LOGE("%s, talk lock unavailable\n", __func__);
+        (void)audio_output_release(AUDIO_OUTPUT_USER_TALK);
         return BK_FAIL;
     }
 
@@ -958,6 +984,7 @@ int doorbell_audio_turn_on(audio_parameters_t *parameters)
     if (db_talk_speaker_open() != BK_OK)
     {
         (void)rtos_unlock_mutex(&s_talk_lock);
+        (void)audio_output_release(AUDIO_OUTPUT_USER_TALK);
         LOGE("%s, speaker open fail\n", __func__);
         return BK_FAIL;
     }
@@ -1050,11 +1077,11 @@ int doorbell_audio_turn_on(audio_parameters_t *parameters)
         voice_cfg.spk_cfg.onboard_spk_cfg.dig_gain = -16.0f;
         voice_cfg.spk_cfg.onboard_spk_cfg.ana_gain = 4;
 
-        voice_cfg.spk_cfg.onboard_spk_cfg.dac_chl = AUD_DAC_CHL_L;
+        voice_cfg.spk_cfg.onboard_spk_cfg.dac_chl    = AUD_DAC_CHL_L;
         voice_cfg.spk_cfg.onboard_spk_cfg.pa_ctrl_en = true;
         voice_cfg.spk_cfg.onboard_spk_cfg.pa_ctrl_gpio = GPIO_55;
-        voice_cfg.spk_cfg.onboard_spk_cfg.pa_on_level = 1;
-        voice_cfg.spk_cfg.onboard_spk_cfg.pa_on_delay = 0;
+        voice_cfg.spk_cfg.onboard_spk_cfg.pa_on_level  = 1;
+        voice_cfg.spk_cfg.onboard_spk_cfg.pa_on_delay  = 0;
         voice_cfg.spk_cfg.onboard_spk_cfg.pa_off_delay = 0;
         #else
         voice_cfg.spk_cfg.onboard_spk_cfg.sample_rate = spk_sample_rate;
@@ -1435,6 +1462,9 @@ int doorbell_audio_device_init(void)
         gl_db_audio_device_info = NULL;
         return BK_FAIL;
     }
+
+    (void)audio_output_init();
+    (void)audio_output_register_client(AUDIO_OUTPUT_USER_TALK, &s_talk_client);
 #endif
 
 #if (CONFIG_ASR_SERVICE)

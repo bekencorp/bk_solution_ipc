@@ -92,6 +92,7 @@ static const uint8_t s_slot_defaults[PT_CFG_SLOT_NUM] = {
     [PT_SLOT_ALARM_SOUND]    = 0,
     [PT_SLOT_CRUISE_ENABLE]  = 0,
     [PT_SLOT_CRUISE_MODE]    = 0,
+    [PT_SLOT_SIREN_DURATION] = 15,
 };
 
 /* Reads a key and returns the real stored length; -1 if absent or abnormal */

@@ -16,6 +16,8 @@ set(srcs
     src/services/pt_hardware_service.c
     src/services/pt_light_service.c
     src/services/pt_monitor_service.c
+    src/services/pt_siren.c
+    src/services/pt_sound_service.c
     src/services/pt_qr_provision_service.c
     src/services/pt_sd_storage_service.c
     src/services/pt_record_service.c
@@ -48,6 +50,7 @@ set(priv_req
     device_cloud
     easy_flash
     prompt_tone
+    audio_output
     bk_vfs
     bk_video_recorder
     video_osd

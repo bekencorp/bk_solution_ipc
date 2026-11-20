@@ -14,11 +14,11 @@
 
 #include "app_camera.h"
 #include "device_cloud.h"
-#include "prompt_tone.h"
 #include "pt_motor.h"
 #include "pt_person_follow.h"
 #include "pt_ptz_session.h"
 #include "pt_settings.h"
+#include "pt_siren.h"
 #include "pt_state_machine.h"
 
 #define TAG "pt_monitor"
@@ -323,10 +323,7 @@ static void pt_monitor_service_upload_done(
 
     /* Re-check the switch so an in-flight upload cannot fire the siren */
     if (result == BK_OK && s_motion_enabled && s_alarm_sound_enabled) {
-        bk_err_t tone_ret = prompt_tone_play(PROMPT_TONE_SIREN);
-        if (tone_ret != BK_OK) {
-            LOGW("play alarm prompt tone failed: %d\r\n", tone_ret);
-        }
+        pt_siren_on_motion();
     }
 
     if (jpeg_frame) {
@@ -783,6 +780,8 @@ bk_err_t pt_monitor_service_init(void)
     LOGI("init, motion=%u alarm sound=%u\r\n",
          s_motion_enabled ? 1u : 0u,
          s_alarm_sound_enabled ? 1u : 0u);
+
+    (void)pt_siren_init();
     return BK_OK;
 }
 
@@ -848,7 +847,7 @@ bk_err_t pt_monitor_service_set_alarm_sound_enabled(bool enabled)
     (void)pt_settings_set_u8(PT_SLOT_ALARM_SOUND, enabled ? 1 : 0);
     LOGI("alarm sound -> %s\r\n", enabled ? "enabled" : "disabled");
     if (!enabled) {
-        (void)prompt_tone_stop();
+        pt_siren_auto_stop();
     }
     return BK_OK;
 }
