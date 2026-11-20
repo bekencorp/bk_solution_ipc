@@ -51,6 +51,9 @@ bool device_cloud_is_registered(void);
 bool device_cloud_is_online(void);
 bk_err_t device_cloud_start_from_saved_profile(void);
 bk_err_t device_cloud_clear_saved_profile(void);
+/* RAM-only clear used by the factory-reset worker: the caller erases the whole
+ * AP ENV partition right before reboot, so no per-key ENV writes are needed. */
+void device_cloud_prepare_factory_reset(void);
 
 /* Video pipeline configuration (delivered once at registration, permanent):
  * 0 = stock, 1 = 3DNR */

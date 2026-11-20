@@ -473,12 +473,13 @@ pt_motor_dir_t pt_motor_view_dir(pt_motor_dir_t dir)
 {
     uint32_t index = (uint32_t)dir;
 
-    /* 180 degrees: opposite direction. Left-right mirror: swap the
-     * horizontal axis and keep the vertical axis unchanged. */
+    /* 180 degrees: opposite direction. The default view is already the
+     * mirrored frame, so it swaps the horizontal axis; mirror mode is the
+     * unmirrored frame and keeps the direction unchanged. */
     switch (s_view_mode) {
     case PT_VIEW_MODE_FLIP_180:
         return (pt_motor_dir_t)((index + 4u) % 8u);
-    case PT_VIEW_MODE_MIRROR:
+    case PT_VIEW_MODE_OFF:
         return (pt_motor_dir_t)((8u - index) % 8u);
     default:
         return dir;

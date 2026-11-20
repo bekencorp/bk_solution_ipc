@@ -97,7 +97,7 @@ int main(void)
     camera_board.isp.sp_enable = false;
     camera_board.isp.sp_flexa = false;
     /* Sensor mounting baseline; the user flip switch is applied on top. */
-    camera_board.mipi.hmirror = 1;
+    camera_board.mipi.hmirror = 0;
     camera_board.mipi.vflip = 0;
 
     bk_frame_buffer_init();

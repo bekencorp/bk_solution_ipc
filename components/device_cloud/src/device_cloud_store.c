@@ -556,16 +556,12 @@ bk_err_t device_cloud_save_mqtt_credentials_to_flash(void)
     return ret;
 }
 
-bk_err_t device_cloud_clear_saved_profile(void)
+/* Wipe every in-RAM cloud copy and stop later saves. Caller holds the store
+ * lock. */
+static void device_cloud_store_clear_ram_locked(void)
 {
-    bk_err_t result = BK_OK;
-
-    /* Serialize with a concurrent save/load of the same blobs. */
-    device_cloud_store_lock();
-
-    /* Set the cleared flag and wipe the in-RAM copies first, so concurrent or
-     * later cloud flows cannot persist them, otherwise the just-deleted profile
-     * could be written back by device_cloud_save_profile_to_flash() before reboot */
+    /* Set the cleared flag while wiping the in-RAM copies, so concurrent or
+     * later cloud flows cannot persist them again before the reboot. */
     g_cloud_profile_cleared = true;
     os_memset(&s_device_cloud.wifi, 0, sizeof(s_device_cloud.wifi));
     os_memset(&g_cloud_mqtt, 0, sizeof(g_cloud_mqtt));
@@ -574,6 +570,26 @@ bk_err_t device_cloud_clear_saved_profile(void)
     }
     os_memset(&s_profile_blob, 0, sizeof(s_profile_blob));
     os_memset(&s_mqtt_cred_blob, 0, sizeof(s_mqtt_cred_blob));
+}
+
+/* Factory reset erases the whole ENV partition from the reboot worker, so only
+ * the RAM state has to be dropped here; no per-key ENV writes are needed. */
+void device_cloud_prepare_factory_reset(void)
+{
+    device_cloud_store_lock();
+    device_cloud_store_clear_ram_locked();
+    device_cloud_store_unlock();
+    LOGI("saved profile RAM state cleared, ENV will be erased\r\n");
+}
+
+bk_err_t device_cloud_clear_saved_profile(void)
+{
+    bk_err_t result = BK_OK;
+
+    /* Serialize with a concurrent save/load of the same blobs. */
+    device_cloud_store_lock();
+
+    device_cloud_store_clear_ram_locked();
     (void)device_cloud_cs2_clear();
 
     /* Unbinding is a factory reset: every project entry goes back to default,

@@ -22,9 +22,7 @@
 #include "audio_frame_pump.h"
 #include "doorbell_comm.h"
 #endif
-#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
-#include "bk_wifi_backup.h"
-#endif
+#include "pt_device_control.h"
 #include "pt_motor.h"
 #include "pt_ptz_session.h"
 #include "pt_settings.h"
@@ -45,11 +43,11 @@
 #define PT_HARDWARE_RESET_KEY_DEBOUNCE_MS       (30u)
 #define PT_HARDWARE_RESET_KEY_POLL_MS           (30u)
 #define PT_HARDWARE_RESET_KEY_LONG_PRESS_MS     (5000u)
-#define PT_HARDWARE_RESET_KEY_TASK_STACK        (2048u)
+#define PT_HARDWARE_RESET_KEY_TASK_STACK        (4096u)
 #define PT_HARDWARE_RESET_KEY_STOP_WAIT_MS      (1000u)
 
-/* Sensor mounting baseline; a user flip inverts both axes (180 degrees). */
-#define PT_HARDWARE_BASE_HMIRROR                1
+/* Sensor mounting baseline; the user mode offsets this pair. */
+#define PT_HARDWARE_BASE_HMIRROR                0
 #define PT_HARDWARE_BASE_VFLIP                  0
 
 typedef struct {
@@ -102,27 +100,18 @@ static void pt_hardware_service_reset_key_task(void *arg)
                !bk_gpio_get_input(PT_HARDWARE_RESET_KEY_GPIO)) {
             if ((uint32_t)(rtos_get_time() - press_start) >=
                 PT_HARDWARE_RESET_KEY_LONG_PRESS_MS) {
-                bk_err_t ret;
+                ipc_device_ctrl_status_t status;
 
-                LOGW("reset key long press, clear saved profile\r\n");
-                ret = device_cloud_clear_saved_profile();
-                if (ret != BK_OK) {
-                    LOGE("clear saved profile failed: %d\r\n", ret);
+                /* Hand the request to the dedicated reboot worker. It stops the
+                 * media pipelines and finalizes the recording before touching
+                 * EasyFlash, so the key task never runs the heavy clear path. */
+                LOGW("reset key long press, factory reset request\r\n");
+                status = pt_device_control_factory_reset_start();
+                if (status != IPC_DEVICE_CTRL_OK) {
+                    LOGE("factory reset request failed: %d\r\n", (int)status);
                     break;
                 }
-
-#if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
-                /* A factory reset must not leave the previous owner's backup
-                 * Wi-Fi credentials behind. The env entry is also deleted by
-                 * device_cloud_clear_saved_profile() as a safety net. */
-                ret = bk_wifi_backup_clear();
-                if (ret != BK_OK) {
-                    LOGE("clear backup Wi-Fi list failed: %d\r\n", ret);
-                }
-#endif
-
-                LOGI("saved profile cleared, reboot\r\n");
-                bk_reboot();
+                s_hardware_service.reset_key_running = false;
                 break;
             }
             rtos_delay_milliseconds(PT_HARDWARE_RESET_KEY_POLL_MS);

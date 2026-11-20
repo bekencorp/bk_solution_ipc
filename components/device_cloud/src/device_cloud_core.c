@@ -15,6 +15,7 @@
 #include <os/mem.h>
 #include <os/str.h>
 
+#include "bk_ef.h"
 #include "core_mqtt_client.h"
 #if defined(CONFIG_INTEGRATION_DOORBELL) && (CONFIG_INTEGRATION_DOORBELL)
 #include "doorbell_comm.h"
@@ -1833,6 +1834,13 @@ bk_err_t device_cloud_init(void)
     if (s_device_cloud.initialized) {
         return BK_OK;
     }
+
+#if CONFIG_EASY_FLASH
+    /* TEMP DEBUG: dump the whole ENV table at boot before anything rewrites it,
+     * so stale/legacy keys (old dc_* singles, Wi-Fi backup, ...) are visible. */
+    (void)easyflash_init();
+    ef_print_env();
+#endif
 
     os_memset(&s_device_cloud, 0, sizeof(s_device_cloud));
     os_memset(&g_cloud_mqtt, 0, sizeof(g_cloud_mqtt));

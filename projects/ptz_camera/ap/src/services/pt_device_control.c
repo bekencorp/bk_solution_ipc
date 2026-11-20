@@ -2,6 +2,8 @@
 
 #include <components/log.h>
 #include <components/system.h>
+#include <driver/flash.h>
+#include <driver/flash_partition.h>
 #include <os/mem.h>
 #include <os/os.h>
 
@@ -9,6 +11,9 @@
 #include "doorbell_devices.h"
 #include "doorbell_jsonrpc.h"
 #include "doorbell_network_transfer.h"
+#if defined(CONFIG_INTEGRATION_DOORBELL)
+#include "audio_frame_pump.h"
+#endif
 #include "device_cloud.h"
 #include "ipc_device_control.h"
 #include "network_transfer.h"
@@ -43,6 +48,17 @@
 #define PT_REBOOT_THREAD_STACK       (6144U)
 #define PT_REBOOT_RESPONSE_DELAY_MS  (500U)
 #define PT_REBOOT_TIMEOUT_MS         (3000U)
+/* Factory reset also finalizes the clip and sweeps the ENV area, so it needs a
+ * larger watchdog budget than the plain reboot. */
+#define PT_FACTORY_RESET_TIMEOUT_MS  (20000U)
+/* Give the async log queue time to drain before the reset cuts the UART. */
+#define PT_REBOOT_LOG_FLUSH_DELAY_MS (200U)
+
+/* Why the reboot worker was spawned. */
+typedef enum {
+    PT_REBOOT_MODE_PLAIN = 0,
+    PT_REBOOT_MODE_FACTORY_RESET,
+} pt_reboot_mode_t;
 
 typedef struct {
     bool initialized;
@@ -1330,14 +1346,44 @@ static void pt_device_control_reboot_timeout(void *larg, void *rarg)
     bk_reboot();
 }
 
+/* The AP ENV partition only holds project keys plus the EasyFlash "user"
+ * default on this build (RTC keep-time is disabled, CP-owned keys live in the
+ * other easyflash partition), so a factory reset can erase it as a whole. Both
+ * the erase cycles and the stale-node/GC deadlock disappear with it. */
+static void pt_device_control_erase_saved_env(void)
+{
+    bk_logic_partition_t *part =
+        bk_flash_partition_get_info(BK_PARTITION_EASYFLASH_AP);
+    uint32_t addr;
+    uint32_t end;
+
+    if (part == NULL || part->partition_length < 0x1000U) {
+        LOGE("factory reset: ENV partition unavailable\r\n");
+        return;
+    }
+
+    addr = part->partition_start_addr;
+    end = addr + part->partition_length;
+    for (; addr < end; addr += 0x1000U) {
+        bk_err_t ret = bk_flash_erase_sector(addr);
+        if (ret != BK_OK) {
+            LOGE("factory reset: erase ENV sector 0x%x failed: %d\r\n",
+                 (unsigned int)addr, ret);
+        }
+    }
+    LOGI("factory reset: saved ENV erased\r\n");
+}
+
 static void pt_device_control_reboot_worker(void *arg)
 {
+    pt_reboot_mode_t mode = (pt_reboot_mode_t)(uint32_t)(uintptr_t)arg;
+    bool factory_reset = (mode == PT_REBOOT_MODE_FACTORY_RESET);
     const char *service_name;
     bk_err_t ret;
 
-    (void)arg;
     ret = rtos_oneshot_reload_timer_ex(
-        &s_control.reboot_timer, PT_REBOOT_TIMEOUT_MS,
+        &s_control.reboot_timer,
+        factory_reset ? PT_FACTORY_RESET_TIMEOUT_MS : PT_REBOOT_TIMEOUT_MS,
         pt_device_control_reboot_timeout, NULL, NULL);
     if (ret == BK_OK) {
         ret = rtos_start_oneshot_timer(&s_control.reboot_timer);
@@ -1347,15 +1393,36 @@ static void pt_device_control_reboot_worker(void *arg)
         bk_reboot();
     }
 
-    /* Leave time to send the CTRL reply; the watchdog budget covers this delay too. */
-    rtos_delay_milliseconds(PT_REBOOT_RESPONSE_DELAY_MS);
-    (void)device_cloud_wait_publish_drained(1000U);
+    if (!factory_reset) {
+        /* Leave time to send the CTRL reply; the watchdog budget covers this delay too. */
+        rtos_delay_milliseconds(PT_REBOOT_RESPONSE_DELAY_MS);
+        (void)device_cloud_wait_publish_drained(1000U);
+    }
+
+    /* Stop every media producer before touching EasyFlash. The ENV sweep does a
+     * lot of flash reads, and each read pauses the mic/encoder through the flash
+     * op notify, which floods the log with underrun warnings while they run. */
     (void)doorbell_video_transfer_turn_off();
     pt_playback_service_set_format_gate(true);
     (void)pt_playback_service_stop();
+    /* Stops the recorder and finalizes the in-flight MP4 clip before reboot.
+     * This must stay ahead of the audio teardown so the last clip keeps its
+     * audio track. */
     (void)pt_record_service_set_format_gate(true);
+    /* Clear the prompt queue, stop the siren and tear the talk session down. */
+    audio_output_stop_all(1000U);
+#if defined(CONFIG_INTEGRATION_DOORBELL)
+    /* Always-on capture is independent of the talk pipeline above. */
+    (void)audio_frame_pump_stop();
+#endif
     (void)prompt_tone_stop();
     (void)doorbell_audio_turn_off();
+
+    if (factory_reset) {
+        /* Drop the RAM copies now so the cloud layer cannot save them again;
+         * the ENV partition itself is erased right before the reboot. */
+        device_cloud_prepare_factory_reset();
+    }
 
     service_name = ntwk_trans_get_service_name();
     if (service_name != NULL) {
@@ -1364,6 +1431,13 @@ static void pt_device_control_reboot_worker(void *arg)
 
     (void)rtos_stop_oneshot_timer(&s_control.reboot_timer);
     LOGI("graceful shutdown complete, reboot\r\n");
+    if (factory_reset) {
+        LOGI("factory reset: erasing saved env\r\n");
+        /* Flush the log queue before the erase: EasyFlash's RAM state is stale
+         * once the partition is erased, so reboot immediately afterwards. */
+        rtos_delay_milliseconds(PT_REBOOT_LOG_FLUSH_DELAY_MS);
+        pt_device_control_erase_saved_env();
+    }
     bk_reboot();
     rtos_delete_thread(NULL);
 }
@@ -1397,7 +1471,7 @@ static ipc_device_ctrl_status_t pt_device_control_reboot_prepare(void)
     return IPC_DEVICE_CTRL_OK;
 }
 
-static void pt_device_control_reboot_spawn(void)
+static void pt_device_control_reboot_spawn(pt_reboot_mode_t mode)
 {
     bk_err_t ret;
 
@@ -1406,7 +1480,7 @@ static void pt_device_control_reboot_spawn(void)
                              "pt_reboot",
                              pt_device_control_reboot_worker,
                              PT_REBOOT_THREAD_STACK,
-                             NULL);
+                             (beken_thread_arg_t)(uintptr_t)mode);
     if (ret != BK_OK) {
         LOGE("create reboot worker failed ret=%d, use timer fallback\r\n", ret);
         ret = rtos_start_oneshot_timer(&s_control.reboot_timer);
@@ -1421,7 +1495,17 @@ ipc_device_ctrl_status_t pt_device_control_reboot_start(void)
     ipc_device_ctrl_status_t status = pt_device_control_reboot_prepare();
 
     if (status == IPC_DEVICE_CTRL_OK) {
-        pt_device_control_reboot_spawn();
+        pt_device_control_reboot_spawn(PT_REBOOT_MODE_PLAIN);
+    }
+    return status;
+}
+
+ipc_device_ctrl_status_t pt_device_control_factory_reset_start(void)
+{
+    ipc_device_ctrl_status_t status = pt_device_control_reboot_prepare();
+
+    if (status == IPC_DEVICE_CTRL_OK) {
+        pt_device_control_reboot_spawn(PT_REBOOT_MODE_FACTORY_RESET);
     }
     return status;
 }
@@ -1447,7 +1531,7 @@ static void pt_device_control_reboot(void *params, void *id)
     /* Reply first, then tear down the network asynchronously; never reboot directly
      * from the RPC call stack. */
     (void)doorbell_rpc_send_result(json_id, result);
-    pt_device_control_reboot_spawn();
+    pt_device_control_reboot_spawn(PT_REBOOT_MODE_PLAIN);
 }
 
 static const ipc_device_control_ops_t s_ipc_control_ops = {

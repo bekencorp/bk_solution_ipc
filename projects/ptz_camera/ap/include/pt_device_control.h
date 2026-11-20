@@ -19,6 +19,10 @@ ipc_device_ctrl_status_t pt_device_control_format_start(
     pt_device_control_format_done_cb_t cb, void *user);
 /* Graceful reboot without a CTRL response; caller must answer first. */
 ipc_device_ctrl_status_t pt_device_control_reboot_start(void);
+/* Factory reset on the dedicated reboot worker: stops and finalizes recording
+ * and audio, clears the saved profile, then reboots. Non-blocking; returns as
+ * soon as the worker owns the request. */
+ipc_device_ctrl_status_t pt_device_control_factory_reset_start(void);
 bk_err_t pt_device_control_set_smart_enabled(bool enabled);
 bk_err_t pt_device_control_get_smart_enabled(bool *enabled);
 bk_err_t pt_device_control_set_alarm_sound_enabled(bool enabled);
