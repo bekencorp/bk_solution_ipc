@@ -1,0 +1,21 @@
+menu "ISP H264 Tuning Project Configuration"
+
+    config ISP_H264_TUNING_DEVICE_PTZ_CAMERA
+        bool "Adapt the project hardware to the ptz_camera device"
+        default y
+        select CSI_GC20C3
+        help
+            Enable this option (default) to run the project on the
+            ptz_camera device hardware:
+              - MIPI sensor I2C SCL/SDA on GPIO_64 / GPIO_65;
+              - sensor reset on GPIO_60, XCLK on GPIO_59;
+              - sensor image mirrored horizontally;
+              - GC20C3 sensor driver built in for auto-detect;
+              - default video profile 1920x1080 @ 20 fps;
+              - AP GPIO default table taken from ptz_camera.
+
+            Disable it to keep the original isp_h264_tuning hardware and
+            behavior: SCL/SDA on GPIO_69 / GPIO_70, reset on GPIO_71,
+            no mirror, 2304x1296 @ 20 fps default profile.
+
+endmenu

@@ -10,6 +10,7 @@
 #include "h264e_stream_project.h"
 #include "isp_frame_project.h"
 #include "media_preview_server.h"
+#include "isp_h264_tuning_device.h"
 
 #define TAG "media_preview_main"
 #include "devices_mgmt.h"
@@ -105,12 +106,16 @@ int main(void)
         LOGE("wifi sta cli init failed\n");
     }
 
-    if (media_preview_server_start(2304, 1296, 20) != BK_OK) {
+    if (media_preview_server_start(ISP_H264_TUNING_VIDEO_WIDTH,
+                                   ISP_H264_TUNING_VIDEO_HEIGHT,
+                                   ISP_H264_TUNING_VIDEO_FPS) != BK_OK) {
         LOGE("media preview server auto start failed\n");
     }
 
     LOGI("media preview example ready.\n");
-    LOGI("  Unified server : default 2304x1296 @ 20fps\n");
+    LOGI("  Device         : %s\n", ISP_H264_TUNING_DEVICE_NAME);
+    LOGI("  Unified server : default %ux%u @ %ufps\n",
+         ISP_H264_TUNING_VIDEO_WIDTH, ISP_H264_TUNING_VIDEO_HEIGHT, ISP_H264_TUNING_VIDEO_FPS);
     LOGI("  PC selects H264E or ISP by JSON-RPC method\n");
     LOGI("  Wi-Fi CLI     : wifi_sta connect <ssid> [password]\n");
     return 0;

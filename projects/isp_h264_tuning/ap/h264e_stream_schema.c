@@ -1,3 +1,8 @@
+#include "isp_h264_tuning_device.h"
+
+#define ISP_H264_TUNING_STR_(x) #x
+#define ISP_H264_TUNING_STR(x) ISP_H264_TUNING_STR_(x)
+
 #define H264E_STREAM_FORM_JSON \
     "{\"id\":\"h264e-stream-config\",\"title\":\"H264E Stream Encoder Config\"," \
     "\"desc\":\"Dynamic form for PC tool. Submit params through JSON-RPC set_config.\"," \
@@ -5,9 +10,9 @@
     "{\"title\":\"Service\",\"fields\":[{\"type\":\"radio\",\"id\":\"mode\",\"label\":\"Service Mode\"," \
     "\"default\":\"tcp\",\"required\":true,\"options\":[{\"label\":\"TCP\",\"value\":\"tcp\"},{\"label\":\"UDP\",\"value\":\"udp\"}]}]}," \
     "{\"id\":\"video\",\"title\":\"Video\",\"fields\":[" \
-    "{\"type\":\"number\",\"id\":\"width\",\"label\":\"Width\",\"default\":2304,\"readonly\":false,\"min\":320,\"max\":2304,\"unit\":\"pixel\"}," \
-    "{\"type\":\"number\",\"id\":\"height\",\"label\":\"Height\",\"default\":1296,\"readonly\":false,\"min\":240,\"max\":1296,\"unit\":\"pixel\"}," \
-    "{\"type\":\"select\",\"id\":\"fps\",\"label\":\"FPS\",\"default\":20,\"unit\":\"fps\",\"requiresRestart\":true," \
+    "{\"type\":\"number\",\"id\":\"width\",\"label\":\"Width\",\"default\":" ISP_H264_TUNING_STR(ISP_H264_TUNING_VIDEO_WIDTH) ",\"readonly\":false,\"min\":320,\"max\":2304,\"unit\":\"pixel\"}," \
+    "{\"type\":\"number\",\"id\":\"height\",\"label\":\"Height\",\"default\":" ISP_H264_TUNING_STR(ISP_H264_TUNING_VIDEO_HEIGHT) ",\"readonly\":false,\"min\":240,\"max\":1296,\"unit\":\"pixel\"}," \
+    "{\"type\":\"select\",\"id\":\"fps\",\"label\":\"FPS\",\"default\":" ISP_H264_TUNING_STR(ISP_H264_TUNING_VIDEO_FPS) ",\"unit\":\"fps\",\"requiresRestart\":true," \
     "\"options\":[{\"label\":\"10 fps\",\"value\":10},{\"label\":\"15 fps\",\"value\":15},{\"label\":\"20 fps\",\"value\":20},{\"label\":\"25 fps\",\"value\":25}]}," \
     "{\"type\":\"number\",\"id\":\"bitrateKbps\",\"label\":\"Target Bitrate\",\"default\":1200,\"min\":64,\"max\":8000,\"step\":64,\"unit\":\"kbps\"}," \
     "{\"type\":\"number\",\"id\":\"gopFrameCount\",\"label\":\"GOP Frame Count\",\"default\":20,\"min\":1,\"max\":300,\"step\":1,\"runtimeWritable\":true}]}," \
@@ -61,7 +66,7 @@
     "{\"type\":\"number\",\"id\":\"ctbRcRowQpStep\",\"label\":\"ctbRcRowQpStep\",\"readonly\":false}," \
     "{\"type\":\"number\",\"id\":\"ctbRcRowQpDeltaRange\",\"label\":\"ctbRcRowQpDeltaRange\",\"readonly\":false}," \
     "{\"type\":\"switch\",\"id\":\"ctbRcQpDeltaReverse\",\"label\":\"ctbRcQpDeltaReverse\",\"readonly\":false}," \
-    "{\"type\":\"number\",\"id\":\"frameRateNum\",\"label\":\"frameRateNum\",\"readonly\":false,\"default\":20,\"min\":1,\"max\":1048575}," \
+    "{\"type\":\"number\",\"id\":\"frameRateNum\",\"label\":\"frameRateNum\",\"readonly\":false,\"default\":" ISP_H264_TUNING_STR(ISP_H264_TUNING_VIDEO_FPS) ",\"min\":1,\"max\":1048575}," \
     "{\"type\":\"number\",\"id\":\"frameRateDenom\",\"label\":\"frameRateDenom\",\"readonly\":false,\"default\":1,\"min\":1}," \
     "{\"type\":\"switch\",\"id\":\"hieQpDeltaEnable\",\"label\":\"hieQpDeltaEnable\",\"readonly\":false}]}," \
     "{\"id\":\"ctrl\",\"title\":\"Control\",\"fields\":[{\"type\":\"switch\",\"id\":\"forceIdr\",\"label\":\"Force IDR after apply\",\"default\":true}]}" \

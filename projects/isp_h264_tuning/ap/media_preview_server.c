@@ -15,6 +15,7 @@
 #include "h264e_stream_priv.h"
 #include "isp_frame_priv.h"
 #include "media_preview_server.h"
+#include "isp_h264_tuning_device.h"
 
 #define TAG "media_preview"
 
@@ -41,9 +42,9 @@ typedef struct
 } media_preview_server_ctx_t;
 
 static media_preview_server_ctx_t s_media_preview_ctx = {
-    .width = 2304,
-    .height = 1296,
-    .fps = 20,
+    .width = ISP_H264_TUNING_VIDEO_WIDTH,
+    .height = ISP_H264_TUNING_VIDEO_HEIGHT,
+    .fps = ISP_H264_TUNING_VIDEO_FPS,
 };
 
 static bk_err_t media_preview_validate_resolution(uint16_t width, uint16_t height)
@@ -479,7 +480,7 @@ bk_err_t media_preview_server_start(uint16_t width, uint16_t height, uint16_t fp
 
     s_media_preview_ctx.width = width;
     s_media_preview_ctx.height = height;
-    s_media_preview_ctx.fps = fps ? fps : 20;
+    s_media_preview_ctx.fps = fps ? fps : ISP_H264_TUNING_VIDEO_FPS;
 
     ret = bk_tcp_trans_service_init("media_preview_tcp_service");
     if (ret != BK_OK)
@@ -589,7 +590,7 @@ static void cli_media_preview_cmd(char *pcWriteBuffer, int xWriteBufferLen, int 
             fps = (uint16_t)os_strtoul(argv[i], NULL, 10);
             if (fps == 0)
             {
-                fps = 20;
+                fps = ISP_H264_TUNING_VIDEO_FPS;
             }
         }
     }

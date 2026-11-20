@@ -15,6 +15,7 @@
 #include "h264e_stream_session.h"
 #include "h264e_stream_project.h"
 #include "devices_mgmt.h"
+#include "isp_h264_tuning_device.h"
 #define TAG "h264e_stream_proj"
 
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
@@ -36,9 +37,9 @@ typedef struct
 } h264e_stream_project_ctx_t;
 
 static h264e_stream_project_ctx_t s_project_ctx = {
-    .fps = 20,
-    .width = 2304,
-    .height = 1296,
+    .fps = ISP_H264_TUNING_VIDEO_FPS,
+    .width = ISP_H264_TUNING_VIDEO_WIDTH,
+    .height = ISP_H264_TUNING_VIDEO_HEIGHT,
     .bitrate_kbps = 1200,
     .gop_frame_count = 20,
 };
@@ -123,20 +124,20 @@ static void h264e_stream_project_fill_camera_config(camera_board_config_t *confi
     os_memset(config, 0, sizeof(*config));
 
     config->mipi.enable = true;
-    config->mipi.pin_scl = GPIO_69;
-    config->mipi.pin_sda = GPIO_70;
+    config->mipi.pin_scl = ISP_H264_TUNING_MIPI_PIN_SCL;
+    config->mipi.pin_sda = ISP_H264_TUNING_MIPI_PIN_SDA;
     config->mipi.i2c_id = 1;
-    config->mipi.pin_reset = GPIO_71;
+    config->mipi.pin_reset = ISP_H264_TUNING_MIPI_PIN_RESET;
     config->mipi.pin_pwdn = -1;
-    config->mipi.pin_xclk = GPIO_59;
+    config->mipi.pin_xclk = ISP_H264_TUNING_MIPI_PIN_XCLK;
 
     config->mipi.sensor_max_width = width;
     config->mipi.sensor_max_height = height;
     config->isp.mp_width = width;
     config->isp.mp_height = height;
 
-    config->mipi.sensor_fps = fps ? fps : 20;
-    config->mipi.hmirror = 0;
+    config->mipi.sensor_fps = fps ? fps : ISP_H264_TUNING_VIDEO_FPS;
+    config->mipi.hmirror = ISP_H264_TUNING_MIPI_HMIRROR;
     config->mipi.vflip = 0;
     config->isp.mp_enable = true;
     config->isp.mp_flexa = true;
@@ -159,7 +160,7 @@ static void h264e_stream_project_parse_video_args(int argc, char **argv, int sta
         } else {
             *fps = (uint16_t)os_strtoul(argv[i], NULL, 10);
             if (*fps == 0) {
-                *fps = 20;
+                *fps = ISP_H264_TUNING_VIDEO_FPS;
             }
         }
     }
@@ -174,7 +175,7 @@ static bk_err_t h264e_stream_project_set_video_profile(uint16_t width, uint16_t 
 
     s_project_ctx.width = width;
     s_project_ctx.height = height;
-    s_project_ctx.fps = fps ? fps : 20;
+    s_project_ctx.fps = fps ? fps : ISP_H264_TUNING_VIDEO_FPS;
     return BK_OK;
 }
 

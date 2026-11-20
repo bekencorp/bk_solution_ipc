@@ -1,3 +1,8 @@
+#include "isp_h264_tuning_device.h"
+
+#define ISP_H264_TUNING_STR_(x) #x
+#define ISP_H264_TUNING_STR(x) ISP_H264_TUNING_STR_(x)
+
 #define ISP_FRAME_FORM_JSON \
     "{\"id\":\"isp-wifi-config\",\"title\":\"ISP Capture Config\"," \
     "\"desc\":\"ISP startup parameters aligned with isp_dump_tool. Format (NV12/RAW10) is runtime tunable.\"," \
@@ -5,10 +10,10 @@
     "{\"id\":\"capture\",\"title\":\"Capture\",\"fields\":[" \
     "{\"type\":\"number\",\"id\":\"rxTimeout\",\"label\":\"RX timeout (ms)\",\"default\":1000000," \
     "\"min\":1,\"max\":1000000,\"description\":\"ISP frame read timeout in milliseconds\"}," \
-    "{\"type\":\"number\",\"id\":\"sensorWidth\",\"label\":\"sensorWidth\",\"default\":2304,\"min\":1,\"max\":8192,\"unit\":\"pixel\"}," \
-    "{\"type\":\"number\",\"id\":\"sensorHeight\",\"label\":\"sensorHeight\",\"default\":1296,\"min\":1,\"max\":8192,\"unit\":\"pixel\"}," \
-    "{\"type\":\"number\",\"id\":\"ispW\",\"label\":\"ISP W\",\"default\":2304,\"min\":1,\"max\":8192,\"unit\":\"pixel\"}," \
-    "{\"type\":\"number\",\"id\":\"ispH\",\"label\":\"ISP H\",\"default\":1296,\"min\":1,\"max\":8192,\"unit\":\"pixel\"}," \
+    "{\"type\":\"number\",\"id\":\"sensorWidth\",\"label\":\"sensorWidth\",\"default\":" ISP_H264_TUNING_STR(ISP_H264_TUNING_VIDEO_WIDTH) ",\"min\":1,\"max\":8192,\"unit\":\"pixel\"}," \
+    "{\"type\":\"number\",\"id\":\"sensorHeight\",\"label\":\"sensorHeight\",\"default\":" ISP_H264_TUNING_STR(ISP_H264_TUNING_VIDEO_HEIGHT) ",\"min\":1,\"max\":8192,\"unit\":\"pixel\"}," \
+    "{\"type\":\"number\",\"id\":\"ispW\",\"label\":\"ISP W\",\"default\":" ISP_H264_TUNING_STR(ISP_H264_TUNING_VIDEO_WIDTH) ",\"min\":1,\"max\":8192,\"unit\":\"pixel\"}," \
+    "{\"type\":\"number\",\"id\":\"ispH\",\"label\":\"ISP H\",\"default\":" ISP_H264_TUNING_STR(ISP_H264_TUNING_VIDEO_HEIGHT) ",\"min\":1,\"max\":8192,\"unit\":\"pixel\"}," \
     "{\"type\":\"select\",\"id\":\"format\",\"label\":\"Format\",\"default\":23," \
     "\"options\":[{\"label\":\"NV12\",\"value\":23},{\"label\":\"RAW10\",\"value\":21}]}," \
     "{\"type\":\"select\",\"id\":\"pattern\",\"label\":\"Pattern\",\"default\":\"RGGB\"," \
