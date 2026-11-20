@@ -105,9 +105,22 @@ static void pt_dma_chan_init(uint8_t idx, hpdma_id_t id)
 	hw->config_group[id].ctrl.dest_addr_loop_en = HPDMA_ADDR_LOOP_DISABLE;
 	hw->config_group[id].ctrl.cfg_cache = 2;
 
+	/*
+	 * Burst policy (verified stable on hardware):
+	 *   - RDMA (history prefetch, PSRAM -> HSRAM): INC16 on both ends. A burst
+	 *     mode is only effective when src and dest are paired, and a single
+	 *     INC16 read channel is the only burst on the engine.
+	 *   - WDMA (history write-back, PSRAM -> PSRAM): SINGLE beats on both
+	 *     ends. Making the write-back a burst master (INC8) wedges the HPDMA
+	 *     engine under load - the PSRAM write path it shares with the ISP
+	 *     ring writes and the encoder reads stalls, the channel never
+	 *     completes, and the unbounded wait in the line ISR froze the whole
+	 *     AP (twice, confirmed by a watchdog dump). Do not burst the WDMA.
+	 */
 	hw->config_group[id].req_mux.src_burst_len =
 		(idx == PT_DMA_COPY_RDMA_IDX) ? HPDMA_BURST_LEN_INC16 : HPDMA_BURST_LEN_SINGLE;
-	hw->config_group[id].req_mux.dtst_burst_len = HPDMA_BURST_LEN_SINGLE;
+	hw->config_group[id].req_mux.dtst_burst_len =
+		(idx == PT_DMA_COPY_RDMA_IDX) ? HPDMA_BURST_LEN_INC16 : HPDMA_BURST_LEN_SINGLE;
 	hw->config_group[id].req_mux.src_sec_attr = HPDMA_ATTR_SEC;
 	hw->config_group[id].req_mux.dest_sec_attr = HPDMA_ATTR_SEC;
 

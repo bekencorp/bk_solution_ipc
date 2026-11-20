@@ -65,6 +65,7 @@ static void pt_psram_qos_config(void)
 {
     sys_drv_set_psram_isp_qos(3);
     sys_drv_set_psram_h26e_qos(3);
+    sys_drv_set_psram_dma1_qos(3);
     sys_drv_set_psram_npu0_qos(0);
     sys_drv_set_psram_npu1_qos(0);
 }

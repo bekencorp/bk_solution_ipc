@@ -33,8 +33,7 @@ typedef enum {
 typedef struct {
 	uint32_t published;    /**< Frames handed to the encoder. */
 	uint32_t drop_busy;    /**< Encoder fell more than ring_seg_cnt blocks behind. */
-	uint32_t drop_isp_err; /**< ISP reported a bad frame. */
-	uint32_t line_short;   /**< Frames with 1~2 missing 16-line interrupts, still published. */
+	uint32_t drop_isp_err; /**< ISP reported a bad frame or the 16-line count did not match. */
 	uint32_t drop_iframe;  /**< Reserved, always 0: the I-frame guard is gone. */
 } pt_frame_dnr_stats_t;
 

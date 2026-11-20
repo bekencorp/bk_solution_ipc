@@ -282,8 +282,8 @@ static void pt_3dnr_print_status(void)
 	     pt_frame_dnr_alpha_get());
 	LOGI("NDR eval: iso=%u intra=%u leaf=%c alpha=%u trace=%u\r\n",
 	     eval_iso, eval_intra, eval_leaf, eval_alpha, pt_frame_dnr_trace_get());
-	LOGI("NDR published=%u drop busy=%u isp_err=%u short=%u iframe=%u\r\n",
-         stats.published, stats.drop_busy, stats.drop_isp_err, stats.line_short, stats.drop_iframe);
+	LOGI("NDR published=%u drop busy=%u isp_err=%u iframe=%u\r\n",
+	     stats.published, stats.drop_busy, stats.drop_isp_err, stats.drop_iframe);
 }
 
 static uint8_t pt_3dnr_parse_u32(const char *text, uint32_t *value)

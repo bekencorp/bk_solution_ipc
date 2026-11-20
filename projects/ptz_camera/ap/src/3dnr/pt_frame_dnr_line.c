@@ -52,10 +52,24 @@
 #include <isp_core.h>
 #include <modules/veri_isp/mpi_isp_ae.h>
 #include <modules/private/veri_isp/mpi_isp.h>
+
+/*
+ * AWB block statistics sampled from the MP frame. Only useful together with
+ * the Beken ISP feature extension (BEKEN_ISP_FEATURE_INCLUDED in the ISP
+ * library's CMakeLists.txt), which is currently off, and the 46KB-per-segment
+ * sample loop is also one of the largest contributors to the line-ISR time.
+ * Keep it compiled out unless explicitly enabled.
+ */
+#ifndef PT_DNR_AWB_STAT_EN
+#define PT_DNR_AWB_STAT_EN       0
+#endif
+
 #include "cache.h"
 #include "pt_dma_copy.h"
 #include "pt_frame_dnr_line.h"
+#if PT_DNR_AWB_STAT_EN
 #include "vsi_awb_sp_stat.h"
+#endif
 
 #define TAG "pt_dnr_line"
 
@@ -70,11 +84,6 @@
 #define PT_DNR_SLOT_CNT         2
 #define PT_DNR_WORKER_STACK     3072
 #define PT_DNR_WORKER_POLL_MS   100
-
-/* Frame-end tolerance for lost 16-line interrupts: the ISP reports the frame as
- * not-ok when its line counter misses total_line, but the pixels are intact and
- * the tail is covered by the frame-end publish. Only larger gaps are fatal. */
-#define PT_DNR_LINE_SHORT_TOL   2U
 
 #define PT_DNR_BLEND_UNITY      256U
 
@@ -98,7 +107,7 @@ void arch_interrupt_set_priority(uint32_t int_number, uint32_t int_priority);
 
 /* ISP_MI interrupt priority while the 3DNR pipeline runs (smaller is more
  * urgent) and the platform default it is restored to on stop. */
-#define PT_DNR_ISP_MI_IRQ_PRIO_BOOST   5
+#define PT_DNR_ISP_MI_IRQ_PRIO_BOOST   3
 #define PT_DNR_ISP_MI_IRQ_PRIO_DEFAULT 6
 
 typedef struct {
@@ -136,7 +145,6 @@ typedef struct {
 	uint32_t published;
 	uint32_t drop_busy;
 	uint32_t drop_isp_err;
-	uint32_t line_short;
 	uint32_t drop_iframe;
 
 	/*
@@ -380,7 +388,6 @@ void pt_frame_dnr_stats_get(pt_frame_dnr_stats_t *stats)
 	stats->published = s_dnr_ctx.published;
 	stats->drop_busy = s_dnr_ctx.drop_busy;
 	stats->drop_isp_err = s_dnr_ctx.drop_isp_err;
-	stats->line_short = s_dnr_ctx.line_short;
 	stats->drop_iframe = s_dnr_ctx.drop_iframe;
 }
 
@@ -476,6 +483,7 @@ static uint32_t pt_dnr_query_intra_cu8(pt_frame_dnr_ctx_t *ctx)
 	return ctx->ops.intra_cu8(ctx->ops.user_data);
 }
 
+#if PT_DNR_AWB_STAT_EN
 /*
  * AWB block statistics taken from the MP frame.
  *
@@ -554,6 +562,7 @@ static void pt_dnr_awb_stat_publish(void)
 	s_awb_frame_id++;
 	VSI_ISP_AwbSpStatUpdate((const uint8_t (*)[3])s_awb_mean, s_awb_frame_id);
 }
+#endif /* PT_DNR_AWB_STAT_EN */
 
 /*
  * Runs in the ISP MI interrupt. The ring holds ring_seg_cnt segments and the MI
@@ -613,6 +622,7 @@ static void pt_frame_dnr_line_isr(uint32_t sequence, uint32_t line, uint8_t chnl
 	 * segment, publish when an intact frame is complete. Kept ahead of both
 	 * paths below so the AWB keeps its statistics with 3DNR gated off too.
 	 */
+#if PT_DNR_AWB_STAT_EN
 	if (iwidth == PT_DNR_AWB_STAT_WIDTH && iheight == PT_DNR_AWB_STAT_HEIGHT) {
 		if (row0 == 0U) {
 			os_memset(s_awb_sum, 0, sizeof(s_awb_sum));
@@ -622,6 +632,7 @@ static void pt_frame_dnr_line_isr(uint32_t sequence, uint32_t line, uint8_t chnl
 			pt_dnr_awb_stat_publish();
 		}
 	}
+#endif
 
 	/* Prefetch the next history segment into the spare slot. */
 	next_row0 = row0 + PT_DNR_SEG_LUMA_LINES;
@@ -725,36 +736,22 @@ static void pt_frame_dnr_end_isr(uint32_t sequence, uint32_t line, uint8_t chnl,
 		return;
 	}
 
-	if (!ok && !ctx->frame_corrupt) {
+	/*
+	 * Strict frame check: a frame is good only when every one of its
+	 * blocks_per_frame 16-line blocks was delivered. isp_core.c reports
+	 * ok = !force_drop && line == total_line, with total_line = ceil(height/16),
+	 * so any mismatch means a block was lost or the ISP dropped the frame. The
+	 * missing band cannot be repaired after the fact, so abandon the frame
+	 * rather than publish a picture with shifted rows.
+	 */
+	if (!ctx->frame_corrupt && (!ok || line != ctx->blocks_per_frame)) {
 		uint32_t enc_line = (ctx->ops.lines_read != NULL) ?
 				    ctx->ops.lines_read(ctx->ops.user_data) : 0U;
-		uint32_t shortfall = (line < ctx->blocks_per_frame) ?
-				     (ctx->blocks_per_frame - line) : 0U;
 
-		/*
-		 * The ISP marks the frame invalid at frame end (isp_core.c:
-		 * ok = !force_drop && line == total_line). With only 1~2 missing
-		 * 16-line interrupts the pixels are still intact, the segment ISRs
-		 * were merely merged or lost, and the frame-end publish covers the
-		 * tail with blocks_per_frame, so the encoder still produces a good
-		 * frame: do not drop it and do not stop the encoder. Only a larger
-		 * shortfall (e.g. a startup truncation) or an ISP forced drop
-		 * (line == total_line) abandons the whole frame.
-		 */
-		if (shortfall != 0U && shortfall <= PT_DNR_LINE_SHORT_TOL &&
-		    ctx->enc_active && (enc_line + ctx->ring_seg_cnt) >= line) {
-			ctx->line_short++;
-			if ((ctx->line_short % 32U) == 1U) {
-				LOGW("frame short %u blk: seq=%u line=%u total=%u enc_line=%u n=%u\r\n",
-				     shortfall, sequence, line, ctx->blocks_per_frame,
-				     enc_line, ctx->line_short);
-			}
-		} else {
-			LOGW("frame not ok: seq=%u line=%u total=%u enc_line=%u\r\n",
-			     sequence, line, ctx->blocks_per_frame, enc_line);
-			ctx->corrupt_reason = PT_DNR_DROP_ISP_ERR;
-			ctx->frame_corrupt = 1;
-		}
+		LOGW("frame dropped: seq=%u ok=%u line=%u total=%u enc_line=%u\r\n",
+		     sequence, ok, line, ctx->blocks_per_frame, enc_line);
+		ctx->corrupt_reason = PT_DNR_DROP_ISP_ERR;
+		ctx->frame_corrupt = 1;
 	}
 
 	if (ctx->frame_corrupt) {
@@ -776,10 +773,8 @@ static void pt_frame_dnr_end_isr(uint32_t sequence, uint32_t line, uint8_t chnl,
 		ctx->published++;
 	}
 
-	/* Whether this frame was really abandoned (as opposed to an ok==0 frame
-	 * whose only defect was a couple of merged 16-line interrupts and that was
-	 * published normally). Only a real drop leaves a polluted reference in
-	 * history, so only a real drop asks the next frame to flush it. */
+	/* Only a real drop leaves a polluted reference in history, so only a real
+	 * drop asks the next frame to flush it. */
 	dropped = ctx->frame_corrupt;
 	ctx->frame_corrupt = 0;
 	ctx->corrupt_reason = PT_DNR_DROP_NONE;
@@ -1116,8 +1111,8 @@ bk_err_t pt_frame_dnr_line_stop(void)
 
 	pt_frame_dnr_buffers_free(ctx);
 
-	LOGI("pipeline stopped, published=%u drop busy=%u isp_err=%u short=%u iframe=%u\r\n",
-        ctx->published, ctx->drop_busy, ctx->drop_isp_err, ctx->line_short, ctx->drop_iframe);
+	LOGI("pipeline stopped, published=%u drop busy=%u isp_err=%u iframe=%u\r\n",
+	     ctx->published, ctx->drop_busy, ctx->drop_isp_err, ctx->drop_iframe);
 
 	ctx->started = 0;
 	ctx->enc_active = 0;
