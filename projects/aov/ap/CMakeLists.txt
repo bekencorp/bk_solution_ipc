@@ -8,6 +8,7 @@ set(srcs
     aov_ap_cli.c
     state_machine/aov_ap_state_machine.c
     state_machine/aov_ap_motion.c
+    state_machine/aov_ap_record.c
     state_machine/aov_ap_snapshot.c
     state_machine/aov_ap_qr_provision.c
     state_machine/aov_ap_wifi.c

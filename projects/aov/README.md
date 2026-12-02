@@ -9,20 +9,21 @@
 
 `aov` is an AOV (Always-On Video) low-power camera example project based on the BK7259 AP/CP dual-core architecture. The CP remains resident and maintains the product state, AON RTC timer, and AP power vote. When an image needs to be captured, the CP starts the AP. After the AP completes camera capture and motion detection, it releases the multimedia resources, and the CP then powers down the AP.
 
-The default detection interval is currently 1 second. The detection task captures a `640×360 NV12` image from the MIPI CSI camera's ISP SP channel, converts it to a `320×180 L8` grayscale image using the VG Lite GPU, and then calls the SDK's `motion_detect_compare_gray()` function to perform inter-frame motion detection.
+The default detection interval is currently 1 second (the effective wake period is 2 seconds because AP power-on takes about 1.1 s; see DESIGN_CN.md §8.1). The detection task captures a `320×180 NV12` image directly from the MIPI CSI camera's ISP SP channel, uses its Y plane as the `320×180` grayscale image (no GPU involved), and then calls the SDK's `motion_detect_compare_gray()` function to perform inter-frame motion detection. A large jump in frame-average brightness is treated as a lighting change and not reported as motion.
 
 This document describes only features that are currently integrated and can be observed and verified through hardware actions, serial logs, or debug commands.
 
 ## 2. Main Features
 
 - **CP/AP state machine**: The CP manages product states and AP jobs, while the AP performs QR-code scanning, Wi-Fi connection, or motion-detection tasks;
-- **Periodic wake-up**: The CP uses an AON RTC timer to trigger motion detection, with a default interval of 1 second;
+- **Periodic wake-up**: The CP uses an AON RTC timer to trigger motion detection, with a default interval of 1 second (`AOV_CP_DETECT_INTERVAL_MS=1000`; the effective wake period is 2 seconds);
+- **AP fast boot**: `CONFIG_PM_AP_FAST_BOOT_ENABLE` is enabled, so the AP resumes from the saved execution point instead of re-running `main()`. Each wake is dispatched from the PM `app_resume` callback, which re-reads `pending_job` from the shared environment (see DESIGN_CN.md §10);
 - **AP power control**: The CP starts the AP as required by the task and powers it down after the AP releases its resources;
-- **SP-only capture**: The motion-detection task opens only the MIPI ISP SP channel;
-- **GPU grayscale conversion**: VG Lite converts and scales `640×360 NV12` to `320×180 L8`;
-- **Motion detection**: `motion_detect_compare_gray()` compares the current frame with the previous frame;
+- **SP-only capture**: The motion-detection task opens only the MIPI ISP SP channel, whose output is already `320×180 NV12`;
+- **Grayscale conversion**: memcpy of the SP frame's Y plane (57600 bytes), no GPU and no scaling;
+- **Motion detection**: `motion_detect_compare_gray()` compares the current frame with the previous frame; an average-brightness jump ≥16 levels is treated as a lighting change;
 - **Grayscale frame retention**: The CP retains the last grayscale frame for comparison after the next AP startup;
-- **AE parameter retention**: Before shutting down the camera, the AP saves the exposure parameters for Sensor exposure warm-up on the next startup;
+- **AE parameter retention and seeding**: Before shutting down the camera, the AP saves the exposure parameters; on the next startup it seeds the ISP AE with `SET_INITIAL_EXPOSURE` before the channel opens and resumes auto exposure after the first frame;
 - **Safe power-down handshake**: The CP powers down the AP only after the AP reports `LAST_GRAY_READY` and `POWERDOWN_READY`;
 - **QR-code scanning**: ZBar scans `640×360 NV12` images, and recognition results can be observed through the serial port;
 - **Wi-Fi debug configuration**: The CP stores test credentials in EasyFlash and sends them to the AP through inter-core IPC;
@@ -42,23 +43,23 @@ CP sets the MOTION_CHECK job and starts the AP
 AP opens the MIPI ISP SP channel
         │
         ▼
-640×360 NV12
+320×180 NV12 (Y plane is the grayscale image)
         │
         ▼
-VG Lite conversion/scaling
+memcpy of the Y plane (57600 bytes)
         │
         ▼
-320×180 L8 grayscale image
+320×180 grayscale image
         │
         ▼
 motion_detect_compare_gray()
         │
-        ├── No motion detected: save the current grayscale frame and AE parameters
+        ├── No motion detected / judged as a lighting change: save the current grayscale frame and AE parameters
         │
         └── Motion detected: continue detection and finish after 30 consecutive frames without motion
         │
         ▼
-AP stops Camera/GPU and reports LAST_GRAY_READY and POWERDOWN_READY
+AP stops Camera and reports LAST_GRAY_READY and POWERDOWN_READY
         │
         ▼
 CP powers down the AP and waits for the next RTC interval
@@ -68,15 +69,17 @@ The RTC continues to run at a fixed interval. If the AP is still operating when 
 
 ### 3.2 Grayscale Frames and Motion Detection
 
-- ISP SP input: `640×360 NV12`;
-- Detection image: `320×180 L8`;
+- ISP SP input: `320×180 NV12`;
+- Detection image: `320×180` grayscale (Y plane used directly);
 - CP grayscale buffer: 57600 bytes;
-- Default difference threshold: 64;
-- Default motion-count threshold: 128;
-- Interval between two samples when no historical frame is available: 1000 ms;
+- Default difference threshold: 32 gray levels;
+- Default motion-count threshold: 64 pixels;
+- Lighting check 1: an average-brightness difference ≥16 levels is treated as a lighting change and not reported as motion;
+- Lighting check 2: if ≥7 of the 9 macro blocks each change ≥500 pixels, the change is scene-wide and treated as lighting;
+- On a brightness jump (relative ratio ≥30%) the frame is dropped and 1~2 frames are re-captured so over/under-exposed frames are not judged;
 - After motion is detected, the current task ends only after 30 consecutive frames without motion.
 
-When no historical grayscale frame is available on the first run, the AP captures two frames during the current startup cycle to establish a baseline. On subsequent runs, the previous frame retained by the CP is used directly for the first comparison.
+When no historical grayscale frame is available (first run after power-on or a reset), the AP only stores the captured frame as the baseline, performs no comparison, and reports no motion; from the next cycle on, the frame retained by the CP is used for the first comparison.
 
 ### 3.3 QR-Code Scanning
 
@@ -129,13 +132,14 @@ The camera board-level configuration is located in `ap/ap_main.c`:
 - Sensor XCLK: GPIO_59;
 - Maximum Sensor dimensions: 2304×1296@20fps;
 - ISP MP: 2304×1296 NV12, with Flexa enabled;
-- AOV ISP SP: Configured at runtime as 640×360 NV12.
+- AOV ISP SP (motion detection): Configured at runtime as 320×180 NV12.
+- AOV ISP SP (QR code): Configured at runtime as 640×360 NV12.
 
-The defconfig builds both the `CONFIG_CSI_SC3336` and `CONFIG_CSI_GC2053` Sensor drivers. The current board-level dimensions in `ap_main.c` are configured for SC3336 at 2304×1296@20fps.
+The defconfig builds only the `CONFIG_CSI_SC3336` Sensor driver (`CONFIG_CSI_GC2053` is disabled so the boot probe does not waste ~40 ms on a GC2053 that is not fitted). The current board-level dimensions in `ap_main.c` are configured for SC3336 at 2304×1296@20fps.
 
 ### 5.2 GPU and Display
 
-This project does not enable the LCD, MIPI DSI, or DPU display path, but it does enable `CONFIG_VG_LITE_GPU` and `CONFIG_APP_GPU`. The GPU is used to convert and scale AOV grayscale images, not for display.
+This project does not enable the LCD, MIPI DSI, or DPU display path. `CONFIG_VG_LITE_GPU`/`CONFIG_APP_GPU` are kept only for compatibility — motion detection now copies the SP frame's Y plane on the CPU and no longer calls the GPU.
 
 ### 5.3 Optional Peripherals
 
@@ -186,7 +190,7 @@ After restarting the device, observe the following sequence:
 2. The CP starts the AP and sends the Wi-Fi credentials;
 3. The AP initiates a STA connection and obtains an IPv4 address;
 4. The AP begins grayscale motion detection;
-5. The AP saves the grayscale frame and AE parameters, then stops Camera/GPU;
+5. The AP saves the grayscale frame and AE parameters, then stops Camera;
 6. The CP powers down the AP after receiving the readiness reports;
 7. The AP is started again for detection when the RTC interval expires.
 
@@ -220,7 +224,7 @@ projects/aov
 │   ├── ap_main.c                 # AP initialization and backend registration
 │   ├── state_machine/
 │   │   ├── aov_ap_state_machine.c
-│   │   ├── aov_ap_motion.c       # SP capture, GPU grayscale conversion, and motion detection
+│   │   ├── aov_ap_motion.c       # SP capture, Y-plane grayscale, and motion detection
 │   │   ├── aov_ap_qr_provision.c # ZBar QR-code scanning
 │   │   └── aov_ap_wifi.c         # Wi-Fi connection and result reporting
 │   └── config/bk7259_ap/defconfig
@@ -243,13 +247,17 @@ Shared components are located in `../../components/`.
 
 ## 9. FAQ
 
-**Q: Why is the GPU enabled when there is no LCD?**
+**Q: Why is the GPU component built when there is no LCD?**
 
-A: The LCD, DSI, and DPU display paths are disabled by default. The GPU converts and scales the 640×360 NV12 image to a 320×180 L8 grayscale image for motion detection.
+A: The LCD, DSI, and DPU display paths are disabled by default. The GPU component is only retained for compatibility — motion detection now uses the SP frame's Y plane directly on the CPU (320×180, matching the grayscale size) and can be re-enabled later if scaling/format conversion is needed.
+
+**Q: Why is motion detection not run at 640×360?**
+
+A: The ISP SP channel at 320×180 already provides enough detection resolution, and the `cam_reader` copy per frame drops from 345600 B to 86400 B, which shortens both the frame interval and the startup wait.
 
 **Q: Why are two reports required before powering down the AP?**
 
-A: `LAST_GRAY_READY` indicates that the last grayscale frame has been written to the CP shared buffer. `POWERDOWN_READY` indicates that the AP has stopped resources such as Camera/GPU. The CP powers down the AP only after both conditions are met, preventing power loss before the grayscale data has been saved or while hardware is still in use.
+A: `LAST_GRAY_READY` indicates that the last grayscale frame has been written to the CP shared buffer. `POWERDOWN_READY` indicates that the AP has stopped resources such as Camera. The CP powers down the AP only after both conditions are met, preventing power loss before the grayscale data has been saved or while hardware is still in use.
 
 **Q: How can I check whether the previous frame was saved successfully?**
 

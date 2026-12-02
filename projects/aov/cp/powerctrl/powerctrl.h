@@ -1,5 +1,8 @@
 #pragma once
 
+#include <stdbool.h>
+#include <stdint.h>
+#include <common/bk_err.h>
 #include <components/log.h>
 #include <modules/wifi.h>
 #include <components/netif.h>
@@ -33,6 +36,19 @@ typedef struct
     uint32_t delay_arg2;
 }pl_wakeup_t;
 
+/*
+ * One pl_power_down_host() call broken down into the AP-side cost and the
+ * CP-side sleep IO. All durations are microseconds.
+ */
+typedef struct
+{
+    uint32_t ap_ack_us;   /* vote OFF 阻塞时长：等 AP 睡眠握手上报 + AP 断电 */
+    uint32_t cif_io_us;   /* CP 侧 cif 下电 IO */
+    uint32_t wifi_io_us;  /* CP 侧 wifi listen interval 调整 */
+    uint64_t done_us;     /* 本段结束时刻（AON RTC），用于计算排队尾巴 */
+    bool valid;
+}pl_powerdown_time_t;
+
 
 extern pl_wakeup_t pl_wakeup_env;
 
@@ -56,7 +72,13 @@ static __inline__ void pl_clear_wakeup_reason(POWERUP_FLAGS reason)
 }
 
 void pl_wakeup_host(uint32_t flag);
-void pl_power_down_host(void);
+/*
+ * Only BK_OK means the AP really powered off. On a PM rollback the AP stays
+ * powered, its vote is restored, and the POWER_OFF callback is not executed.
+ */
+bk_err_t pl_power_down_host(void);
+/* Take the timing of the last pl_power_down_host() call (one shot). */
+bool pl_power_down_time_get(pl_powerdown_time_t *out);
 void pl_start_lv_sleep(void);
 void pl_exit_lv_sleep(void);
 

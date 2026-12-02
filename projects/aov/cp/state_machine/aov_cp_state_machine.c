@@ -28,6 +28,16 @@
 /* Legacy watchdog arming only; timeout must NOT force-close AP. */
 #define AOV_CP_AP_STATE_TIMEOUT_MS      (5000)
 #define AOV_CP_AP_STATE_TIMEOUT_ENABLE  (0)
+/*
+ * A rolled-back close leaves the AP powered and restores its PM vote, so a
+ * later vote-on is a no-op and app_resume never runs again: only a successful
+ * close gets CP and AP back in sync. Retry before declaring the AP stuck.
+ */
+#define AOV_CP_POWERDOWN_RETRY_MAX      (2u)
+/* Backstop when neither POWER_OFF nor POWER_OFF_ABORT reaches the queue. */
+#define AOV_CP_POWERDOWN_STALL_US       (10000000ULL)
+/* Detect-tick period for the slow retry while the AP stays powered. */
+#define AOV_CP_POWERDOWN_SLOW_RETRY     (60u)
 #define AOV_CP_DETECT_ALARM_NAME        "aov_det"
 #define AOV_CP_ONESHOT_ALARM_NAME       "aov_sm"
 
@@ -40,9 +50,14 @@ typedef struct {
     bool last_gray_ready;
     bool powerdown_ready;
     bool aborting_job;
+    bool ap_powerdown_failed;
     bool detect_armed;
     volatile bool rtc_sleep_voted;
     uint32_t retry_count;
+    uint32_t powerdown_retry;
+    uint32_t powerdown_generation;
+    uint32_t powerdown_slow_retry;
+    uint64_t ap_powerdown_start_us;
     uint32_t active_sequence;
     aov_ap_job_t active_job;
     aov_cp_state_t state;
@@ -59,6 +74,12 @@ static aov_cp_sm_env_t s_cp_sm;
 static _Alignas(64) aov_shared_env_t s_shared_env;
 /* Drop RTC catch-up multi-callbacks / duplicate queue events within one period. */
 static uint32_t s_detect_last_evt_ms;
+/* Throttle "AP already awake" so one stuck cycle cannot flood the log. */
+static uint32_t s_awake_skip_log_cnt;
+#if AOV_DEBUG_TIMER
+/* T1: RTC tick -> AP power-on (pl_wakeup_host return). */
+static uint64_t s_wake_t0_us;
+#endif
 
 static bk_err_t aov_cp_arm_timer(uint32_t interval_ms,
                                  aov_cp_event_id_t event_id);
@@ -183,6 +204,30 @@ static void aov_cp_ap_power_off_callback(void *arg)
     }
 }
 
+#if CONFIG_PM_AP_FAST_BOOT_ENABLE
+/*
+ * PM runs POWER_OFF_ABORT instead of POWER_OFF when a close is rolled back
+ * (mailbox drain timeout / failed suspend / HPSL orphan). Without this hook
+ * the state machine stays in AP_POWERDOWN forever. arg0 carries the close
+ * generation so a late event cannot revive a superseded attempt.
+ */
+static void aov_cp_ap_power_off_abort_callback(void *arg)
+{
+    aov_cp_event_t event = {0};
+
+    (void)arg;
+    if (!s_cp_sm.running) {
+        return;
+    }
+
+    event.id = AOV_CP_EVENT_AP_POWEROFF_ABORTED;
+    event.arg0 = s_cp_sm.powerdown_generation;
+    if (rtos_push_to_queue(&s_cp_sm.queue, &event, BEKEN_NO_WAIT) != BK_OK) {
+        LOGE("AP power-off abort event queue full\n");
+    }
+}
+#endif
+
 static bk_err_t aov_cp_cancel_oneshot_timer(void)
 {
     if (s_cp_sm.oneshot_alarm.name[0] == '\0') {
@@ -293,6 +338,12 @@ static void aov_cp_reset_job_flags(void)
 
 static bk_err_t aov_cp_start_ap_job(aov_ap_job_t job, aov_cp_state_t return_state)
 {
+#if AOV_DEBUG_TIMER
+    uint64_t wake_t0_us = s_wake_t0_us;
+
+    s_wake_t0_us = 0;
+#endif
+
     if (job <= AOV_AP_JOB_NONE || job >= AOV_AP_JOB_MAX) {
         return BK_ERR_PARAM;
     }
@@ -310,6 +361,9 @@ static bk_err_t aov_cp_start_ap_job(aov_ap_job_t job, aov_cp_state_t return_stat
     s_cp_sm.active_sequence++;
     s_cp_sm.active_job = job;
     s_cp_sm.return_state = return_state;
+    s_cp_sm.powerdown_retry = 0;
+    s_cp_sm.powerdown_slow_retry = 0;
+    s_cp_sm.ap_powerdown_failed = false;
 
     s_shared_env.magic = AOV_PROTOCOL_MAGIC;
     s_shared_env.version = AOV_PROTOCOL_VERSION;
@@ -328,6 +382,12 @@ static bk_err_t aov_cp_start_ap_job(aov_ap_job_t job, aov_cp_state_t return_stat
     aov_cp_set_state(AOV_CP_STATE_AP_BOOTING, AOV_CP_EVENT_DETECT_TIMER);
     s_cp_sm.ap_vote_on = true;
     pl_wakeup_host(POWERUP_MULTIMEDIA_WAKEUP_HOST_FLAG);
+#if AOV_DEBUG_TIMER
+    if (wake_t0_us != 0) {
+        LOGI("PL_WAKE t1_us=%u\n",
+             (unsigned)(uint32_t)(bk_aon_rtc_get_us() - wake_t0_us));
+    }
+#endif
     if (AOV_CP_AP_STATE_TIMEOUT_ENABLE) {
         aov_cp_arm_timer(AOV_CP_AP_STATE_TIMEOUT_MS, AOV_CP_EVENT_STATE_TIMEOUT);
     }
@@ -341,20 +401,33 @@ static bool aov_cp_job_requires_gray(void)
 
 static void aov_cp_finish_ap_powerdown(aov_cp_event_id_t event_id)
 {
+    bk_err_t ret;
+
     aov_cp_cancel_oneshot_timer();
     if (!s_cp_sm.ap_vote_on || s_cp_sm.ap_powering_down) {
         return;
     }
 
     s_cp_sm.ap_powering_down = true;
+    s_cp_sm.powerdown_generation++;
+    s_cp_sm.ap_powerdown_start_us = bk_aon_rtc_get_us();
     aov_cp_set_state(AOV_CP_STATE_AP_POWERDOWN, event_id);
-    pl_power_down_host();
+    AOV_DBG_AP_POWERDOWN_START();
+    ret = pl_power_down_host();
+    if (ret != BK_OK) {
+        /* PM already ran POWER_OFF_ABORT; its queued event does the recovery. */
+        LOGE("AP power-off vote failed[%d], gen=%u\n",
+             ret, (unsigned)s_cp_sm.powerdown_generation);
+    }
 }
 
 static void aov_cp_complete_ap_powerdown(aov_cp_event_id_t event_id)
 {
     s_cp_sm.ap_powering_down = false;
     s_cp_sm.ap_vote_on = false;
+    s_cp_sm.powerdown_retry = 0;
+    s_cp_sm.powerdown_slow_retry = 0;
+    s_cp_sm.ap_powerdown_failed = false;
     s_shared_env.pending_job = AOV_AP_JOB_NONE;
     s_shared_env.ap_state = AOV_AP_STATE_OFF;
     s_cp_sm.active_job = AOV_AP_JOB_NONE;
@@ -365,6 +438,46 @@ static void aov_cp_complete_ap_powerdown(aov_cp_event_id_t event_id)
         /* Alarm is already periodic; this only restores the LV sleep vote. */
         aov_cp_arm_detect_rtc();
     }
+}
+
+/*
+ * A close was rolled back: the AP never lost power and PM restored its vote.
+ * A plain re-wake cannot redispatch a job in that state (boot_ap sees the vote
+ * already set and skips app_resume), so the only way back in sync is to
+ * complete a close. Retry a few times, then park in a visible fault state and
+ * let the detect tick retry slowly.
+ */
+static void aov_cp_abort_ap_powerdown(uint32_t generation, const char *reason)
+{
+    if (!s_cp_sm.ap_powering_down) {
+        return;
+    }
+    if (generation != 0 && generation != s_cp_sm.powerdown_generation) {
+        LOGW("%s: stale abort gen=%u (active=%u)\n", reason,
+             (unsigned)generation, (unsigned)s_cp_sm.powerdown_generation);
+        return;
+    }
+
+    s_cp_sm.ap_powering_down = false;
+    AOV_DBG_AP_POWERDOWN_END();
+
+    if (s_cp_sm.powerdown_retry < AOV_CP_POWERDOWN_RETRY_MAX) {
+        s_cp_sm.powerdown_retry++;
+        LOGW("%s, retry AP power-off (%u/%u)\n", reason,
+             (unsigned)s_cp_sm.powerdown_retry,
+             (unsigned)AOV_CP_POWERDOWN_RETRY_MAX);
+        aov_cp_finish_ap_powerdown(AOV_CP_EVENT_AP_POWEROFF_ABORTED);
+        return;
+    }
+
+    LOGE("%s, AP stays powered after %u retries, detection halted\n",
+         reason, (unsigned)AOV_CP_POWERDOWN_RETRY_MAX);
+    s_cp_sm.ap_powerdown_failed = true;
+    s_cp_sm.powerdown_slow_retry = 0;
+    s_cp_sm.active_job = AOV_AP_JOB_NONE;
+    s_shared_env.pending_job = AOV_AP_JOB_NONE;
+    aov_cp_reset_job_flags();
+    aov_cp_set_state(s_cp_sm.return_state, AOV_CP_EVENT_AP_POWEROFF_ABORTED);
 }
 
 static void aov_cp_try_powerdown(aov_cp_event_id_t event_id)
@@ -545,6 +658,17 @@ static void aov_cp_handle_event(const aov_cp_event_t *event)
                 break;
             }
 
+#if AOV_CP_SKIP_PROVISION
+            /* Headless AOV: skip QR/WiFi/cloud provisioning and park in
+             * KEEPALIVE; the detect RTC wakes the AP for motion checks. */
+            LOGI("AOV_CP_SKIP_PROVISION: skip provisioning, enter KEEPALIVE\n");
+            aov_cp_set_state(AOV_CP_STATE_KEEPALIVE, AOV_CP_EVENT_BOOT);
+            if (!s_cp_sm.ap_vote_on) {
+                aov_cp_arm_detect_rtc();
+            }
+            break;
+#endif
+
             bool credentials_valid = s_cp_sm.ops.credentials_valid &&
                 s_cp_sm.ops.credentials_valid(s_cp_sm.ops.user_data);
             if (restored_state == AOV_CP_STATE_WIFI_CONNECTING &&
@@ -641,18 +765,60 @@ static void aov_cp_handle_event(const aov_cp_event_t *event)
                     break;
                 }
                 s_detect_last_evt_ms = now_ms;
-                AOV_DEBUG_IO_UP(AOV_CP_DETECT_DBG_GPIO);
-                AOV_DEBUG_IO_DOWN(AOV_CP_DETECT_DBG_GPIO);
             }
 
             if (s_cp_sm.ap_vote_on) {
-                LOGW("detect tick: AP already awake (state=%s job=%u), skip wake\n",
-                     aov_cp_state_name(s_cp_sm.state),
-                     (unsigned)s_cp_sm.active_job);
+                if (s_cp_sm.ap_powerdown_failed) {
+                    /*
+                     * The AP is still powered because the close kept rolling
+                     * back. Waking it cannot dispatch a job, so retry the
+                     * close instead, once per minute.
+                     */
+                    if (++s_cp_sm.powerdown_slow_retry >=
+                        AOV_CP_POWERDOWN_SLOW_RETRY) {
+                        s_cp_sm.powerdown_slow_retry = 0;
+                        s_cp_sm.powerdown_retry = AOV_CP_POWERDOWN_RETRY_MAX;
+                        LOGW("AP stays powered after failed close, retry\n");
+                        aov_cp_finish_ap_powerdown(AOV_CP_EVENT_DETECT_TIMER);
+                    } else if ((s_cp_sm.powerdown_slow_retry % 10u) == 0u) {
+                        LOGW("AP still powered in %s job=%u, retry in %u s\n",
+                             aov_cp_state_name(s_cp_sm.state),
+                             (unsigned)s_cp_sm.active_job,
+                             (unsigned)(AOV_CP_POWERDOWN_SLOW_RETRY -
+                                        s_cp_sm.powerdown_slow_retry));
+                    }
+                    break;
+                }
+                if (s_cp_sm.ap_powering_down &&
+                    ((bk_aon_rtc_get_us() - s_cp_sm.ap_powerdown_start_us) >
+                     AOV_CP_POWERDOWN_STALL_US)) {
+                    /* Neither POWER_OFF nor POWER_OFF_ABORT arrived. */
+                    aov_cp_abort_ap_powerdown(s_cp_sm.powerdown_generation,
+                                              "power-off callback missing");
+                    break;
+                }
+                /* Repeats every tick for the whole hold window; keep it at debug
+                 * level and throttled so one stuck cycle cannot flood the log. */
+                if ((s_awake_skip_log_cnt++ % 10u) == 0u) {
+                    LOGD("detect tick: AP already awake (state=%s job=%u), skip wake\n",
+                         aov_cp_state_name(s_cp_sm.state),
+                         (unsigned)s_cp_sm.active_job);
+                }
                 break;
             }
             if (s_cp_sm.state == AOV_CP_STATE_KEEPALIVE ||
                 s_cp_sm.state == AOV_CP_STATE_CLOUD_REGISTERING) {
+                /* Start of the wake latency window: the AP drops this pin once
+                 * the sensor is open. */
+#if AOV_DEBUG_TIMER
+                s_wake_t0_us = bk_aon_rtc_get_us();
+                /* Absolute AON RTC stamp of the wake tick. The AP prints its
+                 * own AP_STAGE stamps on the same time base, so resume - tick
+                 * is the full T1 and any later stamp can be split off too. */
+                LOGI("WAKE_TICK rtc_us=%llu\n",
+                     (unsigned long long)s_wake_t0_us);
+#endif
+                AOV_DBG_WAKE_WINDOW_START();
                 aov_cp_start_ap_job(AOV_AP_JOB_MOTION_CHECK,
                                     s_cp_sm.state);
             } else {
@@ -696,11 +862,39 @@ static void aov_cp_handle_event(const aov_cp_event_t *event)
             break;
         case AOV_CP_EVENT_AP_POWERED_OFF:
             if (s_cp_sm.ap_powering_down) {
+                AOV_DBG_AP_POWERDOWN_END();
+#if AOV_DEBUG_TIMER
+                {
+                    pl_powerdown_time_t tm;
+
+                    if (pl_power_down_time_get(&tm)) {
+                        /*
+                         * tail_us 是 CP 从下电 IO 返回到本线程处理该事件的
+                         * 排队/调度延迟；window_us 应接近 GPIO32 断电窗口宽度。
+                         */
+                        uint32_t tail_us =
+                            (uint32_t)(bk_aon_rtc_get_us() - tm.done_us);
+                        uint32_t cp_io_us = tm.cif_io_us + tm.wifi_io_us;
+
+                        LOGI("PL_TIME start_us=%llu ap_ack_us=%u cif_io_us=%u wifi_io_us=%u "
+                             "cp_io_us=%u tail_us=%u window_us=%u\n",
+                             (unsigned long long)s_cp_sm.ap_powerdown_start_us,
+                             (unsigned)tm.ap_ack_us, (unsigned)tm.cif_io_us,
+                             (unsigned)tm.wifi_io_us, (unsigned)cp_io_us,
+                             (unsigned)tail_us,
+                             (unsigned)(tm.ap_ack_us + cp_io_us + tail_us));
+                    }
+                }
+#endif
                 LOGI("AP physical power-off complete, seq=%u\n",
                      (unsigned)s_cp_sm.active_sequence);
                 aov_cp_complete_ap_powerdown(
                     AOV_CP_EVENT_AP_POWERED_OFF);
             }
+            break;
+        case AOV_CP_EVENT_AP_POWEROFF_ABORTED:
+            aov_cp_abort_ap_powerdown(event->arg0,
+                                      "PM rolled back AP power-off");
             break;
         case AOV_CP_EVENT_LIVE_STOP:
             LOGD("live stop is handled by AP report in framework slice\n");
@@ -809,12 +1003,30 @@ bk_err_t aov_cp_state_machine_init(const aov_cp_device_ops_t *ops)
         return ret;
     }
 
+#if CONFIG_PM_AP_FAST_BOOT_ENABLE
+    ret = bk_pm_ap_ctrl_callback_register(
+        aov_cp_ap_power_off_abort_callback, NULL,
+        PM_AP_CTRL_CB_TYPE_POWER_OFF_ABORT);
+    if (ret != BK_OK) {
+        LOGE("register AP power-off abort callback failed: %d\n", ret);
+        bk_pm_ap_ctrl_callback_unregister(
+            aov_cp_ap_power_off_callback, PM_AP_CTRL_CB_TYPE_POWER_OFF);
+        rtos_deinit_queue(&s_cp_sm.queue);
+        return ret;
+    }
+#endif
+
     s_cp_sm.running = true;
     ret = rtos_create_thread(&s_cp_sm.thread, AOV_CP_TASK_PRIORITY,
                              "aov_cp_sm", aov_cp_worker,
                              AOV_CP_TASK_STACK_SIZE, NULL);
     if (ret != BK_OK) {
         s_cp_sm.running = false;
+#if CONFIG_PM_AP_FAST_BOOT_ENABLE
+        bk_pm_ap_ctrl_callback_unregister(
+            aov_cp_ap_power_off_abort_callback,
+            PM_AP_CTRL_CB_TYPE_POWER_OFF_ABORT);
+#endif
         bk_pm_ap_ctrl_callback_unregister(
             aov_cp_ap_power_off_callback,
             PM_AP_CTRL_CB_TYPE_POWER_OFF);
@@ -835,6 +1047,11 @@ bk_err_t aov_cp_state_machine_deinit(void)
     aov_cp_event_t event = {.id = AOV_CP_EVENT_STOP};
     aov_cp_state_machine_post_event(&event);
     aov_cp_cancel_timer();
+#if CONFIG_PM_AP_FAST_BOOT_ENABLE
+    bk_pm_ap_ctrl_callback_unregister(
+        aov_cp_ap_power_off_abort_callback,
+        PM_AP_CTRL_CB_TYPE_POWER_OFF_ABORT);
+#endif
     bk_pm_ap_ctrl_callback_unregister(
         aov_cp_ap_power_off_callback,
         PM_AP_CTRL_CB_TYPE_POWER_OFF);

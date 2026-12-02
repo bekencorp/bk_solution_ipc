@@ -26,6 +26,17 @@
 
 extern void aov_ap_cli_init(void);
 
+void app_camera_board_sensor_avdd_set(bool on)
+{
+    /* F37C sensor module: PCIS_EN (GPIO P27) controls the 2.8V AVDD LDO. */
+    bk_gpio_enable_output(GPIO_27);
+    if (on) {
+        bk_gpio_set_output_high(GPIO_27);
+    } else {
+        bk_gpio_set_output_low(GPIO_27);
+    }
+}
+
 static int aov_ap_stop_all(void *user_data)
 {
     int ret = aov_ap_snapshot_stop(user_data);
@@ -61,21 +72,23 @@ int main(void)
     camera_board_config_t camera_board = {0};
 
     camera_board.mipi.enable = true;
-    camera_board.mipi.pin_scl = GPIO_69;
-    camera_board.mipi.pin_sda = GPIO_70;
+    /* F37C sensor module wiring, aligned with the f37c_fusion reference
+     * project: I2C1 SCL=60/SDA=64, RESET=40, PWDN=65, XCLK=59. */
+    camera_board.mipi.pin_scl = GPIO_60;
+    camera_board.mipi.pin_sda = GPIO_64;
     camera_board.mipi.i2c_id = 1;
-    camera_board.mipi.pin_reset = GPIO_71;
-    camera_board.mipi.pin_pwdn = -1;
+    camera_board.mipi.pin_reset = GPIO_40;
+    camera_board.mipi.pin_pwdn = GPIO_65;
     camera_board.mipi.pin_xclk = GPIO_59;
-    camera_board.mipi.sensor_max_width = 2304;
-    camera_board.mipi.sensor_max_height = 1296;
-    camera_board.mipi.sensor_fps = 20;
+    camera_board.mipi.sensor_max_width = 1920;
+    camera_board.mipi.sensor_max_height = 1080;
+    camera_board.mipi.sensor_fps = 30;
     camera_board.mipi.hmirror = 0;
     camera_board.mipi.vflip = 0;
     camera_board.isp.mp_enable = true;
     camera_board.isp.mp_flexa = true;
-    camera_board.isp.mp_width = 2304;
-    camera_board.isp.mp_height = 1296;
+    camera_board.isp.mp_width = 1920;
+    camera_board.isp.mp_height = 1080;
     camera_board.isp.mp_format = BK_PIXEL_FORMAT_NV12;
     camera_board.isp.sp_enable = false;
     camera_board.isp.sp_flexa = false;

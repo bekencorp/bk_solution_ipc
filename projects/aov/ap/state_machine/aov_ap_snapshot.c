@@ -14,8 +14,6 @@
 #define LOGI(...) BK_LOGI(TAG, ##__VA_ARGS__)
 #define LOGE(...) BK_LOGE(TAG, ##__VA_ARGS__)
 
-#define AOV_AP_SNAPSHOT_WIDTH        (640u)
-#define AOV_AP_SNAPSHOT_HEIGHT       (360u)
 #define AOV_AP_SNAPSHOT_QUALITY      (5u)
 
 typedef struct {
@@ -35,11 +33,15 @@ static void *aov_ap_snapshot_outbuf_malloc(uint32_t size, void *args)
         return NULL;
     }
 
+    uint16_t sp_w = 0;
+    uint16_t sp_h = 0;
+    aov_ap_motion_sp_geometry(&sp_w, &sp_h);
+
     frame->frame = ((uint8_t *)frame) + header_size;
     frame->size = size;
     frame->length = 0;
-    frame->width = AOV_AP_SNAPSHOT_WIDTH;
-    frame->height = AOV_AP_SNAPSHOT_HEIGHT;
+    frame->width = sp_w;
+    frame->height = sp_h;
     return frame->frame;
 }
 
@@ -69,10 +71,22 @@ int aov_ap_snapshot_capture(void *user_data)
 {
     (void)user_data;
 
-    uint8_t *input = aov_ap_motion_get_sp_frame();
+    uint16_t sp_w = 0;
+    uint16_t sp_h = 0;
+    uint32_t sp_size = aov_ap_motion_sp_frame_size();
+    aov_ap_motion_sp_geometry(&sp_w, &sp_h);
+
+    uint8_t *input = bk_frame_buffer_malloc(MEM_SLAB_HEAP_UNCODED, sp_size);
     if (input == NULL) {
-        LOGE("no valid SP frame for jpeg encode\n");
-        return BK_ERR_STATE;
+        LOGE("alloc SP frame buffer failed\n");
+        return BK_ERR_NO_MEM;
+    }
+
+    int ret = aov_ap_motion_copy_sp_frame(input, sp_size);
+    if (ret != BK_OK) {
+        LOGE("no valid SP frame for jpeg encode: %d\n", ret);
+        bk_frame_buffer_free(input);
+        return ret;
     }
 
     aov_ap_snapshot_ctx_t ctx = {
@@ -85,11 +99,11 @@ int aov_ap_snapshot_capture(void *user_data)
     os_memset(&config, 0, sizeof(config));
     os_memset(&enc_in, 0, sizeof(enc_in));
 
-    config.width = AOV_AP_SNAPSHOT_WIDTH;
-    config.height = AOV_AP_SNAPSHOT_HEIGHT;
+    config.width = sp_w;
+    config.height = sp_h;
     config.input_format = BK_PIXEL_FORMAT_NV12;
     config.input_buf = (uint32_t)(uintptr_t)input;
-    config.input_size = AOV_AP_SNAPSHOT_WIDTH * AOV_AP_SNAPSHOT_HEIGHT * 3U / 2U;
+    config.input_size = sp_size;
     config.quality = AOV_AP_SNAPSHOT_QUALITY;
     config.outbuf_malloc = aov_ap_snapshot_outbuf_malloc;
     config.outbuf_complete = aov_ap_snapshot_outbuf_complete;
@@ -97,7 +111,7 @@ int aov_ap_snapshot_capture(void *user_data)
 
     uint64_t start_us = bk_aon_rtc_get_us();
     uint64_t encode_cost_us = 0;
-    int ret = bk_jpeg_encode_frame_new(&handle, &config);
+    ret = bk_jpeg_encode_frame_new(&handle, &config);
     if (ret == BK_OK) {
         ret = bk_jpeg_encode_init(handle);
     }
@@ -117,6 +131,8 @@ int aov_ap_snapshot_capture(void *user_data)
     }
 
     uint64_t cost_us = bk_aon_rtc_get_us() - start_us;
+    bk_frame_buffer_free(input);
+
     if (ret != BK_OK || ctx.result != BK_OK || ctx.jpeg_size == 0) {
         LOGE("jpeg frame encode failed ret=%d callback=%u size=%u encode=%llu total=%llu us\n",
              ret, (unsigned)ctx.result, (unsigned)ctx.jpeg_size,
@@ -126,9 +142,7 @@ int aov_ap_snapshot_capture(void *user_data)
     }
 
     LOGI("jpeg frame encode ok size=%u %ux%u encode=%llu total=%llu us\n",
-         (unsigned)ctx.jpeg_size,
-         AOV_AP_SNAPSHOT_WIDTH,
-         AOV_AP_SNAPSHOT_HEIGHT,
+         (unsigned)ctx.jpeg_size, (unsigned)sp_w, (unsigned)sp_h,
          (unsigned long long)encode_cost_us,
          (unsigned long long)cost_us);
     return BK_OK;

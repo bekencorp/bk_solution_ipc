@@ -13,10 +13,17 @@ extern "C" {
 #define AOV_GRAY_HEIGHT                     (180u)
 #define AOV_GRAY_STRIDE                     (AOV_GRAY_WIDTH)
 #define AOV_GRAY_BUFFER_SIZE                (AOV_GRAY_STRIDE * AOV_GRAY_HEIGHT)
-#define AOV_FIRST_MOTION_SAMPLE_INTERVAL_MS (1000u)
-#ifndef AOV_CONSECUTIVE_NO_MOTION_STOP_COUNT
-/* Used only after motion was seen; any new motion resets the counter. */
-#define AOV_CONSECUTIVE_NO_MOTION_STOP_COUNT (30u)
+#ifndef AOV_EVENT_HOLD_MS
+/* Motion event hold window: keep detecting (and recording, once the recorder
+ * is wired in) for this long after the last motion frame. Every new motion
+ * frame restarts the window, so continued movement extends it again. */
+#define AOV_EVENT_HOLD_MS (10000u)
+#endif
+#ifndef AOV_EVENT_MAX_MS
+/* Hard cap on one event: when continuous motion keeps restarting the hold
+ * window, finish the event anyway at this total duration and let the CP
+ * start a fresh cycle afterwards. */
+#define AOV_EVENT_MAX_MS (60000u)
 #endif
 #define AOV_IPC_PAYLOAD_MAX                 (256u)
 #define AOV_IPC_EVENT_MAGIC                 (0xA5A6u)
@@ -107,6 +114,9 @@ typedef enum {
     AOV_CP_EVENT_OTA_START,
     AOV_CP_EVENT_OTA_FINISH,
     AOV_CP_EVENT_AP_POWERED_OFF,
+    /* PM rolled a close back: the AP is still powered and POWER_OFF will not
+     * run, so this is the only path that can unstick the state machine. */
+    AOV_CP_EVENT_AP_POWEROFF_ABORTED,
     AOV_CP_EVENT_STOP,
     AOV_CP_EVENT_MAX,
 } aov_cp_event_id_t;

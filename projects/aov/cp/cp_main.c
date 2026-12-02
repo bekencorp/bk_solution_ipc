@@ -30,14 +30,7 @@ int main(void)
     rtos_set_user_app_entry((beken_thread_function_t)user_app_main);
     bk_init();
 
-    AOV_DEBUG_IO_DOWN(32);
-    AOV_DEBUG_IO_DOWN(33);
-    AOV_DEBUG_IO_DOWN(34);
-    AOV_DEBUG_IO_DOWN(35);
-    AOV_DEBUG_IO_DOWN(36);
-    AOV_DEBUG_IO_DOWN(37);
-    AOV_DEBUG_IO_DOWN(38);
-    AOV_DEBUG_IO_DOWN(39);
+    AOV_DBG_PINS_INIT_LOW();
 #if (BK_IPC_UT_TEST)
     bk_ipc_test_init();
 #endif

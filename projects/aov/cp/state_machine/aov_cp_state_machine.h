@@ -16,13 +16,13 @@ extern "C" {
 #endif
 
 /*
- * CP debug GPIO toggled on each detect tick when
- * CONFIG_AOV_DEBUG_IO_ENABLE is enabled (default GPIO39).
- * Note: GPIO30-39 may also be remuxed by AP JPEG; if LA shows extra
- * edges, pick a pin outside that range via -DAOV_CP_DETECT_DBG_GPIO=N.
+ * AOV ships headless: there is no QR/WiFi/cloud provisioning step, so the CP
+ * goes straight to KEEPALIVE after boot and arms the detect RTC. The AP stays
+ * powered off; each detect tick wakes it for a MOTION_CHECK and powers it off
+ * again when nothing moved. Set to 0 to keep the QR/WiFi/cloud flow.
  */
-#ifndef AOV_CP_DETECT_DBG_GPIO
-#define AOV_CP_DETECT_DBG_GPIO          (39)
+#ifndef AOV_CP_SKIP_PROVISION
+#define AOV_CP_SKIP_PROVISION           (1)
 #endif
 
 bk_err_t aov_cp_state_machine_init(const aov_cp_device_ops_t *ops);
