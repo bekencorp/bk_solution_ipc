@@ -59,6 +59,10 @@ typedef void (*core_mqtt_client_link_callback_t)(bool connected,
 						 const core_mqtt_client_result_t *result);
 
 void core_mqtt_client_get_last_result(core_mqtt_client_result_t *result);
+/* True once started, until destroy completes. */
+bool core_mqtt_client_is_started(void);
+/* True while the MQTT session is established. */
+bool core_mqtt_client_is_connected(void);
 int core_mqtt_client_set_credentials(const char *username, const char *password);
 
 void core_mqtt_client_config_init(core_mqtt_client_config_t *config);

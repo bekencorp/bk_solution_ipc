@@ -1121,14 +1121,8 @@ static void device_cloud_mqtt_message_cb(const char *topic, size_t topic_len, co
         return;
     }
 
-    if (g_cloud_mqtt.mqtt_connected) {
-        if (device_cloud_build_topic(expected_topic, sizeof(expected_topic), "command") != BK_OK) {
-            return;
-        }
-        if (!device_cloud_topic_equals(topic, topic_len, expected_topic)) {
-            return;
-        }
-
+    if (device_cloud_build_topic(expected_topic, sizeof(expected_topic), "command") == BK_OK &&
+        device_cloud_topic_equals(topic, topic_len, expected_topic)) {
         LOGI("command received topic=%.*s payload_len=%u\r\n", (int)topic_len, topic, (unsigned int)payload_len);
         if (s_command_cb) {
             s_command_cb(payload, payload_len);
@@ -1138,14 +1132,13 @@ static void device_cloud_mqtt_message_cb(const char *topic, size_t topic_len, co
         return;
     }
 
-    if (device_cloud_build_provision_topic(expected_topic, sizeof(expected_topic), "bindingResult") != BK_OK) {
-        return;
+    if (s_provision &&
+        device_cloud_build_provision_topic(expected_topic,
+                                           sizeof(expected_topic),
+                                           "bindingResult") == BK_OK &&
+        device_cloud_topic_equals(topic, topic_len, expected_topic)) {
+        device_cloud_handle_provision_binding_result(topic, topic_len, payload, payload_len);
     }
-    if (!device_cloud_topic_equals(topic, topic_len, expected_topic)) {
-        return;
-    }
-
-    device_cloud_handle_provision_binding_result(topic, topic_len, payload, payload_len);
 }
 
 static bk_err_t device_cloud_connect_temp_mqtt(void)
@@ -1260,7 +1253,7 @@ static bk_err_t device_cloud_connect_mqtt(void)
     if (ret != 0) {
         LOGE("MQTT connect failed: %d\r\n", ret);
         g_cloud_mqtt.mqtt_connected = false;
-        core_mqtt_client_set_message_callback(NULL, NULL);
+        /* Keep the callback: the client task may keep reconnecting. */
         return BK_FAIL;
     }
 
@@ -1993,6 +1986,10 @@ static void device_cloud_link_changed(bool connected,
     if (s_temp_mqtt != NULL) {
         return;
     }
+    if (connected) {
+        /* Re-register on every online transition. */
+        core_mqtt_client_set_message_callback(device_cloud_mqtt_message_cb, NULL);
+    }
     g_cloud_mqtt.mqtt_connected = connected;
 
     if (!connected && result &&
@@ -2209,6 +2206,14 @@ bk_err_t device_cloud_connect_online(void)
 {
     bk_err_t ret;
     core_mqtt_client_result_t result;
+
+    /* The client owns reconnect; only start it once. */
+    if (core_mqtt_client_is_started()) {
+        /* Sync from the real session: a short WiFi drop may keep it alive. */
+        g_cloud_mqtt.mqtt_connected = core_mqtt_client_is_connected();
+        LOGI("MQTT already started, online=%d\r\n", g_cloud_mqtt.mqtt_connected);
+        return BK_OK;
+    }
 
     s_connect_online_active = 1;
 

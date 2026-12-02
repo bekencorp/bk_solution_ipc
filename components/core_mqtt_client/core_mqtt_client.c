@@ -231,6 +231,17 @@ void core_mqtt_client_get_last_result(core_mqtt_client_result_t *result)
 		*result = s_last_result;
 }
 
+bool core_mqtt_client_is_started(void)
+{
+	/* s_mqtt_started covers the teardown window. */
+	return s_mqtt_running || s_mqtt_started;
+}
+
+bool core_mqtt_client_is_connected(void)
+{
+	return s_mqtt_connected != 0;
+}
+
 int core_mqtt_client_set_credentials(const char *username, const char *password)
 {
 	char *new_username = NULL;
@@ -996,8 +1007,8 @@ int core_mqtt_client_connect_ex(const core_mqtt_client_config_t *config)
 	if (!config || !config->host)
 		return -1;
 
-	if (!s_mqtt_running)
-		core_mqtt_client_record_result(CORE_MQTT_CLIENT_STAGE_NONE, 0, 0);
+	/* Drop the result of the previous attempt. */
+	core_mqtt_client_record_result(CORE_MQTT_CLIENT_STAGE_NONE, 0, 0);
 
 	ret = core_mqtt_client_start(config);
 	if (ret != 0) {
