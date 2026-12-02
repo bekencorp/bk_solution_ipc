@@ -36,8 +36,14 @@ bk_isp_camera_ctlr_handle_t app_isp_camera_ctlr_handle_get(void);
 bk_camera_sensor_handle_t app_isp_camera_sensor_handle_get(void);
 int app_isp_mipi_camera_turn_on(const camera_board_config_t *config);
 int app_isp_mipi_camera_sp_turn_on(const camera_board_config_t *config);
+int app_isp_camera_sp_prepare(const camera_board_config_t *config);
+/* Keep-alive fast wake-up: sensor stays powered across AP power-off. */
+int app_camera_keepalive_enable(bool enable);
+int app_isp_camera_sp_prepare_fast(const camera_board_config_t *config);
+int app_camera_keepalive_release(void);
 int app_isp_dvp_camera_turn_on(camera_parameters_ext_t *paramters);
 int app_isp_camera_sp_channel_turn_on(const camera_board_config_t *config);
+int app_isp_camera_mp_channel_turn_on(const camera_board_config_t *config);
 avdk_err_t app_isp_camera_sp_snapshot_channel_ensure(uint16_t width, uint16_t height);
 int app_isp_camera_channel_read(uint8_t channel ,uint8_t *frame, uint32_t size, uint32_t timeout);
 int app_isp_camera_set_sensor_init_exposure(uint32_t exposure);
@@ -59,6 +65,10 @@ camera_board_config_t *app_camera_board_config_get(void);
 /* Update sensor mirror/flip; applied at once when the sensor is running,
  * otherwise only remembered for the next turn-on. */
 avdk_err_t app_camera_set_mirror_flip(bool hmirror, bool vflip);
+
+/* Board-level sensor AVDD hook; weak no-op, overridden by projects that need
+ * an extra rail. */
+void app_camera_board_sensor_avdd_set(bool on);
 
 /**
  * @brief Vote MIPI camera AuxLDOs (1.8V iovdd + 1.2V dvdd) on/off.

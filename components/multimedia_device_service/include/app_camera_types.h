@@ -49,6 +49,8 @@ typedef struct
         uint16_t sp_width;
         uint16_t sp_height;
         bk_pixel_format_t sp_format;
+        /* Frame buffers in the SP ring; 0 keeps the default (2). */
+        uint8_t sp_buf_cnt;
     } isp;
 } camera_board_config_t;
 

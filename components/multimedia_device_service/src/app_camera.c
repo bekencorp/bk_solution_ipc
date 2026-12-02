@@ -17,15 +17,22 @@
 #include "gpio_driver.h"
 
 #include <driver/i2c.h>
+#include <driver/isp.h>
 #include <driver/mipi_csi.h>
 #include <components/bk_camera_sensor.h>
 #include <components/bk_camera_bus.h>
 #include <sys_types.h>
 #include <modules/pm.h>
+#include <driver/aon_rtc.h>
 #ifdef CONFIG_MDS_SNAPSHOT
 #include "bk_snapshot_sw.h"
 #endif
 #define TAG "db-camera"
+
+/* Bring-up timestamps (AON RTC us) for the AOV wake-cycle breakdown:
+ * camera = AP power/sensor/CSI ready, isp = ISP device/port init done. */
+volatile uint64_t g_camera_cfg_done_us;
+volatile uint64_t g_isp_cfg_done_us;
 
 #define LOGI(...) BK_LOGW(TAG, ##__VA_ARGS__)
 #define LOGW(...) BK_LOGW(TAG, ##__VA_ARGS__)
@@ -45,8 +52,8 @@ static isp_csi_cam_handle_t isp_cam_handle = {0};
 
 static camera_board_config_t *camera_board_config = NULL;
 
-/* Serializes camera start/stop against runtime mirror/flip updates.
- * Recursive because turn_on error paths re-enter turn_off. */
+/* Serializes start/stop against mirror/flip updates; recursive because
+ * turn_on error paths re-enter turn_off. */
 static beken_mutex_t s_camera_lock;
 static bool s_camera_lock_inited = false;
 
@@ -66,14 +73,18 @@ static void app_camera_unlock(void)
     }
 }
 
-/* Flag to indicate whether direct ISP channel read API is used.
- * If false, camera is only used by encoder/doorbell (no app_isp_camera_channel_read),
- * and we can use the original simple close path.
- * If true, we must use the safe instance-stop/destroy path to avoid MemFault.
- */
+/* Set when app_isp_camera_channel_read() is used; selects the safe
+ * instance-stop/destroy close path instead of the simple one. */
 static bool s_isp_camera_read_used = false;
 static uint32_t s_sensor_init_exposure = 0;
 static bool s_sensor_init_exposure_valid = false;
+
+/* Keep-alive (AOV): turn-off keeps sensor rails/bus/handle alive so the next
+ * wake-up can skip reset, detect and the full register table. Off by default. */
+static bool s_camera_keepalive = false;
+/* Sensor pixel format captured at cold boot; reused by the fast path. */
+static uint32_t s_sensor_output_pixel_fmt = 0;
+static bool s_sensor_output_pixel_fmt_valid = false;
 
 static avdk_err_t app_isp_sensor_apply_mirror(bk_camera_sensor_handle_t handle, bool hmirror, bool vflip)
 {
@@ -99,33 +110,70 @@ static avdk_err_t app_isp_sensor_apply_mirror(bk_camera_sensor_handle_t handle, 
     return AVDK_ERR_OK;
 }
 
-/**
- * @brief Vote MIPI camera AuxLDOs (1.8V iovdd + 1.2V dvdd) on/off.
- *
- * Only MIPI sensors on this board need these two rails. DVP/UVC paths must NOT
- * call this helper. This is the single owner of PM_AUXLDO_USER_CAMERA; higher
- * layers MUST NOT vote PM_AUXLDO_USER_CAMERA themselves to avoid double voting.
- */
+__attribute__((weak)) void app_camera_board_sensor_avdd_set(bool on)
+{
+    (void)on;
+}
+
+/* JX-F37C V1.1 Figure 10 power order: AVDD -> DOVDD (aux 1.8V) -> 1.2V.
+ * Sole owner of PM_AUXLDO_USER_CAMERA. */
 avdk_err_t app_mipi_camera_power_enable(bool enable)
 {
+    avdk_err_t ret;
+    avdk_err_t rollback_ret;
     int ldo_en = enable ? PM_AUXLDO_ENABLE : PM_AUXLDO_DISABLE;
+    pm_auxldo_ctrl_cfg_t auxldo_cfg = {0};
+
+    if (enable) {
+        app_camera_board_sensor_avdd_set(true);
+        rtos_delay_milliseconds(1);
+    }
     LOGI("%s, iovdd dvdd enable: %d\n", __func__, ldo_en);
 
-    pm_auxldo_ctrl_cfg_t auxldo_cfg = {0};
     auxldo_cfg.ldo = AUXLDOS_SEL_1P8V;
     auxldo_cfg.out = PM_AUXLDO_1P8V_OUT_1P8V;
     auxldo_cfg.user = PM_AUXLDO_USER_CAMERA;
     auxldo_cfg.state = ldo_en;
-    AVDK_RETURN_ON_ERROR(bk_pm_auxldo_ctrl_vote(&auxldo_cfg), TAG, "camera 1p8v ldo vote failed");
+    ret = bk_pm_auxldo_ctrl_vote(&auxldo_cfg);
+    if (ret != AVDK_ERR_OK) {
+        LOGE("camera 1p8v ldo vote failed: %d\n", ret);
+        goto rollback_avdd;
+    }
 
     auxldo_cfg = (pm_auxldo_ctrl_cfg_t){0};
     auxldo_cfg.ldo = AUXLDOS_SEL_1P2V;
     auxldo_cfg.out = PM_AUXLDO_1P2V_OUT_1P2V;
     auxldo_cfg.user = PM_AUXLDO_USER_CAMERA;
     auxldo_cfg.state = ldo_en;
-    AVDK_RETURN_ON_ERROR(bk_pm_auxldo_ctrl_vote(&auxldo_cfg), TAG, "camera 1p2v ldo vote failed");
+    ret = bk_pm_auxldo_ctrl_vote(&auxldo_cfg);
+    if (ret != AVDK_ERR_OK) {
+        LOGE("camera 1p2v ldo vote failed: %d\n", ret);
+        goto rollback_1p8v;
+    }
+
     rtos_delay_milliseconds(1);
+    if (!enable) {
+        app_camera_board_sensor_avdd_set(false);
+    }
     return AVDK_ERR_OK;
+
+rollback_1p8v:
+    /* Second vote failed: restore the first rail to avoid a partially powered camera. */
+    auxldo_cfg = (pm_auxldo_ctrl_cfg_t){0};
+    auxldo_cfg.ldo = AUXLDOS_SEL_1P8V;
+    auxldo_cfg.out = PM_AUXLDO_1P8V_OUT_1P8V;
+    auxldo_cfg.user = PM_AUXLDO_USER_CAMERA;
+    auxldo_cfg.state = enable ? PM_AUXLDO_DISABLE : PM_AUXLDO_ENABLE;
+    rollback_ret = bk_pm_auxldo_ctrl_vote(&auxldo_cfg);
+    if (rollback_ret != AVDK_ERR_OK) {
+        LOGW("camera 1p8v rollback failed: %d\n", rollback_ret);
+    }
+
+rollback_avdd:
+    if (enable) {
+        app_camera_board_sensor_avdd_set(false);
+    }
+    return ret;
 }
 
 void *app_isp_handle_get(void)
@@ -169,7 +217,7 @@ int app_isp_camera_query_exposure_info(
 
 static int app_isp_camera_turn_off_inner(void)
 {
-    LOGI("%s\n", __func__);
+    LOGD("%s\n", __func__);
 
     avdk_err_t ret = AVDK_ERR_OK;
     if (isp_cam_handle.camera_ctlr_handle == NULL && isp_cam_handle.isp_handle == NULL)
@@ -177,9 +225,7 @@ static int app_isp_camera_turn_off_inner(void)
         return AVDK_ERR_OK;
     }
 
-    /* Step 1: stop and destroy MP instance if exists.
-     * This will stop ISP streaming and internal ISP read task safely.
-     */
+    /* Step 1: close MP channel (stops ISP streaming and the read task). */
     if (isp_cam_handle.camera_ctlr_handle != NULL &&
         bk_isp_camera_channel_state_get(isp_cam_handle.camera_ctlr_handle, ISP_MP_CHN_ID) == ISP_CHANNEL_STATE_TURN_ON)
     {
@@ -224,8 +270,27 @@ static int app_isp_camera_turn_off_inner(void)
         isp_cam_handle.camera_ctlr_handle = NULL;
     }
 
-    /* I2C bus is allocated in sensor init / DVP open (bk_camera_bus_new) and is not
-     * freed by bk_isp_camera_delete; match projects/multimedia/isp_example teardown. */
+    /* Keep-alive: stop streaming, keep sensor rails/bus/handle for fast wake-up. */
+    if (s_camera_keepalive && isp_cam_handle.sensor_handle != NULL)
+    {
+        uint8_t stream_off = 0;
+        bk_camera_bus_t *bus = bk_camera_bus_get();
+
+        (void)bk_camera_sensor_ioctl(isp_cam_handle.sensor_handle,
+                                     BK_CAMERA_SENSOR_IOCTL_SET_STREAM,
+                                     &stream_off);
+        isp_cam_handle.isp_handle = NULL;
+
+        /* Release AP-internal CISP/MIPI/MCLK; re-acquired on next wake-up. */
+        if (bus != NULL)
+        {
+            (void)bk_camera_bus_suspend(bus);
+        }
+        LOGD("%s, keepalive: sensor stays powered\n", __func__);
+        return AVDK_ERR_OK;
+    }
+
+    /* Bus is created by sensor init / DVP open; bk_isp_camera_delete won't free it. */
     bk_camera_bus_t *bus = bk_camera_bus_get();
     if (bus != NULL)
     {
@@ -322,9 +387,8 @@ int app_isp_dvp_camera_turn_on(camera_parameters_ext_t *paramters)
     AVDK_RETURN_ON_FALSE(sensor_object, ret, TAG, "sensor object is NULL");
     isp_ctlr_config.sensor_object = sensor_object;
 
-    /* Pull sensor's native output pixel format from its supported-format table
-     * (declared per-device in xxx_format_array[]); the macro no longer sets it.
-     * Prefer the entry matching the requested (w,h,fps); fall back to [0]. */
+    /* Take the sensor's native pixel format from its format table: prefer the
+     * requested (w,h,fps), else [0]. */
     {
         bk_camera_sensor_format_array_t format_array = {0};
         if (bk_camera_sensor_query_support_formats(isp_cam_handle.sensor_handle, &format_array) == AVDK_ERR_OK
@@ -489,9 +553,10 @@ int app_isp_mipi_sensor_turn_on(const camera_board_config_t *config, bk_isp_came
         format_array.format_array[detect_index].height,
         format_array.format_array[detect_index].fps);
 
-    /* Pixel format is a property of the matched sensor mode; copy it back into
-     * isp_ctlr_config so the ISP port is configured for the correct raw type. */
+    /* Matched mode defines the raw type; propagate it to the ISP port. */
     isp_ctlr_config->input_pixel_fmt = format_array.format_array[detect_index].output_pixel_fmt;
+    s_sensor_output_pixel_fmt = isp_ctlr_config->input_pixel_fmt;
+    s_sensor_output_pixel_fmt_valid = true;
 
     const void *sensor_object = bk_camera_sensor_get_sensor_object(isp_cam_handle.sensor_handle);
     AVDK_GOTO_ON_FALSE(sensor_object, AVDK_ERR_GENERIC, err, TAG, "sensor object is NULL");
@@ -530,7 +595,7 @@ int app_isp_mipi_sensor_turn_on(const camera_board_config_t *config, bk_isp_came
     return AVDK_ERR_OK;
 
 err:
-    /* Cleanup on failure: destroy sensor handle and bus to avoid stale state. */
+    /* Failure: drop sensor and bus to avoid stale state. */
     if (isp_cam_handle.sensor_handle)
     {
         bk_camera_sensor_destroy(isp_cam_handle.sensor_handle);
@@ -558,6 +623,7 @@ static int app_isp_mipi_camera_ctlr_init(
 
     // step 3.1: init camera port mipi/dvp
     AVDK_GOTO_ON_ERROR(bk_isp_camera_port_init(isp_cam_handle.camera_ctlr_handle, isp_ctlr_config), err, TAG, "bk_mipi_port_init failed");
+    g_isp_cfg_done_us = bk_aon_rtc_get_us();
     return AVDK_ERR_OK;
 
 err:
@@ -572,7 +638,6 @@ int app_isp_mipi_camera_mp_turn_on(const camera_board_config_t *config, bk_isp_c
                        TAG, "camera controller init failed");
 
     // step 4: enable isp mp channel
-    // Use ISP output width/height if provided, otherwise use camera input width/height
     LOGI("ISP output: %dx%d (camera input: %dx%d)\n", config->isp.mp_width, config->isp.mp_height, config->mipi.sensor_max_width, config->mipi.sensor_max_height);
 
     bk_isp_camera_channel_config_t instance = CAM_MP_NV12_RB_INSTANCE_CONFIG(config->isp.mp_width, config->isp.mp_height);
@@ -587,6 +652,7 @@ int app_isp_mipi_camera_mp_turn_on(const camera_board_config_t *config, bk_isp_c
     if (ret != AVDK_ERR_OK)
     {
         LOGE("%s, %d, bk_isp_camera_channel_open failed ret: %d\n", __func__, __LINE__, ret);
+        return ret;
     }
 
     return AVDK_ERR_OK;
@@ -600,8 +666,7 @@ static int app_isp_mipi_camera_turn_on_inner(const camera_board_config_t *config
     bk_err_t ret = BK_OK;
     bool ldo_voted = false;
 
-    /* Validate state and arguments before voting LDO so a duplicate/invalid call
-     * does not leave a dangling LDO vote. */
+    /* Validate before the LDO vote so a failed call leaves no dangling vote. */
     AVDK_RETURN_ON_FALSE((isp_cam_handle.camera_ctlr_handle == NULL), AVDK_ERR_BUSY, TAG, "camera already turned on");
     AVDK_RETURN_ON_FALSE(config, AVDK_ERR_INVAL, TAG, "config is null");
 
@@ -634,7 +699,9 @@ int app_isp_mipi_camera_turn_on(const camera_board_config_t *config)
     return ret;
 }
 
-static int app_isp_mipi_camera_sp_turn_on_inner(const camera_board_config_t *config)
+/* prepare: power + sensor + ISP port (no channel); start: open SP channel.
+ * Split so callers can inject channel ioctls (AE seed, skip_frames, WB). */
+int app_isp_camera_sp_prepare(const camera_board_config_t *config)
 {
     bk_err_t ret = BK_OK;
     bool ldo_voted = false;
@@ -656,8 +723,6 @@ static int app_isp_mipi_camera_sp_turn_on_inner(const camera_board_config_t *con
                        "app_isp_mipi_sensor_turn_on failed");
     AVDK_GOTO_ON_ERROR(app_isp_mipi_camera_ctlr_init(&isp_ctlr_config),
                        err, TAG, "camera controller init failed");
-    AVDK_GOTO_ON_ERROR(app_isp_camera_sp_channel_turn_on(config),
-                       err, TAG, "SP channel turn on failed");
     return AVDK_ERR_OK;
 
 err:
@@ -669,12 +734,164 @@ err:
     return (ret != BK_OK) ? ret : AVDK_ERR_GENERIC;
 }
 
+int app_camera_keepalive_enable(bool enable)
+{
+    s_camera_keepalive = enable;
+    LOGI("camera keepalive %s\n", enable ? "enabled" : "disabled");
+    return AVDK_ERR_OK;
+}
+
+/* Release the parked sensor/bus state and power off (cold-start fallback). */
+int app_camera_keepalive_release(void)
+{
+    uint8_t stream_off = 0;
+    bk_camera_bus_t *bus = bk_camera_bus_get();
+
+    /* A failed fast prepare may have left a partially created controller. */
+    if (isp_cam_handle.camera_ctlr_handle != NULL)
+    {
+        (void)bk_isp_camera_deinit(isp_cam_handle.camera_ctlr_handle);
+        (void)bk_isp_camera_delete(isp_cam_handle.camera_ctlr_handle);
+        isp_cam_handle.camera_ctlr_handle = NULL;
+        isp_cam_handle.isp_handle = NULL;
+    }
+
+    if (isp_cam_handle.sensor_handle != NULL)
+    {
+        (void)bk_camera_sensor_ioctl(isp_cam_handle.sensor_handle,
+                                     BK_CAMERA_SENSOR_IOCTL_SET_STREAM,
+                                     &stream_off);
+    }
+    if (bus != NULL)
+    {
+        (void)bk_camera_bus_disable(bus);
+        (void)bk_camera_bus_delete(bus);
+    }
+    if (isp_cam_handle.sensor_handle != NULL)
+    {
+        bk_camera_sensor_destroy(isp_cam_handle.sensor_handle);
+        isp_cam_handle.sensor_handle = NULL;
+    }
+    (void)app_mipi_camera_power_enable(false);
+    return AVDK_ERR_OK;
+}
+
+/* Fast wake-up: only the AP side (GPIO/I2C, MCLK, CSI, ISP) has to be
+ * restored; detect, sensor init and the ~95ms register table are skipped. */
+int app_isp_camera_sp_prepare_fast(const camera_board_config_t *config)
+{
+    bk_camera_bus_t *bus;
+    bk_isp_camera_ctlr_config_t isp_ctlr_config;
+    const void *sensor_object;
+
+    AVDK_RETURN_ON_FALSE(config, AVDK_ERR_INVAL, TAG, "config is null");
+    AVDK_RETURN_ON_FALSE(s_camera_keepalive && isp_cam_handle.sensor_handle != NULL,
+                         AVDK_ERR_GENERIC, TAG, "keepalive state not ready");
+    AVDK_RETURN_ON_FALSE(isp_cam_handle.camera_ctlr_handle == NULL,
+                         AVDK_ERR_BUSY, TAG, "camera already turned on");
+
+    bus = bk_camera_bus_get();
+    AVDK_RETURN_ON_FALSE(bus, AVDK_ERR_GENERIC, TAG, "camera bus is NULL");
+
+    AVDK_RETURN_ON_ERROR(bk_camera_bus_resume(bus), TAG, "camera bus resume failed");
+
+    /* The call above re-powers CISP clock, MIPI CSI domain and MCLK; let them
+     * settle before re-initialising sensor/CSI. */
+    rtos_delay_milliseconds(1);
+
+    if (bk_camera_sensor_ioctl(isp_cam_handle.sensor_handle,
+                               BK_CAMERA_SENSOR_IOCTL_CHECK_ALIVE, NULL) != AVDK_ERR_OK)
+    {
+        LOGE("fast attach: sensor state lost\n");
+        return AVDK_ERR_GENERIC;
+    }
+
+    AVDK_RETURN_ON_FALSE(s_sensor_output_pixel_fmt_valid, AVDK_ERR_GENERIC, TAG,
+                         "sensor pixel format unknown");
+
+    /* Skip sensor init: it rewrites the whole vendor table and costs a frame of
+     * latency. Only the AP-side CSI mode select has to be restored here. */
+    bk_mipi_csi_ext_set_enable(0);
+
+    /* Apply the same warm-start exposure as the cold path (deposited by
+     * aov_ap_motion_camera_open()); otherwise AE starts from the cold default.
+     * The dark first frame after stream-on is a sensor artifact and is dropped
+     * by AOV_MOTION_DROP_FIRST_FRAME. */
+    if (s_sensor_init_exposure_valid)
+    {
+        bk_camera_sensor_init_exposure_t init_config = {
+            .exposure = s_sensor_init_exposure,
+        };
+        int init_ret = bk_camera_sensor_ioctl(
+            isp_cam_handle.sensor_handle,
+            BK_CAMERA_SENSOR_IOCTL_SET_INIT_EXPOSURE, &init_config);
+        if (init_ret == BK_OK)
+        {
+            BK_LOGD(TAG, "fast prepare: Sensor initExposure=%u\n",
+                    (unsigned)s_sensor_init_exposure);
+        }
+        else
+        {
+            LOGW("fast prepare: Sensor initExposure failed: %d\n", init_ret);
+        }
+    }
+
+    bk_mipi_csi_controller_init(config->mipi.sensor_max_width,
+                                config->mipi.sensor_max_height, 0x2b, 0);
+    bk_mipi_csi_controller_reset();
+
+    /* Camera/CSI half of the bring-up ends here; what follows is ISP init. */
+    g_camera_cfg_done_us = bk_aon_rtc_get_us();
+
+    isp_ctlr_config = (bk_isp_camera_ctlr_config_t)CAM_CSI_DEFAULT_RAW10_CONFIG(
+        config->mipi.sensor_max_width, config->mipi.sensor_max_height,
+        config->mipi.sensor_fps);
+    sensor_object = bk_camera_sensor_get_sensor_object(isp_cam_handle.sensor_handle);
+    AVDK_RETURN_ON_FALSE(sensor_object, AVDK_ERR_GENERIC, TAG, "sensor object is NULL");
+    isp_ctlr_config.input_pixel_fmt = s_sensor_output_pixel_fmt;
+    isp_ctlr_config.sensor_object = sensor_object;
+
+    LOGD("fast attach: skip detect and init table\n");
+    return app_isp_mipi_camera_ctlr_init(&isp_ctlr_config);
+}
+
+int app_isp_camera_mp_channel_turn_on(const camera_board_config_t *config)
+{
+    AVDK_RETURN_ON_FALSE(config, AVDK_ERR_INVAL, TAG, "config is null");
+
+    bk_isp_camera_channel_config_t instance =
+        CAM_MP_NV12_RB_INSTANCE_CONFIG(config->isp.mp_width, config->isp.mp_height);
+    instance.port_id = ISP_MP_CHN_ID;
+    instance.enable_flexa = config->isp.mp_flexa ? 1 : 0;
+    instance.work_mode = config->isp.mp_flexa ? 1 : 0;
+    instance.format = config->isp.mp_format;
+
+    LOGI("ISP mp channel output: %dx%d\n", config->isp.mp_width, config->isp.mp_height);
+
+    bk_err_t ret = bk_isp_camera_channel_open(isp_cam_handle.camera_ctlr_handle,
+                                              ISP_MP_CHN_ID, &instance);
+    if (ret != AVDK_ERR_OK) {
+        LOGE("%s, %d, bk_isp_camera_channel_open MP failed ret: %d\n",
+             __func__, __LINE__, ret);
+        return AVDK_ERR_GENERIC;
+    }
+
+    return AVDK_ERR_OK;
+}
+
 int app_isp_mipi_camera_sp_turn_on(const camera_board_config_t *config)
 {
     int ret;
 
+    /* Keep the prepare/start pair atomic against other camera users. */
     app_camera_lock();
-    ret = app_isp_mipi_camera_sp_turn_on_inner(config);
+    ret = app_isp_camera_sp_prepare(config);
+    if (ret == AVDK_ERR_OK) {
+        ret = app_isp_camera_sp_channel_turn_on(config);
+    }
+    if (ret != AVDK_ERR_OK) {
+        (void)app_isp_camera_turn_off();
+    }
     app_camera_unlock();
     return ret;
 }
@@ -745,9 +962,7 @@ int app_isp_dual_camera_turn_on(camera_parameters_ext_t *paramters)
     isp_ctlr_dvp_config.sensor_object = dvp_sensor_object;
     isp_ctlr_mipi_config.sensor_object = mipi_sensor_object;
 
-    /* Pull each sensor's native output pixel format from its supported-format
-     * table; prefer the entry matching the requested (w,h,fps), fall back to
-     * [0] if no exact mode is declared. */
+    /* Use each sensor's native pixel format; prefer the requested mode, else [0]. */
     {
         bk_camera_sensor_format_array_t dvp_fmt_arr = {0};
         bk_camera_sensor_format_array_t mipi_fmt_arr = {0};
@@ -880,13 +1095,13 @@ int app_isp_camera_sp_channel_turn_on(const camera_board_config_t *config)
     bk_err_t ret = BK_OK;
     AVDK_GOTO_ON_FALSE(config, AVDK_ERR_INVAL, err, TAG, "config is null");
 
-    LOGI("ISP sp channel output: %dx%d\n", config->isp.sp_width, config->isp.sp_height);
+    LOGD("ISP sp channel output: %dx%d\n", config->isp.sp_width, config->isp.sp_height);
 
     bk_isp_camera_channel_config_t instance = CAM_MP_NV12_RB_INSTANCE_CONFIG(config->isp.sp_width, config->isp.sp_height);
     instance.port_id = 0;//TODO FIXME
     instance.enable_flexa = 0;
     instance.work_mode = 0;
-    instance.buf_cnt = 2;
+    instance.buf_cnt = (config->isp.sp_buf_cnt != 0) ? config->isp.sp_buf_cnt : 2;
     instance.width = config->isp.sp_width;
     instance.height = config->isp.sp_height;
     instance.format = config->isp.sp_format;
@@ -895,7 +1110,9 @@ int app_isp_camera_sp_channel_turn_on(const camera_board_config_t *config)
 
     if (ret != AVDK_ERR_OK)
     {
+        /* Return the real error so the caller can fall back to a cold start. */
         LOGE("%s, %d, bk_isp_camera_channel_open failed ret: %d\n", __func__, __LINE__, ret);
+        return ret;
     }
 
     return AVDK_ERR_OK;
@@ -955,9 +1172,7 @@ avdk_err_t app_isp_camera_sp_snapshot_channel_ensure(uint16_t width, uint16_t he
 
 int app_isp_camera_channel_read(uint8_t channel ,uint8_t *frame, uint32_t size, uint32_t timeout)
 {
-    /* Mark that direct ISP channel read is used in this project.
-     * This will switch app_isp_camera_turn_off() to the safe close path.
-     */
+    /* Marks direct channel read; switches turn_off() to the safe close path. */
     s_isp_camera_read_used = true;
 
     if (channel == APP_ISP_MP_CHN_ID)
