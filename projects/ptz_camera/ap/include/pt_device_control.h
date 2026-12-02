@@ -23,6 +23,10 @@ ipc_device_ctrl_status_t pt_device_control_reboot_start(void);
  * and audio, clears the saved profile, then reboots. Non-blocking; returns as
  * soon as the worker owns the request. */
 ipc_device_ctrl_status_t pt_device_control_factory_reset_start(void);
+/* APP unbind: same clear-and-reboot body as the long-press factory reset, but
+ * the worker waits for the MQTT reply to drain before tearing the network
+ * down. Non-blocking; returns as soon as the worker owns the request. */
+ipc_device_ctrl_status_t pt_device_control_unbind_start(void);
 bk_err_t pt_device_control_set_smart_enabled(bool enabled);
 bk_err_t pt_device_control_get_smart_enabled(bool *enabled);
 bk_err_t pt_device_control_set_alarm_sound_enabled(bool enabled);

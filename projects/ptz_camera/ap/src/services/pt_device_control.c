@@ -58,6 +58,7 @@
 typedef enum {
     PT_REBOOT_MODE_PLAIN = 0,
     PT_REBOOT_MODE_FACTORY_RESET,
+    PT_REBOOT_MODE_UNBIND,
 } pt_reboot_mode_t;
 
 typedef struct {
@@ -1377,7 +1378,9 @@ static void pt_device_control_erase_saved_env(void)
 static void pt_device_control_reboot_worker(void *arg)
 {
     pt_reboot_mode_t mode = (pt_reboot_mode_t)(uint32_t)(uintptr_t)arg;
-    bool factory_reset = (mode == PT_REBOOT_MODE_FACTORY_RESET);
+    /* APP unbind shares the factory-reset body: wipe the saved profile and the
+     * ENV partition, then reboot into the provisioning flow. */
+    bool factory_reset = (mode != PT_REBOOT_MODE_PLAIN);
     const char *service_name;
     bk_err_t ret;
 
@@ -1393,8 +1396,9 @@ static void pt_device_control_reboot_worker(void *arg)
         bk_reboot();
     }
 
-    if (!factory_reset) {
-        /* Leave time to send the CTRL reply; the watchdog budget covers this delay too. */
+    if (mode != PT_REBOOT_MODE_FACTORY_RESET) {
+        /* Leave time for the CTRL/MQTT reply to drain; the watchdog budget
+         * covers this delay too. The key-triggered reset has no reply. */
         rtos_delay_milliseconds(PT_REBOOT_RESPONSE_DELAY_MS);
         (void)device_cloud_wait_publish_drained(1000U);
     }
@@ -1506,6 +1510,16 @@ ipc_device_ctrl_status_t pt_device_control_factory_reset_start(void)
 
     if (status == IPC_DEVICE_CTRL_OK) {
         pt_device_control_reboot_spawn(PT_REBOOT_MODE_FACTORY_RESET);
+    }
+    return status;
+}
+
+ipc_device_ctrl_status_t pt_device_control_unbind_start(void)
+{
+    ipc_device_ctrl_status_t status = pt_device_control_reboot_prepare();
+
+    if (status == IPC_DEVICE_CTRL_OK) {
+        pt_device_control_reboot_spawn(PT_REBOOT_MODE_UNBIND);
     }
     return status;
 }

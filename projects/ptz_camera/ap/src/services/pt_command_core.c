@@ -103,6 +103,7 @@ static const pt_cmd_capability_t s_capabilities[] = {
     { "light.control", false, NULL },
     { "speaker.volume", true, "{\"min\":0,\"max\":100,\"step\":10}" },
     { "device.reboot", true, NULL },
+    { "device.unbind", true, NULL },
     { "device.networkInfo", true, NULL },
     { "storage.download", true, "{\"chunkSize\":16384,\"resume\":1,\"crc\":1}" },
 #if defined(CONFIG_BK_WIFI_BACKUP) && (CONFIG_BK_WIFI_BACKUP)
@@ -912,9 +913,12 @@ static void pt_cmd_handle_storage_format(const char *id, const char *method)
     }
 }
 
-static void pt_cmd_handle_reboot(const char *id, const char *method)
+/* Accepted one-way action that takes the device offline (reboot/unbind); the
+ * worker delivers the reply before the network is torn down. */
+static void pt_cmd_handle_offline_action(const char *id, const char *method,
+                                         ipc_device_ctrl_status_t status,
+                                         const char *code)
 {
-    ipc_device_ctrl_status_t status = pt_device_control_reboot_start();
     cJSON *result;
 
     if (status != IPC_DEVICE_CTRL_OK) {
@@ -933,7 +937,19 @@ static void pt_cmd_handle_reboot(const char *id, const char *method)
     }
     result = cJSON_CreateObject();
     cJSON_AddBoolToObject(result, "expectOffline", true);
-    pt_cmd_send_result(id, method, "REBOOTING", false, result, true);
+    pt_cmd_send_result(id, method, code, false, result, true);
+}
+
+static void pt_cmd_handle_reboot(const char *id, const char *method)
+{
+    pt_cmd_handle_offline_action(id, method, pt_device_control_reboot_start(),
+                                 "REBOOTING");
+}
+
+static void pt_cmd_handle_unbind(const char *id, const char *method)
+{
+    pt_cmd_handle_offline_action(id, method, pt_device_control_unbind_start(),
+                                 "UNBINDING");
 }
 
 static void pt_cmd_handle_prepare_preview(const char *id, const char *method,
@@ -1590,6 +1606,10 @@ static void pt_cmd_dispatch(const char *json, size_t len)
     } else if (!strcmp(method, "ipc.device.reboot")) {
         if (pt_cmd_params_empty(params, id, method)) {
             pt_cmd_handle_reboot(id, method);
+        }
+    } else if (!strcmp(method, "ipc.device.unbind")) {
+        if (pt_cmd_params_empty(params, id, method)) {
+            pt_cmd_handle_unbind(id, method);
         }
     } else if (!strcmp(method, "ipc.media.prepareLanPreview")) {
         pt_cmd_handle_prepare_preview(id, method, params);
