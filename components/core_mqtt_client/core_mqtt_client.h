@@ -37,7 +37,29 @@ typedef void (*core_mqtt_client_message_callback_t)(const char *topic,
 					     size_t payload_len,
 					     void *user_data);
 
-typedef void (*core_mqtt_client_link_callback_t)(bool connected);
+/* Where the last connect attempt failed. */
+typedef enum {
+	CORE_MQTT_CLIENT_STAGE_NONE = 0,
+	CORE_MQTT_CLIENT_STAGE_TRANSPORT,     /* DNS / socket / TCP / TLS */
+	CORE_MQTT_CLIENT_STAGE_MQTT_CONNECT,  /* MQTT CONNECT packet / send */
+	CORE_MQTT_CLIENT_STAGE_CONNACK,       /* server returned a refused CONNACK */
+	CORE_MQTT_CLIENT_STAGE_CONNECTED,
+	CORE_MQTT_CLIENT_STAGE_DISCONNECTED,
+} core_mqtt_client_stage_t;
+
+typedef struct {
+	core_mqtt_client_stage_t stage;
+	int mqtt_status;          /* MQTTStatus_t (0 = MQTTSuccess) */
+	uint8_t connack_reason;   /* 0x86/0x87/... when stage == CONNACK */
+	uint8_t disconnect_reason;/* server DISCONNECT reason code, if any */
+} core_mqtt_client_result_t;
+
+/* Called from the MQTT thread. Do not block or call core_mqtt_client_destroy(). */
+typedef void (*core_mqtt_client_link_callback_t)(bool connected,
+						 const core_mqtt_client_result_t *result);
+
+void core_mqtt_client_get_last_result(core_mqtt_client_result_t *result);
+int core_mqtt_client_set_credentials(const char *username, const char *password);
 
 void core_mqtt_client_config_init(core_mqtt_client_config_t *config);
 int core_mqtt_client_connect_ex(const core_mqtt_client_config_t *config);

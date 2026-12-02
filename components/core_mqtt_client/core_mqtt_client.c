@@ -89,6 +89,11 @@ static volatile int s_suback_received = 0;
 static core_mqtt_client_message_callback_t s_message_callback = NULL;
 static void *s_message_user_data = NULL;
 static core_mqtt_client_link_callback_t s_link_callback = NULL;
+static core_mqtt_client_result_t s_last_result;
+static volatile int s_wait_credentials = 0;
+static char *s_pending_username = NULL;
+static char *s_pending_password = NULL;
+static int s_cred_pending = 0;
 static core_mqtt_publish_message_t *s_publish_head = NULL;
 static core_mqtt_publish_message_t *s_publish_tail = NULL;
 static size_t s_publish_count = 0;
@@ -184,12 +189,86 @@ static char *core_mqtt_client_get_client_id(void)
 	return s_client_id;
 }
 
-static void core_mqtt_client_notify_link(bool connected)
+static void core_mqtt_client_notify_link(bool connected,
+					 const core_mqtt_client_result_t *result)
 {
 	core_mqtt_client_link_callback_t callback = s_link_callback;
 
 	if (callback)
-		callback(connected);
+		callback(connected, result);
+}
+
+static const char *core_mqtt_client_stage_str(core_mqtt_client_stage_t stage)
+{
+	switch (stage) {
+	case CORE_MQTT_CLIENT_STAGE_TRANSPORT:
+		return "transport";
+	case CORE_MQTT_CLIENT_STAGE_MQTT_CONNECT:
+		return "mqtt-connect";
+	case CORE_MQTT_CLIENT_STAGE_CONNACK:
+		return "connack";
+	case CORE_MQTT_CLIENT_STAGE_CONNECTED:
+		return "connected";
+	case CORE_MQTT_CLIENT_STAGE_DISCONNECTED:
+		return "disconnected";
+	default:
+		return "none";
+	}
+}
+
+static void core_mqtt_client_record_result(core_mqtt_client_stage_t stage,
+					   int mqtt_status,
+					   uint8_t connack_reason)
+{
+	s_last_result.stage = stage;
+	s_last_result.mqtt_status = mqtt_status;
+	s_last_result.connack_reason = connack_reason;
+}
+
+void core_mqtt_client_get_last_result(core_mqtt_client_result_t *result)
+{
+	if (result)
+		*result = s_last_result;
+}
+
+int core_mqtt_client_set_credentials(const char *username, const char *password)
+{
+	char *new_username = NULL;
+	char *new_password = NULL;
+	size_t len;
+
+	if (!username || !password || !s_mqtt_started || !s_mqtt_running || !s_mqtt_mutex)
+		return -1;
+
+	len = os_strlen(username) + 1;
+	new_username = os_malloc(len);
+	if (!new_username)
+		return -1;
+	os_memcpy(new_username, username, len);
+
+	len = os_strlen(password) + 1;
+	new_password = os_malloc(len);
+	if (!new_password) {
+		os_free(new_username);
+		return -1;
+	}
+	os_memcpy(new_password, password, len);
+
+	rtos_lock_mutex(&s_mqtt_mutex);
+	if (s_pending_username) {
+		os_memset(s_pending_username, 0, os_strlen(s_pending_username));
+		os_free(s_pending_username);
+	}
+	if (s_pending_password) {
+		os_memset(s_pending_password, 0, os_strlen(s_pending_password));
+		os_free(s_pending_password);
+	}
+	s_pending_username = new_username;
+	s_pending_password = new_password;
+	s_cred_pending = 1;
+	s_wait_credentials = 0;
+	rtos_unlock_mutex(&s_mqtt_mutex);
+	return 0;
 }
 
 void core_mqtt_client_clear_publish_queue(void)
@@ -227,14 +306,34 @@ static void core_mqtt_client_release_config(void)
 		os_free(s_pub_topic);
 		s_pub_topic = NULL;
 	}
+
+	if (s_mqtt_mutex)
+		rtos_lock_mutex(&s_mqtt_mutex);
 	if (s_username) {
+		os_memset(s_username, 0, os_strlen(s_username));
 		os_free(s_username);
 		s_username = NULL;
 	}
 	if (s_password) {
+		os_memset(s_password, 0, os_strlen(s_password));
 		os_free(s_password);
 		s_password = NULL;
 	}
+	if (s_pending_username) {
+		os_memset(s_pending_username, 0, os_strlen(s_pending_username));
+		os_free(s_pending_username);
+		s_pending_username = NULL;
+	}
+	if (s_pending_password) {
+		os_memset(s_pending_password, 0, os_strlen(s_pending_password));
+		os_free(s_pending_password);
+		s_pending_password = NULL;
+	}
+	s_cred_pending = 0;
+	s_wait_credentials = 0;
+	if (s_mqtt_mutex)
+		rtos_unlock_mutex(&s_mqtt_mutex);
+
 	s_client_id[0] = '\0';
 }
 
@@ -455,6 +554,21 @@ static bool core_mqtt_client_event_callback(MQTTContext_t *pContext,
 			pDeserializedInfo ? pDeserializedInfo->packetIdentifier : 0U);
 		break;
 
+	case MQTT_PACKET_TYPE_DISCONNECT: {
+		uint8_t reason = 0U;
+
+		if (pDeserializedInfo && pDeserializedInfo->pReasonCode &&
+		    pDeserializedInfo->pReasonCode->reasonCodeLength > 0U) {
+			reason = pDeserializedInfo->pReasonCode->reasonCode[0];
+		}
+		s_last_result.stage = CORE_MQTT_CLIENT_STAGE_DISCONNECTED;
+		s_last_result.mqtt_status = 0;
+		s_last_result.connack_reason = 0;
+		s_last_result.disconnect_reason = reason;
+		BK_LOGW(TAG, "server DISCONNECT reason=0x%02x\r\n", reason);
+		break;
+	}
+
 	default:
 		break;
 	}
@@ -579,7 +693,7 @@ static void core_mqtt_client_cleanup_session(void)
 	core_mqtt_transport_disconnect(&s_net_ctx);
 	core_mqtt_client_clear_publish_queue();
 	if (was_connected)
-		core_mqtt_client_notify_link(false);
+		core_mqtt_client_notify_link(false, &s_last_result);
 }
 
 static int core_mqtt_client_establish_session(void)
@@ -592,8 +706,33 @@ static int core_mqtt_client_establish_session(void)
 	uint32_t rx_bytes = 0;
 	uint32_t connect_start_ms;
 
-	if (core_mqtt_transport_connect(&s_net_ctx, s_host, s_port, s_use_tls) != 0)
+	core_mqtt_client_record_result(CORE_MQTT_CLIENT_STAGE_NONE, 0, 0);
+
+	if (s_mqtt_mutex) {
+		rtos_lock_mutex(&s_mqtt_mutex);
+		if (s_cred_pending) {
+			if (s_username) {
+				os_memset(s_username, 0, os_strlen(s_username));
+				os_free(s_username);
+			}
+			if (s_password) {
+				os_memset(s_password, 0, os_strlen(s_password));
+				os_free(s_password);
+			}
+			s_username = s_pending_username;
+			s_password = s_pending_password;
+			s_pending_username = NULL;
+			s_pending_password = NULL;
+			s_cred_pending = 0;
+		}
+		rtos_unlock_mutex(&s_mqtt_mutex);
+	}
+
+	if (core_mqtt_transport_connect(&s_net_ctx, s_host, s_port, s_use_tls) != 0) {
+		core_mqtt_client_record_result(CORE_MQTT_CLIENT_STAGE_TRANSPORT, 0, 0);
+		BK_LOGW(TAG, "connect failed stage=transport\r\n");
 		return -1;
+	}
 
 	if (!s_mqtt_running)
 		return -1;
@@ -668,12 +807,35 @@ static int core_mqtt_client_establish_session(void)
 				(long)pending_len, pending[0]);
 		}
 
+		{
+			uint8_t connack_reason =
+				s_mqtt_ctx.connectionProperties.connackReasonCode;
+			core_mqtt_client_stage_t stage =
+				(status == MQTTServerRefused) ?
+					CORE_MQTT_CLIENT_STAGE_CONNACK :
+					CORE_MQTT_CLIENT_STAGE_MQTT_CONNECT;
+
+			core_mqtt_client_record_result(stage, (int)status,
+						       connack_reason);
+			if (stage == CORE_MQTT_CLIENT_STAGE_CONNACK) {
+				BK_LOGW(TAG, "connect refused by server reason=0x%02x\r\n",
+					connack_reason);
+			} else {
+				BK_LOGW(TAG, "connect failed stage=%s status=%s\r\n",
+					core_mqtt_client_stage_str(stage),
+					MQTT_Status_strerror(status));
+			}
+		}
+
 		goto fail;
 	}
 
 	core_mqtt_transport_set_nonblock_mode(&s_net_ctx, true);
 
 	s_mqtt_connected = 1;
+	core_mqtt_client_record_result(CORE_MQTT_CLIENT_STAGE_CONNECTED,
+				       (int)MQTTSuccess, 0);
+	s_last_result.disconnect_reason = 0U;
 	BK_LOGI(TAG, "online (MQTT v5)\r\n");
 
 	if (s_sub_topic && s_mqtt_mutex) {
@@ -682,7 +844,7 @@ static int core_mqtt_client_establish_session(void)
 		rtos_unlock_mutex(&s_mqtt_mutex);
 	}
 
-	core_mqtt_client_notify_link(true);
+	core_mqtt_client_notify_link(true, &s_last_result);
 
 	return 0;
 
@@ -707,6 +869,20 @@ static void core_mqtt_client_thread(void *arg)
 			if (!s_mqtt_running)
 				break;
 
+			if (s_last_result.stage == CORE_MQTT_CLIENT_STAGE_CONNACK &&
+			    (s_last_result.connack_reason ==
+				     MQTT_REASON_CONNACK_BAD_USER_NAME_OR_PASSWORD ||
+			     s_last_result.connack_reason ==
+				     MQTT_REASON_CONNACK_NOT_AUTHORIZED)) {
+				if (!s_wait_credentials) {
+					s_wait_credentials = 1;
+					core_mqtt_client_notify_link(false, &s_last_result);
+				}
+				while (s_mqtt_running && s_wait_credentials)
+					rtos_delay_milliseconds(100);
+				continue;
+			}
+
 			if (s_wifi_has_ip) {
 				BK_LOGW(TAG, "connect failed, retry in %us\r\n",
 					(unsigned)(CORE_MQTT_RECONNECT_DELAY_MS / 1000U));
@@ -716,8 +892,11 @@ static void core_mqtt_client_thread(void *arg)
 		}
 
 		while (s_mqtt_running && s_mqtt_connected) {
-			if (!core_mqtt_client_process_loop_once(&tx_bytes, &rx_bytes))
+			if (!core_mqtt_client_process_loop_once(&tx_bytes, &rx_bytes)) {
+				s_last_result.stage = CORE_MQTT_CLIENT_STAGE_DISCONNECTED;
+				BK_LOGW(TAG, "disconnected\r\n");
 				break;
+			}
 
 			core_mqtt_client_send_queued_publish();
 			rtos_delay_milliseconds(CORE_MQTT_PROCESS_LOOP_DELAY_MS);
@@ -774,6 +953,7 @@ static int core_mqtt_client_start(const core_mqtt_client_config_t *config)
 		core_mqtt_client_release_config();
 		return -1;
 	}
+	s_mqtt_mutex = NULL;
 	if (rtos_init_mutex(&s_mqtt_mutex) != kNoErr) {
 		core_mqtt_client_release_config();
 		return -1;
@@ -781,6 +961,8 @@ static int core_mqtt_client_start(const core_mqtt_client_config_t *config)
 
 	core_mqtt_client_wifi_cb_register();
 
+	s_cred_pending = 0;
+	s_wait_credentials = 0;
 	s_mqtt_running = 1;
 	ret = rtos_create_thread(&s_mqtt_thread, BEKEN_DEFAULT_WORKER_PRIORITY,
 				 "core_mqtt_client", core_mqtt_client_thread,
@@ -814,20 +996,33 @@ int core_mqtt_client_connect_ex(const core_mqtt_client_config_t *config)
 	if (!config || !config->host)
 		return -1;
 
+	if (!s_mqtt_running)
+		core_mqtt_client_record_result(CORE_MQTT_CLIENT_STAGE_NONE, 0, 0);
+
 	ret = core_mqtt_client_start(config);
 	if (ret != 0) {
 		BK_LOGI(TAG, "core_mqtt_client_connect_ex ret=%d\r\n", ret);
 		return ret;
 	}
 
-	while (!s_mqtt_connected && s_mqtt_running &&
+	while (!s_mqtt_connected && s_mqtt_running && !s_wait_credentials &&
 	       waited < CORE_MQTT_CONNECT_WAIT_TIMEOUT_MS) {
 		rtos_delay_milliseconds(50);
 		waited += 50;
 	}
 
 	if (!s_mqtt_connected) {
-		BK_LOGW(TAG, "connect wait timeout\r\n");
+		if (s_last_result.stage == CORE_MQTT_CLIENT_STAGE_CONNACK) {
+			BK_LOGW(TAG, "connect failed, connack refused reason=0x%02x\r\n",
+				s_last_result.connack_reason);
+		} else if (s_last_result.stage == CORE_MQTT_CLIENT_STAGE_MQTT_CONNECT) {
+			BK_LOGW(TAG, "connect failed, stage=%s status=%s\r\n",
+				core_mqtt_client_stage_str(s_last_result.stage),
+				MQTT_Status_strerror((MQTTStatus_t)s_last_result.mqtt_status));
+		} else {
+			BK_LOGW(TAG, "connect failed, stage=%s\r\n",
+				core_mqtt_client_stage_str(s_last_result.stage));
+		}
 		core_mqtt_client_destroy();
 		ret = -1;
 	} else {

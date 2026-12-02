@@ -44,16 +44,20 @@ static device_cloud_provision_ctx_t *s_provision = NULL;
 static device_cloud_temp_mqtt_ctx_t *s_temp_mqtt = NULL;
 static device_cloud_command_cb_t s_command_cb = NULL;
 static device_cloud_link_cb_t s_link_cb = NULL;
+static volatile int s_connect_online_active = 0;
+static volatile bool s_mqtt_auth_refresh_running = false;
 
 static bk_err_t device_cloud_start_p2p_service(void);
 static bk_err_t device_cloud_start_provision(void);
 static void device_cloud_free_provision_context(void);
 static bk_err_t device_cloud_handle_runtime_command(const void *payload, size_t payload_len);
-static void device_cloud_link_changed(bool connected);
+static void device_cloud_link_changed(bool connected,
+                                      const core_mqtt_client_result_t *result);
 
 #define DEVICE_CLOUD_BLE_ACCEPT_RSP_SIZE        128
 #define DEVICE_CLOUD_BLE_DISCONNECT_DELAY_MS    100
 #define DEVICE_CLOUD_BLE_PROVISION_METHOD       "ipc.provision.start"
+#define DEVICE_CLOUD_MQTT_AUTH_STACK            4096
 
 static void device_cloud_ble_json_rx_cb(const uint8_t *data, uint16_t length, void *user_data);
 
@@ -1933,7 +1937,54 @@ bool device_cloud_is_provisioning(void)
     return s_provision != NULL;
 }
 
-static void device_cloud_link_changed(bool connected)
+static void device_cloud_mqtt_auth_refresh_task(void *arg)
+{
+    int attempt;
+
+    (void)arg;
+
+    for (attempt = 0; attempt < 3; attempt++) {
+        if (!s_device_cloud.initialized || !g_cloud_identity)
+            break;
+        if (device_cloud_fetch_mqtt_credentials() == BK_OK) {
+            LOGI("MQTT credential refreshed after auth failure\r\n");
+            if (core_mqtt_client_set_credentials(g_cloud_mqtt.mqtt_username,
+                                                 g_cloud_mqtt.mqtt_password) != 0) {
+                LOGW("apply refreshed MQTT credential failed\r\n");
+            } else if (device_cloud_save_mqtt_credentials_to_flash() != BK_OK) {
+                LOGW("save refreshed MQTT credential failed\r\n");
+            }
+            break;
+        }
+        LOGW("refresh MQTT credential failed, attempt=%d\r\n", attempt + 1);
+        if (attempt < 2)
+            rtos_delay_milliseconds(30000);
+    }
+
+    __atomic_store_n(&s_mqtt_auth_refresh_running, false, __ATOMIC_RELEASE);
+    rtos_delete_thread(NULL);
+}
+
+static void device_cloud_schedule_mqtt_auth_refresh(void)
+{
+    beken_thread_t thread = NULL;
+    bk_err_t ret;
+
+    if (__atomic_test_and_set(&s_mqtt_auth_refresh_running, __ATOMIC_ACQUIRE))
+        return;
+
+    ret = rtos_create_thread(&thread, BEKEN_DEFAULT_WORKER_PRIORITY,
+                             "dc_mqtt_auth",
+                             (beken_thread_function_t)device_cloud_mqtt_auth_refresh_task,
+                             DEVICE_CLOUD_MQTT_AUTH_STACK, NULL);
+    if (ret != BK_OK) {
+        LOGE("create MQTT auth refresh task failed: %d\r\n", ret);
+        __atomic_store_n(&s_mqtt_auth_refresh_running, false, __ATOMIC_RELEASE);
+    }
+}
+
+static void device_cloud_link_changed(bool connected,
+                                      const core_mqtt_client_result_t *result)
 {
     /* Provisioning borrows the same MQTT client for the temporary broker. That
      * session must not flip the main-connection state, otherwise bindingResult
@@ -1943,6 +1994,16 @@ static void device_cloud_link_changed(bool connected)
         return;
     }
     g_cloud_mqtt.mqtt_connected = connected;
+
+    if (!connected && result &&
+        result->stage == CORE_MQTT_CLIENT_STAGE_CONNACK &&
+        (result->connack_reason == 0x86 || result->connack_reason == 0x87) &&
+        !s_connect_online_active) {
+        LOGW("MQTT auth failed reason=0x%02x, refresh credential\r\n",
+             result->connack_reason);
+        device_cloud_schedule_mqtt_auth_refresh();
+    }
+
     if (s_link_cb) {
         s_link_cb(connected);
     }
@@ -2147,26 +2208,45 @@ out_no_root:
 bk_err_t device_cloud_connect_online(void)
 {
     bk_err_t ret;
+    core_mqtt_client_result_t result;
+
+    s_connect_online_active = 1;
 
     ret = device_cloud_connect_mqtt();
     if (ret == BK_OK) {
+        s_connect_online_active = 0;
         device_cloud_emit_online();
         return BK_OK;
     }
 
-    LOGW("saved MQTT connect failed: %d, refresh credentials\r\n", ret);
+    core_mqtt_client_get_last_result(&result);
+    if (result.stage == CORE_MQTT_CLIENT_STAGE_NONE) {
+        LOGW("MQTT credential missing or client start failed, refresh credentials\r\n");
+    } else if (result.stage != CORE_MQTT_CLIENT_STAGE_CONNACK ||
+               (result.connack_reason != 0x86 && result.connack_reason != 0x87)) {
+        LOGE("cloud connect failed stage=%d status=%d, skip credential refresh\r\n",
+             (int)result.stage, result.mqtt_status);
+        s_connect_online_active = 0;
+        device_cloud_emit_event(DEVICE_CLOUD_EVENT_ERROR, ret);
+        return ret;
+    } else {
+        LOGW("saved MQTT connect failed: auth reason=0x%02x, refresh credentials\r\n",
+             result.connack_reason);
+    }
     core_mqtt_client_set_message_callback(NULL, NULL);
     (void)core_mqtt_client_destroy();
 
     ret = device_cloud_fetch_mqtt_credentials();
     if (ret != BK_OK) {
         LOGE("cloud connect prepare failed: %d\r\n", ret);
+        s_connect_online_active = 0;
         device_cloud_emit_event(DEVICE_CLOUD_EVENT_ERROR, ret);
         return ret;
     }
 
     ret = device_cloud_connect_mqtt();
     if (ret != BK_OK) {
+        s_connect_online_active = 0;
         device_cloud_emit_event(DEVICE_CLOUD_EVENT_ERROR, ret);
         return ret;
     }
@@ -2178,6 +2258,7 @@ bk_err_t device_cloud_connect_online(void)
         LOGW("save refreshed mqtt credential failed: %d\r\n", ret);
     }
 
+    s_connect_online_active = 0;
     device_cloud_emit_online();
     return BK_OK;
 }
